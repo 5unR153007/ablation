@@ -18,8 +18,14 @@ def main():
     subprocess.run([sys.executable, "-m", "build", "--wheel", "--outdir", str(DIST)], cwd=ROOT, check=True)
     subprocess.run([
         sys.executable, "-m", "pip", "download", "--only-binary=:all:",
-        "--dest", str(vendor), "pyte>=0.8.1,<1", "wcwidth==0.2.14", "tkinterdnd2==0.7.0",
+        "--dest", str(vendor), "pyte>=0.8.1,<1", "wcwidth==0.2.14",
     ], check=True)
+    dnd_result = subprocess.run([
+        sys.executable, "-m", "pip", "download", "--only-binary=:all:",
+        "--dest", str(vendor), "tkinterdnd2==0.7.0",
+    ], check=False)
+    if dnd_result.returncode != 0:
+        print("Warning: optional tkinterdnd2==0.7.0 wheel unavailable; continuing without drag-and-drop extra", file=sys.stderr)
     for name in ("install_macos.sh", "create_macos_app.py", "README.md"):
         shutil.copy(ROOT / "packaging" / name, DIST / name)
     shutil.copy(ROOT / "gem" / "icons" / "gem-woven-diamond.png", vendor / "gem-woven-diamond.png")

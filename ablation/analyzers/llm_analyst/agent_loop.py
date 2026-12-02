@@ -104,6 +104,12 @@ class AgentLoop:
         arch:            str = '',
         fmt:             str = '',
         verbose:         bool = False,
+        mode:            Optional[str] = None,
+        base_url:        Optional[str] = None,
+        offline_only:    bool = False,
+        cli_command:     Optional[list[str]] = None,
+        mcp_command:     Optional[list[str]] = None,
+        probe_local:     bool = True,
     ):
         self._registry      = registry
         self._func_db       = func_db
@@ -116,7 +122,55 @@ class AgentLoop:
         self._arch          = arch
         self._fmt           = fmt
         self._verbose       = verbose
+        self._mode          = mode
+        self._base_url      = base_url
+        self._offline_only  = offline_only
+        self._cli_command   = list(cli_command) if cli_command else None
+        self._mcp_command   = list(mcp_command) if mcp_command else None
+        self._probe_local   = probe_local
+        self._last_provider_result = None
         self._kg_context    = self._fetch_kg_context()
+
+    @classmethod
+    def from_config(
+        cls,
+        registry: ToolRegistry,
+        config,
+        func_db=None,
+        **kwargs,
+    ) -> 'AgentLoop':
+        """Construct an AgentLoop from a ProviderConfig or mapping."""
+        if isinstance(config, dict):
+            mode = config.get('mode', 'zoe-auto')
+            model = config.get('model')
+            api_key = config.get('api_key')
+            base_url = config.get('base_url')
+            offline_only = bool(config.get('offline_only', False))
+            cli_command = config.get('cli_command')
+            mcp_command = config.get('mcp_command')
+            probe_local = bool(config.get('probe_local', True))
+        else:
+            mode = getattr(config, 'mode', 'zoe-auto')
+            model = getattr(config, 'model', None)
+            api_key = getattr(config, 'api_key', None)
+            base_url = getattr(config, 'base_url', None)
+            offline_only = bool(getattr(config, 'offline_only', False))
+            cli_command = getattr(config, 'cli_command', None)
+            mcp_command = getattr(config, 'mcp_command', None)
+            probe_local = bool(getattr(config, 'probe_local', True))
+        return cls(
+            registry=registry,
+            func_db=func_db,
+            model=kwargs.pop('model', model),
+            api_key=kwargs.pop('api_key', api_key),
+            mode=kwargs.pop('mode', mode),
+            base_url=kwargs.pop('base_url', base_url),
+            offline_only=kwargs.pop('offline_only', offline_only),
+            cli_command=kwargs.pop('cli_command', cli_command),
+            mcp_command=kwargs.pop('mcp_command', mcp_command),
+            probe_local=kwargs.pop('probe_local', probe_local),
+            **kwargs,
+        )
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -185,7 +239,21 @@ class AgentLoop:
             f'{_JSON_INSTRUCTION}'
         )
 
-        return self._run_analysis(func_addr, task, system_prompt, prompt, pre_calls)
+        provider_context = {
+            'func_addr': func_addr,
+            'task': task,
+            'callees': callees or [],
+            'callers': callers or [],
+            'strings': strings or [],
+            'cfg_summary': cfg_summary,
+            'disasm': disasm,
+            'imports': imports,
+            'prior_findings': prior,
+        }
+        return self._run_analysis(
+            func_addr, task, system_prompt, prompt, pre_calls,
+            provider_context=provider_context,
+        )
 
     def run_patch(
         self,
@@ -207,10 +275,22 @@ class AgentLoop:
             )
             + _JSON_INSTRUCTION
         )
+        provider_context = {
+            'func_addr': func_addr_v1,
+            'func_addr_v2': func_addr_v2,
+            'task': 'patch_analysis',
+            'disasm': f'{disasm_v1}\n{disasm_v2}',
+            'disasm_v1': disasm_v1,
+            'disasm_v2': disasm_v2,
+            'version_v1': version_v1,
+            'version_v2': version_v2,
+            'prior_findings': prior,
+        }
         return self._run_analysis(
             func_addr_v1, 'patch_analysis',
             self._ctx.system_prompt(kg_context=self._kg_context), patch_prompt,
             pre_calls=0,
+            provider_context=provider_context,
         )
 
     # ── result persistence ────────────────────────────────────────────────────
@@ -283,20 +363,48 @@ class AgentLoop:
         system:     str,
         prompt:     str,
         pre_calls:  int,
+        provider_context: Optional[dict] = None,
     ) -> AnalysisResult:
         """
-        Dispatch to SDK or CLI, parse with Pydantic, log execution, return result.
-        Transport errors propagate — a broken backend must not silently fill
-        func_id_db with zero-confidence rows.
+        Dispatch to SDK, CLI, or configured Zoe/BYO-agent provider, parse with Pydantic,
+        log execution, return result.
         """
-        model = self._effective_model(task)
         t0 = time.monotonic()
 
-        if self._use_sdk():
-            text, in_tok, out_tok = self._call_sdk(system, prompt, model)
+        if self._mode is not None:
+            from ablation.zoe_stem.agent_provider import AgentProvider, resolve_provider_config
+
+            explicit_model = self._model
+            if self._mode == 'anthropic' and explicit_model is None:
+                explicit_model = self._effective_model(task)
+
+            cfg = resolve_provider_config(
+                self._mode,
+                model=explicit_model,
+                api_key=self._api_key,
+                base_url=self._base_url,
+                cli_command=self._cli_command,
+                mcp_command=self._mcp_command,
+                offline_only=self._offline_only,
+                probe_local=self._probe_local,
+            )
+            prov_res = AgentProvider(cfg).run(prompt, system=system, context=provider_context)
+            self._last_provider_result = prov_res
+            text = prov_res.text
+            model = prov_res.model
+            if prov_res.provider in {'zoe-eliza', 'zoe-local'}:
+                in_tok = 0
+                out_tok = 0
+            else:
+                in_tok = prov_res.input_tokens
+                out_tok = prov_res.output_tokens
         else:
-            text  = self._call_claude_cli(system, prompt, model)
-            in_tok = out_tok = 0
+            model = self._effective_model(task)
+            if self._use_sdk():
+                text, in_tok, out_tok = self._call_sdk(system, prompt, model)
+            else:
+                text  = self._call_claude_cli(system, prompt, model)
+                in_tok = out_tok = 0
 
         latency_ms = int((time.monotonic() - t0) * 1000)
 

@@ -43,10 +43,21 @@ def bridge_prompt(session):
     )
 
 
+def is_zoe_free_command(command):
+    if not command:
+        return False
+    args = list(command)
+    if len(args) >= 4 and args[1:4] == ["-m", "ablation.cli", "zoe"]:
+        return True
+    return command_name(args) == "ablation" and len(args) >= 2 and args[1] == "zoe"
+
+
 def prepare_agent_command(command, session):
     if not command:
         return command, ""
     command = list(command)
+    if is_zoe_free_command(command):
+        return command, ""
     name = command_name(command)
     prompt = bridge_prompt(session)
     if name in {"kimi", "kimi-code"} and not has_options(command, KIMI_CONFLICTS):

@@ -1453,6 +1453,359 @@ def cmd_sigs(args):
     print(f"{tag} {n} functions")
 
 
+def _synthesize_binary_triage_context(binary_path: str, va_arg: str | None = None) -> tuple[str, dict]:
+    from ablation.analyzers.binary_context import BinaryContext
+
+    p = str(_require_binary(binary_path))
+    ctx = BinaryContext.load_or_build(p)
+    summary = ctx.summary()
+    context: dict = {
+        'binary_path': p,
+        'binary_summary': summary,
+    }
+    prompt_parts = [f"Triage binary {Path(p).name} ({ctx.arch}):\n{summary}"]
+
+    if va_arg:
+        from ablation.analyzers.func_profiler import FuncProfiler
+
+        va = int(va_arg, 0)
+        context['func_addr'] = va
+        try:
+            fp = FuncProfiler.from_context(ctx)
+            profile = fp.profile(va=va)
+            prof_txt = profile.fmt()
+            context['strings'] = [
+                s[1] if isinstance(s, (tuple, list)) and len(s) >= 2 else str(s)
+                for s in (getattr(profile, 'strings', []) or [])
+                if (s[1] if isinstance(s, (tuple, list)) and len(s) >= 2 else str(s))
+            ]
+            raw_calls = list(getattr(profile, 'calls', None) or [])
+            if not raw_calls:
+                raw_calls = list(getattr(profile, 'sink_calls', None) or [])
+            callees = []
+            seen_callees = set()
+            for sc in raw_calls:
+                name = getattr(getattr(sc, 'site', None), 'target_name', '') or getattr(sc, 'target_name', '')
+                if name and name not in seen_callees:
+                    seen_callees.add(name)
+                    callees.append(name)
+            context['callees'] = callees
+            prompt_parts.append(f"Function profile at {va:#x}:\n{prof_txt}")
+        except Exception as exc:
+            prompt_parts.append(f"Function VA {va:#x} (profile note: {exc})")
+
+    return "\n\n".join(prompt_parts), context
+
+
+def cmd_zoe(args):
+    import shlex
+    from ablation.zoe_stem.agent_provider import (
+        VALID_MODES,
+        AgentProvider,
+        resolve_provider_config,
+    )
+    from ablation.zoe_stem.router import constitutional_flags, probe_local_endpoints
+
+    raw_prompt = " ".join(str(args.prompt or "").split()).strip()
+    binary_arg = getattr(args, 'binary', None)
+    va_arg = getattr(args, 'va', None)
+    as_json = bool(getattr(args, 'json', False))
+    offline = bool(getattr(args, 'offline', False))
+    repl = bool(getattr(args, 'repl', False))
+
+    cfg = resolve_provider_config(
+        getattr(args, 'mode', None),
+        model=getattr(args, 'model', None),
+        base_url=getattr(args, 'base_url', None),
+        cli_command=shlex.split(args.agent_cmd) if getattr(args, 'agent_cmd', None) else None,
+        mcp_command=shlex.split(args.mcp_cmd) if getattr(args, 'mcp_cmd', None) else None,
+        offline_only=offline,
+    )
+
+    if not raw_prompt and not binary_arg and not repl:
+        probes = probe_local_endpoints(timeout_sec=0.35)
+        status = {
+            'contract': 'ablation-zoe-cli/v1',
+            'status': 'ready',
+            'mode': cfg.mode,
+            'available_modes': list(VALID_MODES),
+            'local_endpoints': probes,
+            'constitutional': constitutional_flags(cloud_tokens_used=0),
+            'usage': 'ablation zoe "<prompt>" [--mode zoe-auto|zoe-eliza|zoe-local|anthropic|openai|gemini|cli|mcp] [--binary PATH] [--va HEX] [--repl] [--json]',
+        }
+        if as_json:
+            print(json.dumps(status, indent=2))
+        else:
+            llama_up = probes['llama_server']['available']
+            ollama_up = probes['ollama']['available']
+            print(f"Ablation x Zoe Stem Ready (mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)")
+            print(f"  Gear 1 ELIZA : ready (offline deterministic, <5 ms)")
+            print(f"  llama-server : {'online' if llama_up else 'offline'} ({probes['llama_server']['endpoint']})")
+            print(f"  Ollama       : {'online' if ollama_up else 'offline'} ({probes['ollama']['endpoint']})")
+            print(f"  Usage        : {status['usage']}")
+        return
+
+    context: dict = {}
+    synth_prompt = ""
+    if binary_arg:
+        synth_prompt, context = _synthesize_binary_triage_context(binary_arg, va_arg=va_arg)
+
+    provider = AgentProvider(cfg)
+
+    if raw_prompt or binary_arg:
+        effective_prompt = raw_prompt
+        if binary_arg:
+            if not effective_prompt:
+                effective_prompt = synth_prompt
+            else:
+                effective_prompt = f"{raw_prompt}\n\n[BINARY CONTEXT]\n{synth_prompt}"
+        result = provider.run(effective_prompt, context=context or None)
+        if as_json:
+            print(json.dumps(result.to_dict(), indent=2), flush=True)
+        else:
+            print(result.text, flush=True)
+            print(
+                f"\n[provider={result.provider} model={result.model} tier={result.tier} "
+                f"cloud_tokens_used={result.cloud_tokens_used}]",
+                flush=True,
+            )
+
+    if repl:
+        if not raw_prompt and not binary_arg:
+            probes = probe_local_endpoints(timeout_sec=0.35)
+            llama_up = probes['llama_server']['available']
+            ollama_up = probes['ollama']['available']
+            print(
+                f"Ablation x Zoe Stem Interactive REPL "
+                f"(mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)",
+                flush=True,
+            )
+            print(
+                f"  Gear 1 ELIZA: ready | llama-server: {'online' if llama_up else 'offline'} "
+                f"| Ollama: {'online' if ollama_up else 'offline'}",
+                flush=True,
+            )
+            print("  Type a reverse-engineering question, or /exit to quit.", flush=True)
+
+        while True:
+            try:
+                sys.stdout.write("zoe> ")
+                sys.stdout.flush()
+                line = sys.stdin.readline()
+            except (EOFError, KeyboardInterrupt):
+                print("", flush=True)
+                break
+            if not line:
+                print("", flush=True)
+                break
+            user_line = " ".join(line.split()).strip()
+            if not user_line:
+                continue
+            if user_line.lower() in {"/exit", "/quit", "exit", "quit"}:
+                break
+            turn_prompt = (
+                f"{user_line}\n\n[BINARY CONTEXT]\n{synth_prompt}"
+                if binary_arg
+                else user_line
+            )
+            try:
+                res = provider.run(turn_prompt, context=context or None)
+            except Exception as exc:
+                print(f"[error] {exc}", flush=True)
+                continue
+            if as_json:
+                print(json.dumps(res.to_dict(), ensure_ascii=False), flush=True)
+            else:
+                print(res.text, flush=True)
+                print(
+                    f"[provider={res.provider} model={res.model} tier={res.tier} "
+                    f"cloud_tokens_used={res.cloud_tokens_used}]",
+                    flush=True,
+                )
+
+
+def _collect_doctor_report() -> dict:
+    import importlib.metadata as importlib_metadata
+    import importlib.util
+    import os
+    import shutil
+    from ablation.zoe_stem.router import constitutional_flags, probe_local_endpoints
+
+    def _pkg_info(import_name: str, dist_name: str | None = None, *, required: bool = True) -> dict:
+        found = importlib.util.find_spec(import_name) is not None
+        version = None
+        if found:
+            try:
+                version = importlib_metadata.version(dist_name or import_name)
+            except Exception:
+                version = None
+        return {
+            'name': dist_name or import_name,
+            'import': import_name,
+            'available': bool(found),
+            'version': version,
+            'required': required,
+        }
+
+    core_deps = [
+        _pkg_info('capstone', 'capstone', required=True),
+        _pkg_info('numpy', 'numpy', required=True),
+        _pkg_info('lief', 'lief', required=True),
+        _pkg_info('elftools', 'pyelftools', required=True),
+        _pkg_info('pydantic', 'pydantic', required=True),
+    ]
+    optional_deps = [
+        _pkg_info('fastembed', 'fastembed', required=False),
+        _pkg_info('unicorn', 'unicorn', required=False),
+        _pkg_info('yaml', 'PyYAML', required=False),
+        _pkg_info('xdis', 'xdis', required=False),
+        _pkg_info('lz4', 'lz4', required=False),
+        _pkg_info('anthropic', 'anthropic', required=False),
+        _pkg_info('openai', 'openai', required=False),
+        _pkg_info('google.genai', 'google-genai', required=False),
+    ]
+
+    tkinter_ok = importlib.util.find_spec('tkinter') is not None
+    pyte_ok = importlib.util.find_spec('pyte') is not None
+    tkdnd_ok = importlib.util.find_spec('tkinterdnd2') is not None
+    gtk_ok = False
+    try:
+        sys_dist = Path('/usr/lib/python3/dist-packages')
+        added_sys_dist = False
+        if sys_dist.is_dir() and str(sys_dist) not in sys.path:
+            sys.path.append(str(sys_dist))
+            added_sys_dist = True
+        import gi
+        gi.require_version('Gtk', '3.0')
+        gi.require_version('Vte', '2.91')
+        from gi.repository import Gtk, Vte  # noqa: F401
+        gtk_ok = True
+    except Exception:
+        gtk_ok = False
+    finally:
+        if 'added_sys_dist' in locals() and added_sys_dist:
+            try:
+                sys.path.remove(str(sys_dist))
+            except ValueError:
+                pass
+
+    gem_lab_dir = Path(__file__).resolve().parent.parent / 'gem-lab'
+    local_endpoints = probe_local_endpoints(timeout_sec=0.35)
+    byo_clis = {
+        name: {'available': bool(shutil.which(name)), 'path': shutil.which(name)}
+        for name in ('kimi', 'claude', 'codex')
+    }
+    env_keys = {
+        key: bool(os.environ.get(key))
+        for key in (
+            'ANTHROPIC_API_KEY',
+            'OPENAI_API_KEY',
+            'GEMINI_API_KEY',
+            'GOOGLE_API_KEY',
+            'ABLATION_AGENT_MODE',
+            'ABLATION_LOCAL_URL',
+        )
+    }
+
+    return {
+        'contract': 'ablation-doctor/v1',
+        'python': {
+            'version': sys.version.split()[0],
+            'executable': sys.executable,
+            'supported': sys.version_info >= (3, 10),
+        },
+        'core_deps': core_deps,
+        'optional_deps': optional_deps,
+        'gui_readiness': {
+            'gem_lab_present': (gem_lab_dir / 'gem' / 'lab_cli.py').is_file(),
+            'tkinter': {'available': tkinter_ok, 'required': False},
+            'pyte': {'available': pyte_ok, 'required': False},
+            'tkinterdnd2': {'available': tkdnd_ok, 'required': False},
+            'gtk_vte': {'available': gtk_ok, 'required': False},
+            'ready': bool(gtk_ok or tkinter_ok),
+        },
+        'local_endpoints': local_endpoints,
+        'byo_agent_clis': byo_clis,
+        'env_keys_present': env_keys,
+        'zoe_free_token_ready': True,
+        'constitutional': constitutional_flags(cloud_tokens_used=0),
+    }
+
+
+def cmd_doctor(args):
+    report = _collect_doctor_report()
+    if getattr(args, 'json', False):
+        print(json.dumps(report, indent=2))
+        return
+
+    print(f"Ablation Doctor (Python {report['python']['version']}, supported={report['python']['supported']})")
+    print("\nCore dependencies:")
+    for dep in report['core_deps']:
+        ver = f" ({dep['version']})" if dep['version'] else ""
+        print(f"  [{'OK' if dep['available'] else 'MISSING'}] {dep['name']}{ver}")
+    print("\nOptional dependencies:")
+    for dep in report['optional_deps']:
+        ver = f" ({dep['version']})" if dep['version'] else ""
+        print(f"  [{'OK' if dep['available'] else '--'}] {dep['name']}{ver}")
+    gui = report['gui_readiness']
+    print(f"\nGUI readiness (ready={gui['ready']}):")
+    print(f"  gem-lab={gui['gem_lab_present']}  gtk_vte={gui['gtk_vte']['available']}  tkinter={gui['tkinter']['available']}  pyte={gui['pyte']['available']}  tkinterdnd2(opt)={gui['tkinterdnd2']['available']}")
+    eps = report['local_endpoints']
+    print("\nLocal Zoe loopback endpoints:")
+    print(f"  llama-server : {'online' if eps['llama_server']['available'] else 'offline'} ({eps['llama_server']['endpoint']})")
+    print(f"  ollama       : {'online' if eps['ollama']['available'] else 'offline'} ({eps['ollama']['endpoint']})")
+    print(f"  eliza-studio : {'online' if eps['eliza_studio']['available'] else 'offline'} ({eps['eliza_studio']['endpoint']})")
+    print("\nBYO-agent CLIs:")
+    for name, info in report['byo_agent_clis'].items():
+        print(f"  {name:<8}: {'found' if info['available'] else 'not found'}")
+    print("\nEnvironment keys configured (booleans only):")
+    for key, present in report['env_keys_present'].items():
+        print(f"  {key:<20}: {present}")
+    print("\nZoe Free-Token Mode: READY (Gear 1 ELIZA offline fallback active, cloud_tokens_used=0)")
+
+
+def cmd_gui(args):
+    import os
+    import shlex
+    import subprocess
+
+    gem_lab_dir = Path(__file__).resolve().parent.parent / 'gem-lab'
+    if gem_lab_dir.is_dir() and str(gem_lab_dir) not in sys.path:
+        sys.path.insert(0, str(gem_lab_dir))
+
+    from gem import lab_cli, launcher
+
+    target = getattr(args, 'target', None)
+    toolkit = getattr(args, 'toolkit', 'auto')
+    session_arg = getattr(args, 'session', None)
+    no_agent = bool(getattr(args, 'no_agent', False))
+    agent_name = getattr(args, 'agent', None)
+    mode = getattr(args, 'mode', None) or 'zoe-auto'
+
+    if target:
+        resolved_target = str(Path(target).expanduser().resolve())
+        session_dir = session_arg or str(launcher.session_for_target(resolved_target))
+        cmd = ['desktop', resolved_target, '--session', session_dir, '--toolkit', toolkit]
+    else:
+        cmd = ['launch', '--toolkit', toolkit]
+
+    if no_agent:
+        cmd.append('--no-agent')
+    elif agent_name:
+        cmd.extend(['--agent', agent_name])
+    else:
+        raw_cmd = [sys.executable, '-m', 'ablation.cli', 'zoe', '--mode', mode, '--repl']
+        if mode == 'zoe-auto' and '--repl' in getattr(launcher, 'zoe_free_command', lambda: [])():
+            cmd.append('--zoe-free')
+        else:
+            agent_cmd = subprocess.list2cmdline(raw_cmd) if os.name == 'nt' else shlex.join(raw_cmd)
+            cmd.extend(['--agent-command', agent_cmd])
+
+    rc = lab_cli.main(cmd)
+    if isinstance(rc, int) and rc != 0:
+        raise SystemExit(rc)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog='ablation',
@@ -1830,6 +2183,47 @@ def main():
     p_sigs.add_argument('--dry-run', action='store_true', help='report matches without writing')
     p_sigs.add_argument('--list', action='store_true', help='list all signatures in the library')
     p_sigs.set_defaults(func=cmd_sigs)
+
+    # zoe
+    p_zoe = sub.add_parser('zoe', help='Zoe free-token stem-layering & BYO-agent RE companion')
+    p_zoe.add_argument('prompt', nargs='?', default=None, help='question or triage request (optional)')
+    p_zoe.add_argument(
+        '--mode',
+        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+        default=None,
+        help='execution mode (default: ABLATION_AGENT_MODE or zoe-auto)',
+    )
+    p_zoe.add_argument('--binary', default=None, help='optional binary path for grounded triage')
+    p_zoe.add_argument('--va', default=None, help='optional function virtual address (hex) for profile triage')
+    p_zoe.add_argument('--model', default=None, help='explicit model override')
+    p_zoe.add_argument('--base-url', default=None, help='OpenAI-compatible or local loopback endpoint URL')
+    p_zoe.add_argument('--agent-cmd', default=None, help='custom BYO CLI agent command string')
+    p_zoe.add_argument('--mcp-cmd', default=None, help='custom BYO MCP stdio server command string')
+    p_zoe.add_argument('--offline', action='store_true', help='force offline zero-cloud-token mode')
+    p_zoe.add_argument('--repl', action='store_true', help='Enter interactive line-by-line Zoe session for embedded terminals')
+    p_zoe.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_zoe.set_defaults(func=cmd_zoe)
+
+    # doctor
+    p_doctor = sub.add_parser('doctor', help='check Python, deps, GUI readiness, local Zoe endpoints, and BYO agents')
+    p_doctor.add_argument('--json', action='store_true', help='emit structured JSON diagnostic report')
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    # gui / workbench
+    for gui_name in ('gui', 'workbench'):
+        p_gui = sub.add_parser(gui_name, help='launch the Ablation GEM Lab graphical workbench')
+        p_gui.add_argument('target', nargs='?', default=None, help='optional binary file or workspace directory')
+        p_gui.add_argument(
+            '--mode',
+            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+            default='zoe-auto',
+            help='embedded Zoe or BYO-agent mode (default: zoe-auto)',
+        )
+        p_gui.add_argument('--agent', default=None, help='interactive CLI executable name (e.g. kimi, claude, codex)')
+        p_gui.add_argument('--no-agent', action='store_true', help='launch GUI without embedded AI companion')
+        p_gui.add_argument('--toolkit', choices=['auto', 'gtk', 'tk'], default='auto', help='native UI toolkit')
+        p_gui.add_argument('--session', default=None, help='optional GEM session directory')
+        p_gui.set_defaults(func=cmd_gui)
 
     args = parser.parse_args()
     try:

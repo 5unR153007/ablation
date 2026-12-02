@@ -131,7 +131,7 @@ class TerminalPanel(ttk.Frame):
             self.configure_drop_target()
             self.after_idle(self.start)
         else:
-            self.text.insert("1.0", "No external CLI configured.\nRestart with --agent kimi or --agent-command.")
+            self.text.insert("1.0", "No external CLI configured.\nRestart with --zoe-free, --agent kimi, or --agent-command.")
             self.text.configure(state="disabled")
         self.poll_after_id = self.after(30, self.poll)
         self.render_after_id = self.after(60, self.render)
@@ -139,7 +139,7 @@ class TerminalPanel(ttk.Frame):
     def configure_drop_target(self):
         try:
             if TkinterDnD is None:
-                raise RuntimeError("install tkinterdnd2 0.7.0")
+                raise RuntimeError("optional extra 'dnd' (tkinterdnd2==0.7.0) is not installed")
             TkinterDnD._require(self.winfo_toplevel())
             self.text.drop_target_register(DND_FILES)
             self.text.dnd_bind("<<Drop>>", self.on_drop)

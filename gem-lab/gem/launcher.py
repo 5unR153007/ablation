@@ -23,9 +23,28 @@ def prepare_agent_path():
     os.environ["PATH"] = os.pathsep.join(entries)
 
 
+def zoe_free_command():
+    return [sys.executable, "-m", "ablation.cli", "zoe", "--repl"]
+
+
 def default_agent():
     prepare_agent_path()
     return next((name for name in AGENT_NAMES if shutil.which(name)), "")
+
+
+def resolve_launch_agent(no_agent=False, agent=None, agent_command=None, zoe_free=False, detector=None):
+    if no_agent:
+        return None, None
+    if agent_command:
+        return None, agent_command
+    if agent:
+        return agent, None
+    if zoe_free:
+        return None, zoe_free_command()
+    detected = (detector or default_agent)()
+    if detected:
+        return detected, None
+    return None, zoe_free_command()
 
 
 def default_workspace():

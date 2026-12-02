@@ -61,6 +61,7 @@ def _parser():
     agents = lab.add_mutually_exclusive_group()
     agents.add_argument("--agent", help="interactive agent executable")
     agents.add_argument("--agent-command", help="complete interactive agent command")
+    agents.add_argument("--zoe-free", action="store_true", help="open the Lab with embedded Zoe Free-Token mode (0 cloud tokens)")
     agents.add_argument("--no-agent", action="store_true", help="open the Lab without an embedded agent")
 
     state = commands.add_parser("lab-state", help="inspect unified investigation and derived spatial objects")
@@ -71,6 +72,7 @@ def _parser():
     launch_agents = launch.add_mutually_exclusive_group()
     launch_agents.add_argument("--agent", help="interactive agent executable")
     launch_agents.add_argument("--agent-command", help="complete interactive agent command")
+    launch_agents.add_argument("--zoe-free", action="store_true", help="open GEM with embedded Zoe Free-Token mode (0 cloud tokens)")
     launch_agents.add_argument("--no-agent", action="store_true")
 
     measure = commands.add_parser("measure", help="measure next-token operational metacognition and record separate evidence")
@@ -211,6 +213,8 @@ def main(argv=None):
                 command.extend(["--agent-command", arguments.agent_command])
             elif arguments.agent:
                 command.extend(["--agent", arguments.agent])
+            elif getattr(arguments, "zoe_free", False):
+                command.append("--zoe-free")
             elif arguments.no_agent:
                 command.append("--no-agent")
             return gem_main(command)
@@ -248,6 +252,8 @@ def main(argv=None):
                 command.extend(["--agent-command", arguments.agent_command])
             elif arguments.agent:
                 command.extend(["--agent", arguments.agent])
+            elif getattr(arguments, "zoe_free", False):
+                command.append("--zoe-free")
             elif arguments.no_agent:
                 command.append("--no-agent")
             return gem_main(command)

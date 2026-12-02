@@ -21,14 +21,24 @@ from .tool_registry import ToolRegistry, TOOL_SCHEMAS
 from .context_builder import ContextBuilder
 from .rag_retriever import RAGRetriever
 from .schemas import AnalysisOutput, parse_analysis_output
+from ablation.zoe_stem.agent_provider import (
+    AgentProvider,
+    ProviderConfig,
+    ProviderResult,
+    resolve_provider_config,
+)
 
 __all__ = [
     'AgentLoop',
+    'AgentProvider',
     'AnalysisResult',
+    'ProviderConfig',
+    'ProviderResult',
     'ToolRegistry',
     'TOOL_SCHEMAS',
     'ContextBuilder',
     'RAGRetriever',
     'AnalysisOutput',
     'parse_analysis_output',
+    'resolve_provider_config',
 ]

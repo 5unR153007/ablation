@@ -71,13 +71,30 @@ def evaluate_safety(agent_command=None):
         action="Install a Python distribution with Tkinter support",
         command=APT_GTK if sys.platform.startswith("linux") else None,
     )
-    for module, requirement in (("pyte", "pyte>=0.8.1,<1"), ("tkinterdnd2", "tkinterdnd2==0.7.0")):
+    for module, requirement, is_required in (
+        ("pyte", "pyte>=0.8.1,<1", True),
+        ("tkinterdnd2", "tkinterdnd2==0.7.0", False),
+    ):
         available = importlib.util.find_spec(module) is not None
+        detail = (
+            f"{module} is available"
+            if available
+            else (
+                f"{module} is missing; optional drag-and-drop support is unavailable"
+                if not is_required
+                else f"{module} is missing; embedded terminal/drop support is incomplete"
+            )
+        )
         add(
             module,
             available,
-            f"{module} is available" if available else f"{module} is missing; embedded terminal/drop support is incomplete",
-            action=f"Install the declared dependency {requirement}",
+            detail,
+            required=is_required,
+            action=(
+                f"Install the optional dependency {requirement}"
+                if not is_required
+                else f"Install the declared dependency {requirement}"
+            ),
             command=command_text([sys.executable, "-m", "pip", "install", requirement]),
         )
     if os.name == "nt":
@@ -118,11 +135,19 @@ def evaluate_safety(agent_command=None):
         )
     if agent_command:
         executable = agent_command[0]
-        agent_path = shutil.which(executable)
+        if os.path.isfile(executable) and os.access(executable, os.X_OK):
+            agent_path = executable
+        else:
+            agent_path = shutil.which(executable)
+        is_zoe_free = (
+            len(agent_command) >= 4
+            and agent_command[1:4] == ["-m", "ablation.cli", "zoe"]
+        )
+        label = "Zoe Free-Token executable resolved" if is_zoe_free else "Agent executable resolved"
         add(
             "AI agent",
             agent_path is not None,
-            f"Agent executable resolved: {agent_path}" if agent_path else f"Agent executable was not found: {executable}",
+            f"{label}: {agent_path}" if agent_path else f"Agent executable was not found: {executable}",
             action="Install or authenticate the intended AI agent separately; do not substitute another agent",
         )
     else:
@@ -139,7 +164,8 @@ def evaluate_safety(agent_command=None):
     if blocking:
         summary = f"{len(blocking)} required item{'s' if len(blocking) != 1 else ''} need attention"
     elif advisory:
-        summary = "Required checks passed; optional native GTK/VTE support needs attention"
+        advisory_names = ", ".join(check["name"] for check in advisory)
+        summary = f"Required checks passed; optional support needs attention ({advisory_names})"
     else:
         summary = "Safety Check + OS Compliance passed"
     details = "\n".join(

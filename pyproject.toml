@@ -4,18 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ablation-tool"
-version = "2.95.0"
+version = "2.96.0"
 description = "Semantic function matching for stripped firmware. No symbols. No source. No setup."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES-AND-ATTRIBUTIONS.md"]
 dependencies = [
     "capstone>=5.0.1",
     "numpy>=1.26.0",
     "lief>=0.16.0",
     "fastembed>=0.3.0",
     "pyelftools>=0.29",
+    "pydantic>=2.0.0",
 ]
 
 [project.urls]
@@ -26,11 +27,23 @@ Source = "https://github.com/Ablation-Tool/ablation"
 
 [project.optional-dependencies]
 llm = ["anthropic>=0.30.0"]
+byo-agent = [
+    "anthropic>=0.30.0",
+    "openai>=1.0.0",
+    "google-genai>=1.0.0",
+]
+gui = ["pyte>=0.8.1,<1"]
+emulation = ["unicorn>=2.0.0"]
+yaml = ["pyyaml>=6.0"]
 finetune = ["sentence-transformers>=2.7.0"]
 binary = ["lief>=0.16.0"]
 bytecode = ["xdis>=6.0", "lz4>=4.0"]
 full = [
     "anthropic>=0.30.0",
+    "openai>=1.0.0",
+    "google-genai>=1.0.0",
+    "pyte>=0.8.1,<1",
+    "pyyaml>=6.0",
     "angr>=9.2.90",
     "bitstring<4.0",
     "sentence-transformers>=2.7.0",
@@ -81,6 +94,10 @@ exclude_lines = [
 
 [tool.setuptools.packages.find]
 include = ["ablation*", "sweeps*", "modules*"]
+exclude = ["zoe*", "zoe.components.cerotto*", "zoe/components/cerotto*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["cerotto*", "zoe/components/cerotto*"]
 
 [tool.setuptools.package-data]
 "*" = ["py.typed"]

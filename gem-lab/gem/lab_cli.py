@@ -6,7 +6,7 @@ import sys
 from . import __version__
 from .events import Session
 from metrix.agent import parse_agent_command
-from .launcher import default_agent, default_workspace, session_for_target, show_launch_error
+from .launcher import default_agent, default_workspace, session_for_target, show_launch_error, zoe_free_command
 
 
 def session_path(value):
@@ -16,8 +16,13 @@ def session_path(value):
 def command_launch(args):
     try:
         args.workspace = str(default_workspace())
-        if not args.no_agent and not args.agent_command and not args.agent:
-            args.agent = default_agent() or None
+        if not args.no_agent and not args.agent_command and not args.agent and not getattr(args, "zoe_free", False):
+            detected = default_agent()
+            if detected:
+                args.agent = detected
+            else:
+                args.agent = None
+                args.zoe_free = True
         target = command_desktop(args)
         if not isinstance(target, Path):
             return target
@@ -30,7 +35,13 @@ def command_launch(args):
 
 
 def command_desktop(args):
-    command = parse_agent_command(args.agent_command or args.agent) if args.agent_command or args.agent else None
+    if getattr(args, "zoe_free", False):
+        command = zoe_free_command()
+    elif args.agent_command or args.agent:
+        raw_command = args.agent_command or args.agent
+        command = list(raw_command) if isinstance(raw_command, (list, tuple)) else parse_agent_command(raw_command)
+    else:
+        command = None
     workspace = session_path(args.workspace) if getattr(args, "workspace", None) else default_workspace()
     target = session_path(args.target) if getattr(args, "target", None) else None
     session = session_path(args.session) if target is not None else None
@@ -127,6 +138,7 @@ def add_desktop_options(command):
     agents = command.add_mutually_exclusive_group()
     agents.add_argument("--agent", help="Interactive agent CLI executable to embed, such as kimi, claude, or codex")
     agents.add_argument("--agent-command", help="Interactive CLI command to run inside the embedded terminal")
+    agents.add_argument("--zoe-free", action="store_true", help="Open the Lab with embedded Zoe Free-Token mode (0 cloud tokens)")
     agents.add_argument("--no-agent", action="store_true", help="Open the Lab without an embedded interactive CLI")
 
 

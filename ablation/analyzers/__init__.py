@@ -1,175 +1,353 @@
-from .encoding_dag import (
-    Field, Template, EncodingNode,
-    MemRef, SemanticOp, DataflowEdge, SemanticBlock,
-    FieldBinding, Binding, ISASpec,
-    ISA24,
-    rgb_to_bytes, bytes_to_rgb, rgb_int,
-    EncodingError, DecodingError,
-)
-from .semantic_search import SemanticSearcher, describe_function, normalize_asm, WhiteningTransform
-from .taint_tracker_arm32 import ARM32TaintTracker, TaintFinding32, TaintState32
-from .intoverflow_scanner_arm32 import ARM32IntOverflowScanner, IntOverflowFinding32
-from .arm32_reg_annotator import ARM32RegAnnotator
-from .arm32_function_scanner import ARM32FunctionScanner
-from .arm64_reg_annotator import ARM64RegAnnotator
-from .taint_tracker_arm64 import ARM64TaintTracker, TaintFindingARM64
-from .arm64_fgets_fd_discriminator import ARM64FgetsFdDiscriminator, FgetsClassifiedFinding
-from .version_delta import VersionTracker, diff_functions
-from .func_id_db import FuncDB
-from .go_pclntab import GoFuncTable
-from .go_string_resolver import GoStringResolver, build_resolver_from_elf
-from .go_subprocess_scanner import GoSubprocessScanner, scan_binary, SubprocessSite
-from .finding_registry import FindingRegistry
-from .xref_graph import XRefGraph
-from .taint_tracker_x86 import TaintTracker, TaintFinding, TaintState, InterproceduralPath
-from .cfg_builder import CFGBuilder, CFG, BasicBlock
-from .bss_taint_tracker import BssTaintTracker, BSSSymbol, Function as BssFunction, BasicBlock as BssBasicBlock, build_function as bss_build_function
-from .window_analyzer import WindowAnalyzer
-from .binary_context import BinaryContext
-from .lib_graph import LibGraph, LibCaller
-from .reg_annotator import RegAnnotator, RegVal, CallSite, AnnotationResult
-from .func_profiler import FuncProfiler, FuncProfile, ProfiledCall
-from .pattern_library import PatternLibrary, Pattern, SweepResult
-from .ipreg_annotator import IPRegAnnotator, IPChain, ChainResult, ChainCallSite
-from .opseq import OpSeqEncoder, CAT_INDEX, CAT_NAMES, NUM_CATS, seq_to_str, seq_histogram, mnemonic_to_cat
-from .matrix_profile_diff import MatrixProfileDiff, DiffResult, ChangeRegion
-from .dtw_matcher import DTWMatcher, HomologMatch, SimilarityReport, dtw_distance, dtw_similarity
-from .sax_index import SAXIndex, SAXMatch, IndexEntry, encode_sax, sax_mindist
-from .subsequence_searcher import SubsequenceSearcher, PatternMatch, parse_pattern
-from .taint_tracker_mips64 import MIPS64TaintTracker, TaintFinding64, InterproceduralPath64
-from .nanomips_decoder import NanoMIPSDecoder, NanoMIPSDisasm, NanoFrame
-from .taint_tracker_nanomips import NanoMIPSTaintTracker, NanoMIPSTaintFinding, NanoMIPSInterproceduralPath
-from .taint_tracker_ppc32 import PPC32TaintTracker, TaintFindingPPC32
-from .ppc32_plt_tracer import PPC32PLTTracer, PPC32ELF, PLTCallSite, batch_sweep as ppc32_batch_sweep, batch_scan as ppc32_batch_scan
-from .taint_tracker_ppc64 import PPC64TaintTracker, TaintFindingPPC64
-from .arc_decoder import ARCDecoder, ARCDisasm, ARCFrame
-from .taint_tracker_arc import ARCTaintTracker, TaintFindingARC
-from .taint_tracker_riscv32 import RISCV32TaintTracker, TaintFindingRISCV32
-from .taint_tracker_riscv64 import RISCV64TaintTracker, TaintFindingRISCV64
-from .v850_decoder import V850Decoder, V850Disasm, V850Frame
-from .taint_tracker_v850 import V850TaintTracker, TaintFindingV850
-from .taint_tracker_rh850 import RH850TaintTracker, TaintFindingRH850
-from .taint_tracker_tricore import TriCoreTaintTracker, TaintFindingTriCore
-from .epilogue_share_scanner import EpilogueShareScanner, EpilogueShareHit
-from .loongarch_decoder import LoongArchDecoder, LoongArchFrame
-from .loongarch_decoder_v2 import (
-    LoongArchDecoderV2, LoongArchFrameV2, LoongArchDisasmV2,
-    KASAN_SYMBOL_PREFIXES, KCOV_SYMBOL_PREFIXES,
-)
-from .loongarch64_max_not_min_scanner import LA64MaxNotMinScanner, LA64MaxNotMinFinding
-from .la64_heap_vuln_scanner import LA64HeapVulnScanner, LA64HeapVulnFinding
-from .taint_tracker_loongarch64 import (
-    LoongArch64TaintTracker, TaintFindingLA64,
-    _ESCALATION_NAMES as LOONGARCH_ESCALATION_NAMES,
-)
-from .syscall_loongarch64 import (
-    SYSCALL_TABLE as LOONGARCH_SYSCALL_TABLE,
-    classify_syscall as loongarch_classify_syscall,
-)
-from .dwarf_loongarch64 import (
-    extract_eh_frame_starts,
-    extract_debug_funcs,
-    extract_btf_funcs,
-)
-from .beam_context import (
-    BeamContext, BeamExport, BeamImport, BeamAstFunction,
-    BeamDiffEntry,
-    sweep_beam_dir, fmt_sweep,
-    sweep_beam_diff, fmt_sweep_diff,
-    SEVERITY_DISPATCH, SEVERITY_NETWORK, SEVERITY_INFO,
-    SEVERITY_CODE_EVAL, SEVERITY_CODE_EXEC,
-)
-# ── Source Code Auditor ───────────────────────────────────────────────────────
-# Audit any large codebase for security vulnerabilities.
-# Entry point: SourceAuditCompressor (source_audit_compressor.py)
-# Full pipeline: SourceContext -> SourceAuditCompressor -> SourceEntryClassifier
-#                -> SourceSinkScanner -> SourceIsolationChecker -> SourceTaintTracker
-from .source_ingestion import SourceContext
-from .source_entry_classifier import SourceEntryClassifier, RouteClassification, AUTH_NONE, AUTH_API_KEY, AUTH_SESSION, AUTH_INTERNAL, AUTH_ADMIN
-from .source_sink_scanner import SourceSinkScanner, SinkHit
-from .source_arch_risk import SourceArchRiskScanner, ArchRiskFinding
-from .lua_injection_analyzer import LuaInjectionAnalyzer, LuaInjectionFinding
-from .mcp_tool_taint_scanner import MCPToolTaintScanner, MCPTaintFinding
-from .electron_security_scanner import ElectronSecurityScanner, ElectronFinding
-from .apache_module_analyzer import ApacheModuleAnalyzer, ApacheFinding
-from .source_audit_compressor import SourceAuditCompressor, FileProfile, ProfileBucket
-from .source_isolation_checker import SourceIsolationChecker, IsolationFinding
-from .source_taint_tracker import SourceTaintTracker, TaintPath, TaintHop, CallGraph
-from .sink_arg_classifier import (
-    SinkArgClassifier, SinkClassification,
-    RODATA_CONST, SNPRINTF_RODATA, ARG_PROPAGATED, UNKNOWN as SINK_UNKNOWN,
-    _count_plt_callers, batch_plt_intersect,
-)
-from .sanitizer_detector import SanitizerDetector, SanitizerProfile, SHELL_METACHARACTERS
-from .sink_sanitizer_filter import SinkSanitizerFilter, SANITIZER_VALIDATED
-from .fork_exec_classifier import (
-    ForkExecClassifier, ForkCallerResult,
-    WORKER, EXEC_AFTER_FORK, EXIT_IN_CHILD, UNKNOWN as FORK_UNKNOWN,
-)
-from .vendor_profile import VendorProfile
-from .dex_analyzer import DexAnalyzer, DexFinding
-from .jni_bridge_scanner import JniBridgeScanner, JniBridgeFinding
-from .binder_scanner import BinderScanner, BinderFinding
-from .dex_disasm import DEXDisasm, DEXInstruction, decode_code_item
-from .dex_lifter import DEXLifter, RegVal
-from .dex_decompiler import DEXDecompiler, DEXClass, DEXMethod, DEXCall
-from .elf_disassembler import ELFDisassembler, ELFSymbol, ELFInstruction, NativeCall
-from .apk_jni_mapper import APKJNIMapper, JNIBinding, JNIGraph
-from .cross_layer_taint import CrossLayerTaintAnalyzer, CrossLayerReport, CrossLayerFinding
-from .binary_lifter import BinaryLifter, NativeVal
-from .hypothesis_models import (
-    ConfidenceState, EvidenceRelation, EVIDENCE_FAMILIES, HYPOTHESIS_KINDS,
-    HypothesisRecord, EvidenceRecord, ProbeRecord, HypothesisSession,
-)
-from .evidence_scorer import EvidenceScorer, score_report
-from .probe_ranker import ProbeRanker, probe_kinds
-from .hypothesis_engine import HypothesisEngine
-from .probe_adapters import (
-    ProbeAdapter,
-    DisassemblyAdapter, CFGAdapter, XRefAdapter,
-    LifterAdapter, SemanticAdapter, VersionAdapter,
-    TaintAdapter, ManualAdapter,
-    execute_probe, available_kinds,
-)
-from .dynamic_sandbox import DynamicSandbox, DynamicProbeAdapter, SandboxResult, LeafFunctionChecker
-from .engine_pattern_library import (
-    EnginePatternLibrary, EngineSignature, EngineLabel,
-    ENGINES, CATEGORIES,
-)
-from .lsb_stego_extractor import (
-    LSBStegoReader, LagrangeKeyExtractor, BmpKeyExtractor,
-    StegoKeyResult, CoordPair,
-)
-from .crypto_pattern_detector import (
-    HashAlgoDiscriminator, HashAlgoMatch, ConstMatch,
-    CustomCBCDetector, CBCPattern,
-)
-from .rxvm_crypto_analyzer import (
-    RxvmCryptoAnalyzer, RxvmCryptoFinding, RxvmCryptoReport,
-    analyze_rxvm_source, analyze_rxvm_file, decrypt_rxc_cookie,
-    hybrid_xxh1_fmix32_hash, murmur3_rxvm, rc4_crypt,
-    decode_rxvm_float16, parse_rxc_metrics,
-    analyze_quantization_saturation, render_annotated_markdown,
-)
-from .beam_obfuscation_analyzer import (
-    BeamObfuscationAnalyzer, BeamObfuscationFinding, BeamObfuscationReport,
-    analyze_beam_bytes, analyze_beam_file,
-)
-from .agent_authority_audit import AgentAuthorityAudit, AuthorityFinding
-from .agent_observability_audit import AgentObservabilityAudit, ObservabilityFinding
-from .agent_tool_surface_enumerator import AgentToolSurfaceEnumerator, ToolSurfaceFinding
-from .ai_control_indicators import AIControlIndicators, AICodeFinding
-from .abc_parser import (
-    ABCParser, ABCHeader, ABCIndexHeader,
-    MethodInfo, CodeItem, FieldInfo, ClassInfo,
-)
-from .abc_disasm import ARKDisasm, ARKInstruction
-from .abc_decompiler import ABCDecompiler
-from .c166_cfg import C166Recovery, C166CFGBuilder, recover_c166_cfg
-from .c166_execution import C166CPU, C166Memory, C166CANController, C166CANMessage
-from .xilinx_wdb import WdbReader, WdbEvent, WdbDecodeError
-# ── FORGE: module validation and local storage ────────────────────────────────
-from .forge import FORGE, ForgeReport, ForgeFinding
+"""Lazy PEP 562 exports for ablation.analyzers."""
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+from typing import Any
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    'Field': ('.encoding_dag', 'Field'),
+    'Template': ('.encoding_dag', 'Template'),
+    'EncodingNode': ('.encoding_dag', 'EncodingNode'),
+    'MemRef': ('.encoding_dag', 'MemRef'),
+    'SemanticOp': ('.encoding_dag', 'SemanticOp'),
+    'DataflowEdge': ('.encoding_dag', 'DataflowEdge'),
+    'SemanticBlock': ('.encoding_dag', 'SemanticBlock'),
+    'FieldBinding': ('.encoding_dag', 'FieldBinding'),
+    'Binding': ('.encoding_dag', 'Binding'),
+    'ISASpec': ('.encoding_dag', 'ISASpec'),
+    'ISA24': ('.encoding_dag', 'ISA24'),
+    'rgb_to_bytes': ('.encoding_dag', 'rgb_to_bytes'),
+    'bytes_to_rgb': ('.encoding_dag', 'bytes_to_rgb'),
+    'rgb_int': ('.encoding_dag', 'rgb_int'),
+    'EncodingError': ('.encoding_dag', 'EncodingError'),
+    'DecodingError': ('.encoding_dag', 'DecodingError'),
+    'SemanticSearcher': ('.semantic_search', 'SemanticSearcher'),
+    'describe_function': ('.semantic_search', 'describe_function'),
+    'normalize_asm': ('.semantic_search', 'normalize_asm'),
+    'WhiteningTransform': ('.semantic_search', 'WhiteningTransform'),
+    'ARM32TaintTracker': ('.taint_tracker_arm32', 'ARM32TaintTracker'),
+    'TaintFinding32': ('.taint_tracker_arm32', 'TaintFinding32'),
+    'TaintState32': ('.taint_tracker_arm32', 'TaintState32'),
+    'ARM32IntOverflowScanner': ('.intoverflow_scanner_arm32', 'ARM32IntOverflowScanner'),
+    'IntOverflowFinding32': ('.intoverflow_scanner_arm32', 'IntOverflowFinding32'),
+    'ARM32RegAnnotator': ('.arm32_reg_annotator', 'ARM32RegAnnotator'),
+    'ARM32FunctionScanner': ('.arm32_function_scanner', 'ARM32FunctionScanner'),
+    'ARM64RegAnnotator': ('.arm64_reg_annotator', 'ARM64RegAnnotator'),
+    'ARM64TaintTracker': ('.taint_tracker_arm64', 'ARM64TaintTracker'),
+    'TaintFindingARM64': ('.taint_tracker_arm64', 'TaintFindingARM64'),
+    'ARM64FgetsFdDiscriminator': ('.arm64_fgets_fd_discriminator', 'ARM64FgetsFdDiscriminator'),
+    'FgetsClassifiedFinding': ('.arm64_fgets_fd_discriminator', 'FgetsClassifiedFinding'),
+    'VersionTracker': ('.version_delta', 'VersionTracker'),
+    'diff_functions': ('.version_delta', 'diff_functions'),
+    'FuncDB': ('.func_id_db', 'FuncDB'),
+    'GoFuncTable': ('.go_pclntab', 'GoFuncTable'),
+    'GoStringResolver': ('.go_string_resolver', 'GoStringResolver'),
+    'build_resolver_from_elf': ('.go_string_resolver', 'build_resolver_from_elf'),
+    'GoSubprocessScanner': ('.go_subprocess_scanner', 'GoSubprocessScanner'),
+    'scan_binary': ('.go_subprocess_scanner', 'scan_binary'),
+    'SubprocessSite': ('.go_subprocess_scanner', 'SubprocessSite'),
+    'FindingRegistry': ('.finding_registry', 'FindingRegistry'),
+    'XRefGraph': ('.xref_graph', 'XRefGraph'),
+    'TaintTracker': ('.taint_tracker_x86', 'TaintTracker'),
+    'TaintFinding': ('.taint_tracker_x86', 'TaintFinding'),
+    'TaintState': ('.taint_tracker_x86', 'TaintState'),
+    'InterproceduralPath': ('.taint_tracker_x86', 'InterproceduralPath'),
+    'CFGBuilder': ('.cfg_builder', 'CFGBuilder'),
+    'CFG': ('.cfg_builder', 'CFG'),
+    'BasicBlock': ('.cfg_builder', 'BasicBlock'),
+    'BssTaintTracker': ('.bss_taint_tracker', 'BssTaintTracker'),
+    'BSSSymbol': ('.bss_taint_tracker', 'BSSSymbol'),
+    'BssFunction': ('.bss_taint_tracker', 'Function'),
+    'BssBasicBlock': ('.bss_taint_tracker', 'BasicBlock'),
+    'bss_build_function': ('.bss_taint_tracker', 'build_function'),
+    'WindowAnalyzer': ('.window_analyzer', 'WindowAnalyzer'),
+    'BinaryContext': ('.binary_context', 'BinaryContext'),
+    'LibGraph': ('.lib_graph', 'LibGraph'),
+    'LibCaller': ('.lib_graph', 'LibCaller'),
+    'RegAnnotator': ('.reg_annotator', 'RegAnnotator'),
+    'RegVal': ('.dex_lifter', 'RegVal'),
+    'CallSite': ('.reg_annotator', 'CallSite'),
+    'AnnotationResult': ('.reg_annotator', 'AnnotationResult'),
+    'FuncProfiler': ('.func_profiler', 'FuncProfiler'),
+    'FuncProfile': ('.func_profiler', 'FuncProfile'),
+    'ProfiledCall': ('.func_profiler', 'ProfiledCall'),
+    'PatternLibrary': ('.pattern_library', 'PatternLibrary'),
+    'Pattern': ('.pattern_library', 'Pattern'),
+    'SweepResult': ('.pattern_library', 'SweepResult'),
+    'IPRegAnnotator': ('.ipreg_annotator', 'IPRegAnnotator'),
+    'IPChain': ('.ipreg_annotator', 'IPChain'),
+    'ChainResult': ('.ipreg_annotator', 'ChainResult'),
+    'ChainCallSite': ('.ipreg_annotator', 'ChainCallSite'),
+    'OpSeqEncoder': ('.opseq', 'OpSeqEncoder'),
+    'CAT_INDEX': ('.opseq', 'CAT_INDEX'),
+    'CAT_NAMES': ('.opseq', 'CAT_NAMES'),
+    'NUM_CATS': ('.opseq', 'NUM_CATS'),
+    'seq_to_str': ('.opseq', 'seq_to_str'),
+    'seq_histogram': ('.opseq', 'seq_histogram'),
+    'mnemonic_to_cat': ('.opseq', 'mnemonic_to_cat'),
+    'MatrixProfileDiff': ('.matrix_profile_diff', 'MatrixProfileDiff'),
+    'DiffResult': ('.matrix_profile_diff', 'DiffResult'),
+    'ChangeRegion': ('.matrix_profile_diff', 'ChangeRegion'),
+    'DTWMatcher': ('.dtw_matcher', 'DTWMatcher'),
+    'HomologMatch': ('.dtw_matcher', 'HomologMatch'),
+    'SimilarityReport': ('.dtw_matcher', 'SimilarityReport'),
+    'dtw_distance': ('.dtw_matcher', 'dtw_distance'),
+    'dtw_similarity': ('.dtw_matcher', 'dtw_similarity'),
+    'SAXIndex': ('.sax_index', 'SAXIndex'),
+    'SAXMatch': ('.sax_index', 'SAXMatch'),
+    'IndexEntry': ('.sax_index', 'IndexEntry'),
+    'encode_sax': ('.sax_index', 'encode_sax'),
+    'sax_mindist': ('.sax_index', 'sax_mindist'),
+    'SubsequenceSearcher': ('.subsequence_searcher', 'SubsequenceSearcher'),
+    'PatternMatch': ('.subsequence_searcher', 'PatternMatch'),
+    'parse_pattern': ('.subsequence_searcher', 'parse_pattern'),
+    'MIPS64TaintTracker': ('.taint_tracker_mips64', 'MIPS64TaintTracker'),
+    'TaintFinding64': ('.taint_tracker_mips64', 'TaintFinding64'),
+    'InterproceduralPath64': ('.taint_tracker_mips64', 'InterproceduralPath64'),
+    'NanoMIPSDecoder': ('.nanomips_decoder', 'NanoMIPSDecoder'),
+    'NanoMIPSDisasm': ('.nanomips_decoder', 'NanoMIPSDisasm'),
+    'NanoFrame': ('.nanomips_decoder', 'NanoFrame'),
+    'NanoMIPSTaintTracker': ('.taint_tracker_nanomips', 'NanoMIPSTaintTracker'),
+    'NanoMIPSTaintFinding': ('.taint_tracker_nanomips', 'NanoMIPSTaintFinding'),
+    'NanoMIPSInterproceduralPath': ('.taint_tracker_nanomips', 'NanoMIPSInterproceduralPath'),
+    'PPC32TaintTracker': ('.taint_tracker_ppc32', 'PPC32TaintTracker'),
+    'TaintFindingPPC32': ('.taint_tracker_ppc32', 'TaintFindingPPC32'),
+    'PPC32PLTTracer': ('.ppc32_plt_tracer', 'PPC32PLTTracer'),
+    'PPC32ELF': ('.ppc32_plt_tracer', 'PPC32ELF'),
+    'PLTCallSite': ('.ppc32_plt_tracer', 'PLTCallSite'),
+    'ppc32_batch_sweep': ('.ppc32_plt_tracer', 'batch_sweep'),
+    'ppc32_batch_scan': ('.ppc32_plt_tracer', 'batch_scan'),
+    'PPC64TaintTracker': ('.taint_tracker_ppc64', 'PPC64TaintTracker'),
+    'TaintFindingPPC64': ('.taint_tracker_ppc64', 'TaintFindingPPC64'),
+    'ARCDecoder': ('.arc_decoder', 'ARCDecoder'),
+    'ARCDisasm': ('.arc_decoder', 'ARCDisasm'),
+    'ARCFrame': ('.arc_decoder', 'ARCFrame'),
+    'ARCTaintTracker': ('.taint_tracker_arc', 'ARCTaintTracker'),
+    'TaintFindingARC': ('.taint_tracker_arc', 'TaintFindingARC'),
+    'RISCV32TaintTracker': ('.taint_tracker_riscv32', 'RISCV32TaintTracker'),
+    'TaintFindingRISCV32': ('.taint_tracker_riscv32', 'TaintFindingRISCV32'),
+    'RISCV64TaintTracker': ('.taint_tracker_riscv64', 'RISCV64TaintTracker'),
+    'TaintFindingRISCV64': ('.taint_tracker_riscv64', 'TaintFindingRISCV64'),
+    'V850Decoder': ('.v850_decoder', 'V850Decoder'),
+    'V850Disasm': ('.v850_decoder', 'V850Disasm'),
+    'V850Frame': ('.v850_decoder', 'V850Frame'),
+    'V850TaintTracker': ('.taint_tracker_v850', 'V850TaintTracker'),
+    'TaintFindingV850': ('.taint_tracker_v850', 'TaintFindingV850'),
+    'RH850TaintTracker': ('.taint_tracker_rh850', 'RH850TaintTracker'),
+    'TaintFindingRH850': ('.taint_tracker_rh850', 'TaintFindingRH850'),
+    'TriCoreTaintTracker': ('.taint_tracker_tricore', 'TriCoreTaintTracker'),
+    'TaintFindingTriCore': ('.taint_tracker_tricore', 'TaintFindingTriCore'),
+    'EpilogueShareScanner': ('.epilogue_share_scanner', 'EpilogueShareScanner'),
+    'EpilogueShareHit': ('.epilogue_share_scanner', 'EpilogueShareHit'),
+    'LoongArchDecoder': ('.loongarch_decoder', 'LoongArchDecoder'),
+    'LoongArchFrame': ('.loongarch_decoder', 'LoongArchFrame'),
+    'LoongArchDecoderV2': ('.loongarch_decoder_v2', 'LoongArchDecoderV2'),
+    'LoongArchFrameV2': ('.loongarch_decoder_v2', 'LoongArchFrameV2'),
+    'LoongArchDisasmV2': ('.loongarch_decoder_v2', 'LoongArchDisasmV2'),
+    'KASAN_SYMBOL_PREFIXES': ('.loongarch_decoder_v2', 'KASAN_SYMBOL_PREFIXES'),
+    'KCOV_SYMBOL_PREFIXES': ('.loongarch_decoder_v2', 'KCOV_SYMBOL_PREFIXES'),
+    'LA64MaxNotMinScanner': ('.loongarch64_max_not_min_scanner', 'LA64MaxNotMinScanner'),
+    'LA64MaxNotMinFinding': ('.loongarch64_max_not_min_scanner', 'LA64MaxNotMinFinding'),
+    'LA64HeapVulnScanner': ('.la64_heap_vuln_scanner', 'LA64HeapVulnScanner'),
+    'LA64HeapVulnFinding': ('.la64_heap_vuln_scanner', 'LA64HeapVulnFinding'),
+    'LoongArch64TaintTracker': ('.taint_tracker_loongarch64', 'LoongArch64TaintTracker'),
+    'TaintFindingLA64': ('.taint_tracker_loongarch64', 'TaintFindingLA64'),
+    'LOONGARCH_ESCALATION_NAMES': ('.taint_tracker_loongarch64', '_ESCALATION_NAMES'),
+    'LOONGARCH_SYSCALL_TABLE': ('.syscall_loongarch64', 'SYSCALL_TABLE'),
+    'loongarch_classify_syscall': ('.syscall_loongarch64', 'classify_syscall'),
+    'extract_eh_frame_starts': ('.dwarf_loongarch64', 'extract_eh_frame_starts'),
+    'extract_debug_funcs': ('.dwarf_loongarch64', 'extract_debug_funcs'),
+    'extract_btf_funcs': ('.dwarf_loongarch64', 'extract_btf_funcs'),
+    'BeamContext': ('.beam_context', 'BeamContext'),
+    'BeamExport': ('.beam_context', 'BeamExport'),
+    'BeamImport': ('.beam_context', 'BeamImport'),
+    'BeamAstFunction': ('.beam_context', 'BeamAstFunction'),
+    'BeamDiffEntry': ('.beam_context', 'BeamDiffEntry'),
+    'sweep_beam_dir': ('.beam_context', 'sweep_beam_dir'),
+    'fmt_sweep': ('.beam_context', 'fmt_sweep'),
+    'sweep_beam_diff': ('.beam_context', 'sweep_beam_diff'),
+    'fmt_sweep_diff': ('.beam_context', 'fmt_sweep_diff'),
+    'SEVERITY_DISPATCH': ('.beam_context', 'SEVERITY_DISPATCH'),
+    'SEVERITY_NETWORK': ('.beam_context', 'SEVERITY_NETWORK'),
+    'SEVERITY_INFO': ('.beam_context', 'SEVERITY_INFO'),
+    'SEVERITY_CODE_EVAL': ('.beam_context', 'SEVERITY_CODE_EVAL'),
+    'SEVERITY_CODE_EXEC': ('.beam_context', 'SEVERITY_CODE_EXEC'),
+    'SourceContext': ('.source_ingestion', 'SourceContext'),
+    'SourceEntryClassifier': ('.source_entry_classifier', 'SourceEntryClassifier'),
+    'RouteClassification': ('.source_entry_classifier', 'RouteClassification'),
+    'AUTH_NONE': ('.source_entry_classifier', 'AUTH_NONE'),
+    'AUTH_API_KEY': ('.source_entry_classifier', 'AUTH_API_KEY'),
+    'AUTH_SESSION': ('.source_entry_classifier', 'AUTH_SESSION'),
+    'AUTH_INTERNAL': ('.source_entry_classifier', 'AUTH_INTERNAL'),
+    'AUTH_ADMIN': ('.source_entry_classifier', 'AUTH_ADMIN'),
+    'SourceSinkScanner': ('.source_sink_scanner', 'SourceSinkScanner'),
+    'SinkHit': ('.source_sink_scanner', 'SinkHit'),
+    'SourceArchRiskScanner': ('.source_arch_risk', 'SourceArchRiskScanner'),
+    'ArchRiskFinding': ('.source_arch_risk', 'ArchRiskFinding'),
+    'LuaInjectionAnalyzer': ('.lua_injection_analyzer', 'LuaInjectionAnalyzer'),
+    'LuaInjectionFinding': ('.lua_injection_analyzer', 'LuaInjectionFinding'),
+    'MCPToolTaintScanner': ('.mcp_tool_taint_scanner', 'MCPToolTaintScanner'),
+    'MCPTaintFinding': ('.mcp_tool_taint_scanner', 'MCPTaintFinding'),
+    'ElectronSecurityScanner': ('.electron_security_scanner', 'ElectronSecurityScanner'),
+    'ElectronFinding': ('.electron_security_scanner', 'ElectronFinding'),
+    'ApacheModuleAnalyzer': ('.apache_module_analyzer', 'ApacheModuleAnalyzer'),
+    'ApacheFinding': ('.apache_module_analyzer', 'ApacheFinding'),
+    'SourceAuditCompressor': ('.source_audit_compressor', 'SourceAuditCompressor'),
+    'FileProfile': ('.source_audit_compressor', 'FileProfile'),
+    'ProfileBucket': ('.source_audit_compressor', 'ProfileBucket'),
+    'SourceIsolationChecker': ('.source_isolation_checker', 'SourceIsolationChecker'),
+    'IsolationFinding': ('.source_isolation_checker', 'IsolationFinding'),
+    'SourceTaintTracker': ('.source_taint_tracker', 'SourceTaintTracker'),
+    'TaintPath': ('.source_taint_tracker', 'TaintPath'),
+    'TaintHop': ('.source_taint_tracker', 'TaintHop'),
+    'CallGraph': ('.source_taint_tracker', 'CallGraph'),
+    'SinkArgClassifier': ('.sink_arg_classifier', 'SinkArgClassifier'),
+    'SinkClassification': ('.sink_arg_classifier', 'SinkClassification'),
+    'RODATA_CONST': ('.sink_arg_classifier', 'RODATA_CONST'),
+    'SNPRINTF_RODATA': ('.sink_arg_classifier', 'SNPRINTF_RODATA'),
+    'ARG_PROPAGATED': ('.sink_arg_classifier', 'ARG_PROPAGATED'),
+    'SINK_UNKNOWN': ('.sink_arg_classifier', 'UNKNOWN'),
+    '_count_plt_callers': ('.sink_arg_classifier', '_count_plt_callers'),
+    'batch_plt_intersect': ('.sink_arg_classifier', 'batch_plt_intersect'),
+    'SanitizerDetector': ('.sanitizer_detector', 'SanitizerDetector'),
+    'SanitizerProfile': ('.sanitizer_detector', 'SanitizerProfile'),
+    'SHELL_METACHARACTERS': ('.sanitizer_detector', 'SHELL_METACHARACTERS'),
+    'SinkSanitizerFilter': ('.sink_sanitizer_filter', 'SinkSanitizerFilter'),
+    'SANITIZER_VALIDATED': ('.sink_sanitizer_filter', 'SANITIZER_VALIDATED'),
+    'ForkExecClassifier': ('.fork_exec_classifier', 'ForkExecClassifier'),
+    'ForkCallerResult': ('.fork_exec_classifier', 'ForkCallerResult'),
+    'WORKER': ('.fork_exec_classifier', 'WORKER'),
+    'EXEC_AFTER_FORK': ('.fork_exec_classifier', 'EXEC_AFTER_FORK'),
+    'EXIT_IN_CHILD': ('.fork_exec_classifier', 'EXIT_IN_CHILD'),
+    'FORK_UNKNOWN': ('.fork_exec_classifier', 'UNKNOWN'),
+    'VendorProfile': ('.vendor_profile', 'VendorProfile'),
+    'DexAnalyzer': ('.dex_analyzer', 'DexAnalyzer'),
+    'DexFinding': ('.dex_analyzer', 'DexFinding'),
+    'JniBridgeScanner': ('.jni_bridge_scanner', 'JniBridgeScanner'),
+    'JniBridgeFinding': ('.jni_bridge_scanner', 'JniBridgeFinding'),
+    'BinderScanner': ('.binder_scanner', 'BinderScanner'),
+    'BinderFinding': ('.binder_scanner', 'BinderFinding'),
+    'DEXDisasm': ('.dex_disasm', 'DEXDisasm'),
+    'DEXInstruction': ('.dex_disasm', 'DEXInstruction'),
+    'decode_code_item': ('.dex_disasm', 'decode_code_item'),
+    'DEXLifter': ('.dex_lifter', 'DEXLifter'),
+    'DEXDecompiler': ('.dex_decompiler', 'DEXDecompiler'),
+    'DEXClass': ('.dex_decompiler', 'DEXClass'),
+    'DEXMethod': ('.dex_decompiler', 'DEXMethod'),
+    'DEXCall': ('.dex_decompiler', 'DEXCall'),
+    'ELFDisassembler': ('.elf_disassembler', 'ELFDisassembler'),
+    'ELFSymbol': ('.elf_disassembler', 'ELFSymbol'),
+    'ELFInstruction': ('.elf_disassembler', 'ELFInstruction'),
+    'NativeCall': ('.elf_disassembler', 'NativeCall'),
+    'APKJNIMapper': ('.apk_jni_mapper', 'APKJNIMapper'),
+    'JNIBinding': ('.apk_jni_mapper', 'JNIBinding'),
+    'JNIGraph': ('.apk_jni_mapper', 'JNIGraph'),
+    'CrossLayerTaintAnalyzer': ('.cross_layer_taint', 'CrossLayerTaintAnalyzer'),
+    'CrossLayerReport': ('.cross_layer_taint', 'CrossLayerReport'),
+    'CrossLayerFinding': ('.cross_layer_taint', 'CrossLayerFinding'),
+    'BinaryLifter': ('.binary_lifter', 'BinaryLifter'),
+    'NativeVal': ('.binary_lifter', 'NativeVal'),
+    'ConfidenceState': ('.hypothesis_models', 'ConfidenceState'),
+    'EvidenceRelation': ('.hypothesis_models', 'EvidenceRelation'),
+    'EVIDENCE_FAMILIES': ('.hypothesis_models', 'EVIDENCE_FAMILIES'),
+    'HYPOTHESIS_KINDS': ('.hypothesis_models', 'HYPOTHESIS_KINDS'),
+    'HypothesisRecord': ('.hypothesis_models', 'HypothesisRecord'),
+    'EvidenceRecord': ('.hypothesis_models', 'EvidenceRecord'),
+    'ProbeRecord': ('.hypothesis_models', 'ProbeRecord'),
+    'HypothesisSession': ('.hypothesis_models', 'HypothesisSession'),
+    'EvidenceScorer': ('.evidence_scorer', 'EvidenceScorer'),
+    'score_report': ('.evidence_scorer', 'score_report'),
+    'ProbeRanker': ('.probe_ranker', 'ProbeRanker'),
+    'probe_kinds': ('.probe_ranker', 'probe_kinds'),
+    'HypothesisEngine': ('.hypothesis_engine', 'HypothesisEngine'),
+    'ProbeAdapter': ('.probe_adapters', 'ProbeAdapter'),
+    'DisassemblyAdapter': ('.probe_adapters', 'DisassemblyAdapter'),
+    'CFGAdapter': ('.probe_adapters', 'CFGAdapter'),
+    'XRefAdapter': ('.probe_adapters', 'XRefAdapter'),
+    'LifterAdapter': ('.probe_adapters', 'LifterAdapter'),
+    'SemanticAdapter': ('.probe_adapters', 'SemanticAdapter'),
+    'VersionAdapter': ('.probe_adapters', 'VersionAdapter'),
+    'TaintAdapter': ('.probe_adapters', 'TaintAdapter'),
+    'ManualAdapter': ('.probe_adapters', 'ManualAdapter'),
+    'execute_probe': ('.probe_adapters', 'execute_probe'),
+    'available_kinds': ('.probe_adapters', 'available_kinds'),
+    'DynamicSandbox': ('.dynamic_sandbox', 'DynamicSandbox'),
+    'DynamicProbeAdapter': ('.dynamic_sandbox', 'DynamicProbeAdapter'),
+    'SandboxResult': ('.dynamic_sandbox', 'SandboxResult'),
+    'LeafFunctionChecker': ('.dynamic_sandbox', 'LeafFunctionChecker'),
+    'EnginePatternLibrary': ('.engine_pattern_library', 'EnginePatternLibrary'),
+    'EngineSignature': ('.engine_pattern_library', 'EngineSignature'),
+    'EngineLabel': ('.engine_pattern_library', 'EngineLabel'),
+    'ENGINES': ('.engine_pattern_library', 'ENGINES'),
+    'CATEGORIES': ('.engine_pattern_library', 'CATEGORIES'),
+    'LSBStegoReader': ('.lsb_stego_extractor', 'LSBStegoReader'),
+    'LagrangeKeyExtractor': ('.lsb_stego_extractor', 'LagrangeKeyExtractor'),
+    'BmpKeyExtractor': ('.lsb_stego_extractor', 'BmpKeyExtractor'),
+    'StegoKeyResult': ('.lsb_stego_extractor', 'StegoKeyResult'),
+    'CoordPair': ('.lsb_stego_extractor', 'CoordPair'),
+    'HashAlgoDiscriminator': ('.crypto_pattern_detector', 'HashAlgoDiscriminator'),
+    'HashAlgoMatch': ('.crypto_pattern_detector', 'HashAlgoMatch'),
+    'ConstMatch': ('.crypto_pattern_detector', 'ConstMatch'),
+    'CustomCBCDetector': ('.crypto_pattern_detector', 'CustomCBCDetector'),
+    'CBCPattern': ('.crypto_pattern_detector', 'CBCPattern'),
+    'RxvmCryptoAnalyzer': ('.rxvm_crypto_analyzer', 'RxvmCryptoAnalyzer'),
+    'RxvmCryptoFinding': ('.rxvm_crypto_analyzer', 'RxvmCryptoFinding'),
+    'RxvmCryptoReport': ('.rxvm_crypto_analyzer', 'RxvmCryptoReport'),
+    'analyze_rxvm_source': ('.rxvm_crypto_analyzer', 'analyze_rxvm_source'),
+    'analyze_rxvm_file': ('.rxvm_crypto_analyzer', 'analyze_rxvm_file'),
+    'decrypt_rxc_cookie': ('.rxvm_crypto_analyzer', 'decrypt_rxc_cookie'),
+    'hybrid_xxh1_fmix32_hash': ('.rxvm_crypto_analyzer', 'hybrid_xxh1_fmix32_hash'),
+    'murmur3_rxvm': ('.rxvm_crypto_analyzer', 'murmur3_rxvm'),
+    'rc4_crypt': ('.rxvm_crypto_analyzer', 'rc4_crypt'),
+    'decode_rxvm_float16': ('.rxvm_crypto_analyzer', 'decode_rxvm_float16'),
+    'parse_rxc_metrics': ('.rxvm_crypto_analyzer', 'parse_rxc_metrics'),
+    'analyze_quantization_saturation': ('.rxvm_crypto_analyzer', 'analyze_quantization_saturation'),
+    'render_annotated_markdown': ('.rxvm_crypto_analyzer', 'render_annotated_markdown'),
+    'BeamObfuscationAnalyzer': ('.beam_obfuscation_analyzer', 'BeamObfuscationAnalyzer'),
+    'BeamObfuscationFinding': ('.beam_obfuscation_analyzer', 'BeamObfuscationFinding'),
+    'BeamObfuscationReport': ('.beam_obfuscation_analyzer', 'BeamObfuscationReport'),
+    'analyze_beam_bytes': ('.beam_obfuscation_analyzer', 'analyze_beam_bytes'),
+    'analyze_beam_file': ('.beam_obfuscation_analyzer', 'analyze_beam_file'),
+    'AgentAuthorityAudit': ('.agent_authority_audit', 'AgentAuthorityAudit'),
+    'AuthorityFinding': ('.agent_authority_audit', 'AuthorityFinding'),
+    'AgentObservabilityAudit': ('.agent_observability_audit', 'AgentObservabilityAudit'),
+    'ObservabilityFinding': ('.agent_observability_audit', 'ObservabilityFinding'),
+    'AgentToolSurfaceEnumerator': ('.agent_tool_surface_enumerator', 'AgentToolSurfaceEnumerator'),
+    'ToolSurfaceFinding': ('.agent_tool_surface_enumerator', 'ToolSurfaceFinding'),
+    'AIControlIndicators': ('.ai_control_indicators', 'AIControlIndicators'),
+    'AICodeFinding': ('.ai_control_indicators', 'AICodeFinding'),
+    'ABCParser': ('.abc_parser', 'ABCParser'),
+    'ABCHeader': ('.abc_parser', 'ABCHeader'),
+    'ABCIndexHeader': ('.abc_parser', 'ABCIndexHeader'),
+    'MethodInfo': ('.abc_parser', 'MethodInfo'),
+    'CodeItem': ('.abc_parser', 'CodeItem'),
+    'FieldInfo': ('.abc_parser', 'FieldInfo'),
+    'ClassInfo': ('.abc_parser', 'ClassInfo'),
+    'ARKDisasm': ('.abc_disasm', 'ARKDisasm'),
+    'ARKInstruction': ('.abc_disasm', 'ARKInstruction'),
+    'ABCDecompiler': ('.abc_decompiler', 'ABCDecompiler'),
+    'C166Recovery': ('.c166_cfg', 'C166Recovery'),
+    'C166CFGBuilder': ('.c166_cfg', 'C166CFGBuilder'),
+    'recover_c166_cfg': ('.c166_cfg', 'recover_c166_cfg'),
+    'C166CPU': ('.c166_execution', 'C166CPU'),
+    'C166Memory': ('.c166_execution', 'C166Memory'),
+    'C166CANController': ('.c166_execution', 'C166CANController'),
+    'C166CANMessage': ('.c166_execution', 'C166CANMessage'),
+    'WdbReader': ('.xilinx_wdb', 'WdbReader'),
+    'WdbEvent': ('.xilinx_wdb', 'WdbEvent'),
+    'WdbDecodeError': ('.xilinx_wdb', 'WdbDecodeError'),
+    'FORGE': ('.forge', 'FORGE'),
+    'ForgeReport': ('.forge', 'ForgeReport'),
+    'ForgeFinding': ('.forge', 'ForgeFinding'),
+    'CppVtableReconstructorAnalyzer': ('modules.cpp_vtable_reconstructor', 'CppVtableReconstructorAnalyzer'),
+    'VtableSpec': ('modules.cpp_vtable_reconstructor', 'VtableSpec'),
+    'SlotSpec': ('modules.cpp_vtable_reconstructor', 'SlotSpec'),
+    'TypePropSite': ('modules.cpp_vtable_reconstructor', 'TypePropSite'),
+    'VtableReconstructorResult': ('modules.cpp_vtable_reconstructor', 'VtableReconstructorResult'),
+}
 
 __all__ = [
     "SemanticSearcher", "describe_function", "normalize_asm", "WhiteningTransform",
@@ -309,3 +487,24 @@ __all__ = [
     "CppVtableReconstructorAnalyzer",
     "VtableSpec", "SlotSpec", "TypePropSite", "VtableReconstructorResult",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        mod_name, attr_name = _LAZY_EXPORTS[name]
+        if mod_name.startswith("."):
+            module = importlib.import_module(mod_name, __name__)
+        else:
+            module = importlib.import_module(mod_name)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    if (_PACKAGE_DIR / f"{name}.py").is_file() or (_PACKAGE_DIR / name / "__init__.py").is_file():
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return list(__all__)

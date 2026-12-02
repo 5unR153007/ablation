@@ -11,23 +11,43 @@ ZOE_ROOT = ROOT / "zoe"
 
 
 def test_ablation_is_the_zoe_host_component():
-    sys.path.insert(0, str(ZOE_ROOT / "guiai-lab"))
-    from guiai.gem.unified import ComponentRegistry
+    script = """
+import json
+from pathlib import Path
+import guiai.gem.unified as unified
 
-    registry = ComponentRegistry(ZOE_ROOT)
-    for identifier in ("ablation", "gem-lab"):
-        source = registry.source(identifier)
-        assert source["mode"] == "host"
-        assert source["path"] == ROOT
-        assert source["available"] is True
-    manifest = registry.manifest()
-    assert manifest["identity"] == "ZOE is allgems"
-    assert len(manifest["components"]) == 11
-    assert all(row["source"]["source_present"] for row in manifest["components"])
+root = Path({root!r})
+zoe_root = Path({zoe_root!r})
+assert Path(unified.__file__).resolve().is_relative_to(zoe_root / "guiai-lab"), unified.__file__
+registry = unified.ComponentRegistry(zoe_root)
+for identifier in ("ablation", "gem-lab"):
+    source = registry.source(identifier)
+    assert source["mode"] == "host"
+    assert source["path"] == root
+    assert source["available"] is True
+manifest = registry.manifest()
+assert manifest["identity"] == "ZOE is allgems"
+assert len(manifest["components"]) == 11
+assert all(row["source"]["source_present"] for row in manifest["components"])
+""".format(root=str(ROOT), zoe_root=str(ZOE_ROOT))
+
+    environment = os.environ.copy()
+    environment["PYTHONNOUSERSITE"] = "1"
+    environment["PYTHONPATH"] = str(ZOE_ROOT / "guiai-lab")
+    environment["ZOE_ROOT"] = str(ZOE_ROOT)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_zoe_cli_uses_host_ablation_and_nested_sources():
     environment = os.environ.copy()
+    environment["PYTHONNOUSERSITE"] = "1"
     environment["PYTHONPATH"] = str(ZOE_ROOT / "guiai-lab")
     environment["ZOE_ROOT"] = str(ZOE_ROOT)
     environment["ZOE_PYTHON"] = sys.executable
