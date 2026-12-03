@@ -1499,12 +1499,20 @@ def _synthesize_binary_triage_context(binary_path: str, va_arg: str | None = Non
 
 def cmd_zoe(args):
     import shlex
+    from ablation.a11y_cli import format_heading, format_status_line, resolve_accessibility, strip_ansi
+    from ablation.emblem import render_terminal_emblem
     from ablation.zoe_stem.agent_provider import (
         VALID_MODES,
         AgentProvider,
         resolve_provider_config,
     )
     from ablation.zoe_stem.router import constitutional_flags, probe_local_endpoints
+    from ablation.zoe_stem.safety_net import ZoeSafetyNet, describe_safety_net
+
+    a11y = resolve_accessibility(
+        accessible=bool(getattr(args, 'accessible', False)),
+        no_color=bool(getattr(args, 'no_color', False)),
+    )
 
     raw_prompt = " ".join(str(args.prompt or "").split()).strip()
     binary_arg = getattr(args, 'binary', None)
@@ -1518,31 +1526,33 @@ def cmd_zoe(args):
         model=getattr(args, 'model', None),
         base_url=getattr(args, 'base_url', None),
         cli_command=shlex.split(args.agent_cmd) if getattr(args, 'agent_cmd', None) else None,
-        mcp_command=shlex.split(args.mcp_cmd) if getattr(args, 'mcp_cmd', None) else None,
         offline_only=offline,
     )
 
     if not raw_prompt and not binary_arg and not repl:
         probes = probe_local_endpoints(timeout_sec=0.35)
+        safety_snap = ZoeSafetyNet().measure(prompt="zoe status", mode=cfg.mode, cloud_tokens_used=0)
         status = {
             'contract': 'ablation-zoe-cli/v1',
             'status': 'ready',
             'mode': cfg.mode,
             'available_modes': list(VALID_MODES),
             'local_endpoints': probes,
+            'safety_net': safety_snap,
             'constitutional': constitutional_flags(cloud_tokens_used=0),
-            'usage': 'ablation zoe "<prompt>" [--mode zoe-auto|zoe-eliza|zoe-local|anthropic|openai|gemini|cli|mcp] [--binary PATH] [--va HEX] [--repl] [--json]',
+            'usage': 'ablation zoe "<prompt>" [--mode zoe-auto|zoe-eliza|zoe-local|amazon-ergo|bedrock|anthropic|openai|gemini|cli] [--binary PATH] [--va HEX] [--repl] [--json]',
         }
         if as_json:
             print(json.dumps(status, indent=2))
         else:
             llama_up = probes['llama_server']['available']
             ollama_up = probes['ollama']['available']
-            print(f"Ablation x Zoe Stem Ready (mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)")
-            print(f"  Gear 1 ELIZA : ready (offline deterministic, <5 ms)")
-            print(f"  llama-server : {'online' if llama_up else 'offline'} ({probes['llama_server']['endpoint']})")
-            print(f"  Ollama       : {'online' if ollama_up else 'offline'} ({probes['ollama']['endpoint']})")
-            print(f"  Usage        : {status['usage']}")
+            print(render_terminal_emblem(accessible=a11y.accessible, no_color=a11y.no_color))
+            print(format_heading(f"Ablation x Zoe Stem Ready (mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)", a11y))
+            print(format_status_line('pass', 'Gear 1 ELIZA', 'ready (offline deterministic, <5 ms)', a11y))
+            print(format_status_line('info' if llama_up else 'warn', 'llama-server', f"{'online' if llama_up else 'offline'} ({probes['llama_server']['endpoint']})", a11y))
+            print(format_status_line('info' if ollama_up else 'warn', 'Ollama', f"{'online' if ollama_up else 'offline'} ({probes['ollama']['endpoint']})", a11y))
+            print(format_status_line('info', 'Usage', status['usage'], a11y))
         return
 
     context: dict = {}
@@ -1563,10 +1573,11 @@ def cmd_zoe(args):
         if as_json:
             print(json.dumps(result.to_dict(), indent=2), flush=True)
         else:
-            print(result.text, flush=True)
+            out_txt = strip_ansi(result.text) if (a11y.accessible or a11y.no_color) else result.text
+            print(out_txt, flush=True)
             print(
                 f"\n[provider={result.provider} model={result.model} tier={result.tier} "
-                f"cloud_tokens_used={result.cloud_tokens_used}]",
+                f"cloud_tokens_used={result.cloud_tokens_used} mode={result.agent_execution_mode}]",
                 flush=True,
             )
 
@@ -1575,6 +1586,7 @@ def cmd_zoe(args):
             probes = probe_local_endpoints(timeout_sec=0.35)
             llama_up = probes['llama_server']['available']
             ollama_up = probes['ollama']['available']
+            print(render_terminal_emblem(accessible=a11y.accessible, no_color=a11y.no_color), flush=True)
             print(
                 f"Ablation x Zoe Frontier Interactive REPL "
                 f"(mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)",
@@ -1586,7 +1598,7 @@ def cmd_zoe(args):
                 flush=True,
             )
             print(
-                "  Type any RE question, or /sisters /os /amazon /cellgemma /autonomy /tiers /headless /exit.",
+                "  Type any RE question, or /sisters /os /amazon /cellgemma /autonomy /tiers /safety /module /headless /exit.",
                 flush=True,
             )
 
@@ -1640,8 +1652,39 @@ def cmd_zoe(args):
             if low_cmd == "/headless":
                 print("Usage: ablation headless <binary...> [--json] [--sarif out.sarif] [--mode zoe-auto|amazon-ergo|bedrock]", flush=True)
                 continue
+            if low_cmd == "/safety":
+                print(json.dumps(describe_safety_net(binary_context=context or None, mode=cfg.mode), indent=2), flush=True)
+                continue
+            if low_cmd == "/module" or low_cmd.startswith("/module "):
+                from ablation.module_builder import list_registered_modules, scaffold_module, validate_module_file
+
+                try:
+                    parts = shlex.split(user_line)[1:]
+                    sub_op = parts[0].lower() if parts else "list"
+                    if sub_op == "list":
+                        print(json.dumps(list_registered_modules(), indent=2), flush=True)
+                    elif sub_op == "create" and len(parts) >= 2:
+                        mod_name = parts[1]
+                        tmpl = parts[2] if len(parts) >= 3 else "scanner"
+                        sink_arg = parts[3] if len(parts) >= 4 else None
+                        res_mod = scaffold_module(
+                            mod_name,
+                            template=tmpl,
+                            binary_path=binary_arg,
+                            va=va_arg,
+                            sink=sink_arg,
+                            register=True,
+                        )
+                        print(json.dumps(res_mod, indent=2), flush=True)
+                    elif sub_op == "validate" and len(parts) >= 2:
+                        print(json.dumps(validate_module_file(parts[1], binary_path=binary_arg), indent=2), flush=True)
+                    else:
+                        print("Usage: /module list | /module create <name> [scanner|parser|taint|analyzer] [sink] | /module validate <path>", flush=True)
+                except Exception as exc:
+                    print(f"[module-error] {exc}", flush=True)
+                continue
             if low_cmd == "/help":
-                print("Commands: /sisters, /os, /amazon, /cellgemma, /autonomy, /tiers, /headless, /exit", flush=True)
+                print("Commands: /sisters, /os, /amazon, /cellgemma, /autonomy, /tiers, /safety, /module, /headless, /exit", flush=True)
                 continue
             turn_prompt = (
                 f"{user_line}\n\n[BINARY CONTEXT]\n{synth_prompt}"
@@ -1779,41 +1822,48 @@ def _collect_doctor_report() -> dict:
         'cellgemma_re_ready': True,
         'byo_agent_clis': byo_clis,
         'env_keys_present': env_keys,
-        'zoe_free_token_ready': True,
+        'zoe_offline_ready': True,
+        'zoe_offline_mode': 'Zoe Offline / 0-Cloud-Token',
         'constitutional': constitutional_flags(cloud_tokens_used=0),
     }
 
 
 def cmd_doctor(args):
+    from ablation.a11y_cli import format_heading, format_status_line, resolve_accessibility
+
+    a11y = resolve_accessibility(
+        accessible=bool(getattr(args, 'accessible', False)),
+        no_color=bool(getattr(args, 'no_color', False)),
+    )
     report = _collect_doctor_report()
     if getattr(args, 'json', False):
         print(json.dumps(report, indent=2))
         return
 
-    print(f"Ablation Doctor (Python {report['python']['version']}, supported={report['python']['supported']})")
+    print(format_heading(f"Ablation Doctor (Python {report['python']['version']}, supported={report['python']['supported']})", a11y))
     print("\nCore dependencies:")
     for dep in report['core_deps']:
         ver = f" ({dep['version']})" if dep['version'] else ""
-        print(f"  [{'OK' if dep['available'] else 'MISSING'}] {dep['name']}{ver}")
+        print("  " + format_status_line('pass' if dep['available'] else 'fail', dep['name'], ver.strip() or ('available' if dep['available'] else 'missing'), a11y))
     print("\nOptional dependencies:")
     for dep in report['optional_deps']:
         ver = f" ({dep['version']})" if dep['version'] else ""
-        print(f"  [{'OK' if dep['available'] else '--'}] {dep['name']}{ver}")
+        print("  " + format_status_line('pass' if dep['available'] else 'info', dep['name'], ver.strip() or ('available' if dep['available'] else 'not installed'), a11y))
     gui = report['gui_readiness']
     print(f"\nGUI readiness (ready={gui['ready']}):")
     print(f"  gem-lab={gui['gem_lab_present']}  gtk_vte={gui['gtk_vte']['available']}  tkinter={gui['tkinter']['available']}  pyte={gui['pyte']['available']}  tkinterdnd2(opt)={gui['tkinterdnd2']['available']}")
     eps = report['local_endpoints']
     print("\nLocal Zoe loopback endpoints:")
-    print(f"  llama-server : {'online' if eps['llama_server']['available'] else 'offline'} ({eps['llama_server']['endpoint']})")
-    print(f"  ollama       : {'online' if eps['ollama']['available'] else 'offline'} ({eps['ollama']['endpoint']})")
-    print(f"  eliza-studio : {'online' if eps['eliza_studio']['available'] else 'offline'} ({eps['eliza_studio']['endpoint']})")
+    print("  " + format_status_line('info', 'llama-server', f"{'online' if eps['llama_server']['available'] else 'offline'} ({eps['llama_server']['endpoint']})", a11y))
+    print("  " + format_status_line('info', 'ollama', f"{'online' if eps['ollama']['available'] else 'offline'} ({eps['ollama']['endpoint']})", a11y))
+    print("  " + format_status_line('info', 'eliza-studio', f"{'online' if eps['eliza_studio']['available'] else 'offline'} ({eps['eliza_studio']['endpoint']})", a11y))
     print("\nBYO-agent CLIs:")
     for name, info in report['byo_agent_clis'].items():
         print(f"  {name:<8}: {'found' if info['available'] else 'not found'}")
     print("\nEnvironment keys configured (booleans only):")
     for key, present in report['env_keys_present'].items():
         print(f"  {key:<20}: {present}")
-    print("\nZoe Free-Token Mode: READY (Gear 1 ELIZA offline fallback active, cloud_tokens_used=0)")
+    print("\n" + format_status_line('pass', 'Zoe Offline / 0-Cloud-Token Mode', 'READY (Gear 1 ELIZA offline fallback active, cloud_tokens_used=0)', a11y))
 
 
 def cmd_gui(args):
@@ -1847,8 +1897,9 @@ def cmd_gui(args):
         cmd.extend(['--agent', agent_name])
     else:
         raw_cmd = [sys.executable, '-m', 'ablation.cli', 'zoe', '--mode', mode, '--repl']
-        if mode == 'zoe-auto' and '--repl' in getattr(launcher, 'zoe_free_command', lambda: [])():
-            cmd.append('--zoe-free')
+        zoe_offline_fn = getattr(launcher, 'zoe_offline_command', None)
+        if mode == 'zoe-auto' and callable(zoe_offline_fn) and '--repl' in zoe_offline_fn():
+            cmd.append('--zoe-offline')
         else:
             agent_cmd = subprocess.list2cmdline(raw_cmd) if os.name == 'nt' else shlex.join(raw_cmd)
             cmd.extend(['--agent-command', agent_cmd])
@@ -1888,6 +1939,8 @@ def cmd_headless(args):
 def cmd_super_re(args):
     from ablation.zoe_stem.amazon_models import resolve_amazon_profile
     from ablation.zoe_stem.cellgemma_re import CellGemmaResidualAnalyzer
+    from ablation.zoe_stem.router import constitutional_flags
+    from ablation.zoe_stem.safety_net import ZoeSafetyNet
     from ablation.zoe_stem.zoe_os_runtime import ZoeOSRuntime, route_sister_council
 
     synth, ctx = _synthesize_binary_triage_context(args.binary, va_arg=getattr(args, 'va', None))
@@ -1898,6 +1951,12 @@ def cmd_super_re(args):
         disasm=synth,
     )
     council = route_sister_council(f"super-re {args.binary} " + " ".join(ctx.get('callees', ())))
+    safety_telemetry = ZoeSafetyNet().measure(
+        prompt=f"Super-RE triage of {Path(args.binary).name}",
+        context=ctx,
+        mode="zoe-auto",
+        cloud_tokens_used=0,
+    )
     payload = {
         'contract': 'ablation-super-re/v1',
         'binary': str(Path(args.binary).expanduser().resolve()),
@@ -1906,6 +1965,8 @@ def cmd_super_re(args):
         'council': council,
         'amazon_profile': resolve_amazon_profile(allow_network=False),
         'zoe_os': ZoeOSRuntime().descriptor(),
+        'safety_net': safety_telemetry,
+        'constitutional': constitutional_flags(cloud_tokens_used=0),
     }
     if getattr(args, 'json', False):
         print(json.dumps(payload, indent=2))
@@ -1918,23 +1979,157 @@ def cmd_super_re(args):
 
 
 def cmd_tiers(args):
+    from ablation.a11y_cli import format_heading, format_status_line, resolve_accessibility
     from ablation.tiers import get_tiers_manifest
 
+    a11y = resolve_accessibility(
+        accessible=bool(getattr(args, 'accessible', False)),
+        no_color=bool(getattr(args, 'no_color', False)),
+    )
     manifest = get_tiers_manifest()
     if getattr(args, 'json', False):
         print(json.dumps(manifest, indent=2))
         return
-    print("Ablation Editions (Powered by Zoe Frontier)")
+    print(format_heading("Ablation Perpetual License ($500 One-Time Purchase)", a11y))
     for ed in manifest['editions']:
-        print(f"  - {ed['name']:<20} {ed['price']:<10} ({ed['billing']})")
-        print(f"      {ed['summary']}")
+        print(format_status_line('info', f"{ed['name']} ({ed['price']})", ed['billing'], a11y))
+        print(f"  {ed['summary']}")
+        for feat in ed.get('features', ()):
+            print(f"    - {feat}")
+    print(format_status_line('info', 'Free tier', 'None ($500 flat perpetual license only)', a11y))
+    print(format_status_line('info', 'Subscriptions', 'None (keep forever, teams & updates included)', a11y))
+
+
+def cmd_safety(args):
+    from ablation.a11y_cli import format_heading, format_status_line, resolve_accessibility
+    from ablation.emblem import render_terminal_emblem
+    from ablation.zoe_stem.safety_net import describe_safety_net
+
+    a11y = resolve_accessibility(
+        accessible=bool(getattr(args, 'accessible', False)),
+        no_color=bool(getattr(args, 'no_color', False)),
+    )
+    binary_ctx = None
+    if getattr(args, 'binary', None):
+        _, binary_ctx = _synthesize_binary_triage_context(args.binary)
+
+    report = describe_safety_net(
+        prompt=getattr(args, 'prompt', None),
+        binary_context=binary_ctx,
+        mode=getattr(args, 'mode', None) or 'zoe-auto',
+    )
+    if getattr(args, 'json', False):
+        print(json.dumps(report, indent=2))
+        return
+
+    print(render_terminal_emblem(accessible=a11y.accessible, no_color=a11y.no_color))
+    print(format_heading("Zoe Stability & Security Safety Net", a11y))
+    tel = report['telemetry']
+    meas = tel['measurements']
+    const = report['constitutional']
+    print(format_status_line('pass', 'Persona', report['persona'], a11y))
+    print(format_status_line('info', 'Execution Boundary', f"{tel['agent_execution_mode']} (user_agent_own_risk={tel['user_agent_own_risk']})", a11y))
+    print(format_status_line('pass', 'Firewall & DLP', f"active ({len(report['dlp_patterns_active'])} secret patterns)", a11y))
+    print("\nObjective Measurements:")
+    for k, v in meas.items():
+        print(f"  {k:<30}: {v}")
+    print(f"  {'merkle_receipt_sha384':<30}: {tel['merkle_receipt_sha384']}")
+    print("\nConstitutional Invariants:")
+    for k, v in const.items():
+        print(f"  {k:<30}: {v}")
+    print("\nSafety Background:")
+    for item in report['safety_background']:
+        print(f"  - {item['pillar']}: {item['role']}")
+
+
+def cmd_module(args):
+    from ablation.a11y_cli import format_status_line, resolve_accessibility
+    from ablation.module_builder import (
+        list_registered_modules,
+        register_module,
+        scaffold_module,
+        validate_module_file,
+    )
+
+    a11y = resolve_accessibility(
+        accessible=bool(getattr(args, 'accessible', False)),
+        no_color=bool(getattr(args, 'no_color', False)),
+    )
+    as_json = bool(getattr(args, 'json', False))
+    subcmd = args.module_command
+
+    if subcmd == 'create':
+        res = scaffold_module(
+            args.name,
+            template=args.template,
+            binary_path=getattr(args, 'binary', None),
+            va=getattr(args, 'va', None),
+            sink=getattr(args, 'sink', None),
+            description=getattr(args, 'description', None),
+            output_dir=getattr(args, 'output_dir', None),
+            register=bool(getattr(args, 'register', False)),
+            force=bool(getattr(args, 'force', False)),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(format_status_line('pass', f"Created module {res['name']}", res['path'], a11y))
+            print(format_status_line('info', 'SHA-256', res['sha256'], a11y))
+            if res['registered']:
+                print(format_status_line('pass', 'Registered', 'verified in local module store', a11y))
+        return
+
+    if subcmd == 'validate':
+        res = validate_module_file(args.path, binary_path=getattr(args, 'binary', None))
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(format_status_line('pass', f"Validated {res['name']}", f"sha256={res['sha256'][:16]}...", a11y))
+        return
+
+    if subcmd == 'register':
+        res = register_module(
+            args.path,
+            modules_dir=getattr(args, 'modules_dir', None),
+            force=bool(getattr(args, 'force', False)),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(format_status_line('pass', f"Registered {res['name']}", res['path'], a11y))
+        return
+
+    if subcmd == 'list':
+        items = list_registered_modules(modules_dir=getattr(args, 'modules_dir', None))
+        if as_json:
+            print(json.dumps({'modules': items, 'count': len(items)}, indent=2))
+        else:
+            if not items:
+                print(format_status_line('info', 'Custom modules', 'none registered', a11y))
+            else:
+                for it in items:
+                    tag = 'pass' if it.get('sha256_verified') else 'warn'
+                    print(format_status_line(tag, it['name'], f"{it.get('template', 'analyzer')} ({it['path']})", a11y))
+        return
+
+    raise SystemExit(f"error: unsupported module subcommand: {subcmd}")
 
 
 def main():
+    a11y_sub = argparse.ArgumentParser(add_help=False)
+    a11y_sub.add_argument('--accessible', action='store_true', default=argparse.SUPPRESS,
+                          help='screen-reader-friendly plain text output without ANSI escapes')
+    a11y_sub.add_argument('--no-color', action='store_true', default=argparse.SUPPRESS,
+                          help='suppress ANSI color codes (also honors NO_COLOR, CLICOLOR=0, TERM=dumb)')
+
     parser = argparse.ArgumentParser(
         prog='ablation',
         description='Semantic firmware analysis for vulnerability researchers.',
     )
+    parser.add_argument('--accessible', action='store_true', default=False,
+                        help='screen-reader-friendly plain text output without ANSI escapes')
+    parser.add_argument('--no-color', action='store_true', default=False,
+                        help='suppress ANSI color codes (also honors NO_COLOR, CLICOLOR=0, TERM=dumb)')
     sub = parser.add_subparsers(dest='command', metavar='<command>')
     sub.required = True
 
@@ -2309,31 +2504,30 @@ def main():
     p_sigs.set_defaults(func=cmd_sigs)
 
     # zoe
-    p_zoe = sub.add_parser('zoe', help='Zoe Frontier right-side AI agent, stem-layering, Amazon models, CellGemma & Zoe OS')
+    p_zoe = sub.add_parser('zoe', parents=[a11y_sub], help='Zoe Stability & Security agent, stem-layering, Amazon models, CellGemma & Zoe OS')
     p_zoe.add_argument('prompt', nargs='?', default=None, help='question or triage request (optional)')
     p_zoe.add_argument(
         '--mode',
-        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
         default=None,
         help='execution mode (default: ABLATION_AGENT_MODE or zoe-auto)',
     )
     p_zoe.add_argument('--binary', default=None, help='optional binary path for grounded triage')
     p_zoe.add_argument('--va', default=None, help='optional function virtual address (hex) for profile triage')
-    p_zoe.add_argument('--model', default=None, help='explicit model override')
+    p_zoe.add_argument('--model', default=None, help='explicit model override (any model ID accepted)')
     p_zoe.add_argument('--base-url', default=None, help='OpenAI-compatible or local loopback endpoint URL')
     p_zoe.add_argument('--agent-cmd', default=None, help='custom BYO CLI agent command string')
-    p_zoe.add_argument('--mcp-cmd', default=None, help='custom BYO MCP stdio server command string')
     p_zoe.add_argument('--offline', action='store_true', help='force offline zero-cloud-token mode')
     p_zoe.add_argument('--repl', action='store_true', help='Enter interactive line-by-line Zoe session for embedded terminals')
     p_zoe.add_argument('--json', action='store_true', help='emit structured JSON output')
     p_zoe.set_defaults(func=cmd_zoe)
 
     # headless
-    p_headless = sub.add_parser('headless', help='GUI-free batch reverse engineering & CI/CD pipeline engine')
+    p_headless = sub.add_parser('headless', parents=[a11y_sub], help='GUI-free batch reverse engineering & CI/CD pipeline engine')
     p_headless.add_argument('targets', nargs='+', help='one or more binary files to analyze headlessly')
     p_headless.add_argument(
         '--mode',
-        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
         default='zoe-auto',
         help='Zoe agent backend mode (default: zoe-auto)',
     )
@@ -2346,29 +2540,72 @@ def main():
     p_headless.set_defaults(func=cmd_headless)
 
     # super-re
-    p_super = sub.add_parser('super-re', help='unified CellGemma residual subtraction, 9-Sister Council, Amazon & Zoe-GEM OS analysis')
+    p_super = sub.add_parser('super-re', parents=[a11y_sub], help='unified CellGemma residual subtraction, 9-Sister Council, Amazon & Zoe-GEM OS analysis')
     p_super.add_argument('binary', help='target binary file')
     p_super.add_argument('--va', default=None, help='optional function virtual address (hex)')
     p_super.add_argument('--json', action='store_true', help='emit structured JSON output')
     p_super.set_defaults(func=cmd_super_re)
 
     # tiers
-    p_tiers = sub.add_parser('tiers', help='show Ablation Free, Essential, Headless, and Pro editions')
+    p_tiers = sub.add_parser('tiers', parents=[a11y_sub], help='show Ablation $500 flat perpetual one-time purchase license')
     p_tiers.add_argument('--json', action='store_true', help='emit structured JSON manifest')
     p_tiers.set_defaults(func=cmd_tiers)
 
+    # safety
+    p_safety = sub.add_parser('safety', parents=[a11y_sub], help='inspect Zoe stability & security safety background, telemetry, and constitutional invariants')
+    p_safety.add_argument('--prompt', default=None, help='optional prompt to measure through ZoeSafetyNet')
+    p_safety.add_argument('--binary', default=None, help='optional binary path to evaluate with untrusted context fencing')
+    p_safety.add_argument('--mode', default='zoe-auto', help='execution boundary mode to evaluate')
+    p_safety.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_safety.set_defaults(func=cmd_safety)
+
+    # module
+    p_module = sub.add_parser('module', parents=[a11y_sub], help='scaffold, AST-validate, register, and list custom reverse-engineering modules')
+    module_sub = p_module.add_subparsers(dest='module_command', metavar='<command>')
+    module_sub.required = True
+    p_mod_create = module_sub.add_parser('create', parents=[a11y_sub], help='scaffold a safe custom RE module')
+    p_mod_create.add_argument('name', help='module identifier (^[a-z][a-z0-9_]{1,63}$)')
+    p_mod_create.add_argument('--template', choices=['scanner', 'parser', 'taint', 'analyzer'], default='scanner')
+    p_mod_create.add_argument('--binary', default=None, help='optional binary path for read-only BinaryContext prefill')
+    p_mod_create.add_argument('--va', default=None, help='optional function virtual address (hex)')
+    p_mod_create.add_argument('--sink', default=None, help='optional target sink/API pattern hint')
+    p_mod_create.add_argument('--description', default=None, help='module description')
+    p_mod_create.add_argument('--output-dir', default=None, help='target output directory')
+    p_mod_create.add_argument('--register', action='store_true', help='register into local module store after creation')
+    p_mod_create.add_argument('--force', action='store_true', help='overwrite existing file/registration')
+    p_mod_create.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_mod_create.set_defaults(func=cmd_module)
+
+    p_mod_validate = module_sub.add_parser('validate', parents=[a11y_sub], help='AST-validate a custom RE module')
+    p_mod_validate.add_argument('path', help='path to module .py file')
+    p_mod_validate.add_argument('--binary', default=None, help='optional binary path context check')
+    p_mod_validate.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_mod_validate.set_defaults(func=cmd_module)
+
+    p_mod_reg = module_sub.add_parser('register', parents=[a11y_sub], help='validate and register a custom RE module with SHA-256 verification')
+    p_mod_reg.add_argument('path', help='path to module .py file')
+    p_mod_reg.add_argument('--modules-dir', default=None, help='custom modules store directory')
+    p_mod_reg.add_argument('--force', action='store_true', help='overwrite existing registration')
+    p_mod_reg.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_mod_reg.set_defaults(func=cmd_module)
+
+    p_mod_list = module_sub.add_parser('list', parents=[a11y_sub], help='list registered custom RE modules and SHA-256 verification status')
+    p_mod_list.add_argument('--modules-dir', default=None, help='custom modules store directory')
+    p_mod_list.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_mod_list.set_defaults(func=cmd_module)
+
     # doctor
-    p_doctor = sub.add_parser('doctor', help='check Python, deps, GUI readiness, Zoe Frontier, Amazon models, and BYO agents')
+    p_doctor = sub.add_parser('doctor', parents=[a11y_sub], help='check Python, deps, GUI readiness, Zoe Safety Net, Amazon models, and BYO agents')
     p_doctor.add_argument('--json', action='store_true', help='emit structured JSON diagnostic report')
     p_doctor.set_defaults(func=cmd_doctor)
 
     # gui / workbench
     for gui_name in ('gui', 'workbench'):
-        p_gui = sub.add_parser(gui_name, help='launch the Ablation GEM Lab graphical workbench (Zoe right-side agent default)')
+        p_gui = sub.add_parser(gui_name, parents=[a11y_sub], help='launch the Ablation GEM Lab graphical workbench (Zoe right-side agent default)')
         p_gui.add_argument('target', nargs='?', default=None, help='optional binary file or workspace directory')
         p_gui.add_argument(
             '--mode',
-            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
             default='zoe-auto',
             help='embedded Zoe or BYO-agent mode (default: zoe-auto)',
         )

@@ -113,6 +113,7 @@ class HeadlessEngine:
             "cellgemma_residual": residual,
             "council": council,
             "zoe_triage": zoe_res.to_dict(),
+            "safety_net": zoe_res.safety_net,
             "receipt": receipt,
             "constitutional": constitutional_flags(cloud_tokens_used=zoe_res.cloud_tokens_used),
         }

@@ -136,9 +136,8 @@ The final ledger records all 115 documents in README order, their revisions, and
 | 111 | [engine-pattern-library.md](../reference-modules/engine-pattern-library.md) | Reviewed; no revision required | Target example retained; full-suite baseline |
 | 112 | [attandck-labeling.md](../reference-modules/attandck-labeling.md) | Reviewed; no revision required | Target example retained; full-suite baseline |
 | 113 | [dependency-and-supply-chain-tooling.md](../reference-modules/dependency-and-supply-chain-tooling.md) | Revised and reviewed | Target example retained; full-suite baseline |
-| 114 | [binary-ninja-plugin.md](../reference-modules/binary-ninja-plugin.md) | Revised and reviewed | Target example retained; full-suite baseline |
-| 115 | [analysis-rubric.md](../prompts/analysis-rubric.md) | Revised and reviewed | Guide review; API execution not applicable |
-| 116 | [android-cross-layer.md](../reference-modules/android-cross-layer.md) | Added and reviewed | Extensive CLI/API reference plus hands-on tutorial; B-Unit integration and converged trace; FORGE closure linked |
+| 114 | [analysis-rubric.md](../prompts/analysis-rubric.md) | Revised and reviewed | Guide review; API execution not applicable |
+| 115 | [android-cross-layer.md](../reference-modules/android-cross-layer.md) | Added and reviewed | Extensive CLI/API reference plus hands-on tutorial; B-Unit integration and converged trace; FORGE closure linked |
 
 ## Final verification
 

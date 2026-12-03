@@ -1,17 +1,18 @@
-"""Dual-Mode AI Provider Engine: Zoe Free-Token Mode & BYO-Agent Adapters.
+"""Dual-Mode AI Provider Engine: Zoe Offline / 0-Cloud-Token Mode & BYO-Agent Adapters.
 
 Supports:
-  - Zoe Free-Token Mode (0 cloud tokens):
+  - Zoe Offline / 0-Cloud-Token Mode (0 cloud tokens):
       * `zoe-auto`: Kloster A_tau(p) stem routing -> live loopback LLM if available, else Gear 1 ELIZA
       * `zoe-eliza`: Deterministic Gear 1 Zoe-ELIZA (<5 ms, 0 cloud tokens)
       * `zoe-local`: Loopback llama-server (:8080) or Ollama (:11434) with optional fallback
-  - Bring-Your-Own-Agent (BYO-Agent) Mode:
+  - Bring-Your-Own-Agent (BYO-LLM / BYO-Agent) Mode (at user's own risk with Zoe Safety Net):
       * `anthropic`: Anthropic SDK (ANTHROPIC_API_KEY) or isolated `claude -p -` CLI fallback
-      * `openai`: OpenAI SDK or pure-stdlib HTTP client for OpenAI / OpenAI-compatible endpoints
+      * `openai`: OpenAI SDK or pure-stdlib HTTP client for any OpenAI-compatible endpoint
       * `gemini`: Google GenAI SDK or pure-stdlib REST client
+      * `amazon-ergo` / `bedrock`: Amazon-FMR/Ergo, Bedrock Converse (Nova/Titan), OpenRouter, or vLLM
       * `cli`: User-configured CLI agent (`kimi`, `claude`, `codex`, custom command)
-      * `mcp`: Bounded stdio JSON-RPC 2.0 MCP agent / tool call
 
+Accepts any model ID verbatim without closed allowlists.
 Never logs, prints, or persists API keys.
 """
 
@@ -45,6 +46,11 @@ from .router import (
     probe_local_qwen,
     route_stem,
 )
+from .safety_net import (
+    SAFETY_NET_OWNER,
+    ZoeSafetyNet,
+    resolve_execution_boundary,
+)
 
 
 VALID_MODES = (
@@ -57,7 +63,6 @@ VALID_MODES = (
     "openai",
     "gemini",
     "cli",
-    "mcp",
 )
 
 _DISALLOWED_CLAUDE_TOOLS = "Bash,Edit,Write,MultiEdit,WebSearch,WebFetch,Workflow,Agent,Task"
@@ -89,7 +94,6 @@ class ProviderConfig:
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     cli_command: Optional[List[str]] = None
-    mcp_command: Optional[List[str]] = None
     offline_only: bool = False
     probe_local: bool = True
     strict_local: bool = False
@@ -99,8 +103,10 @@ class ProviderConfig:
         self.mode = str(self.mode or "zoe-auto").strip().lower()
         if self.mode not in VALID_MODES:
             raise ValueError(f"Unsupported mode {self.mode!r}; expected one of {VALID_MODES}")
+        if self.model is not None:
+            stripped_model = str(self.model).strip()
+            self.model = stripped_model or None
         self.cli_command = _normalize_cmd(self.cli_command)
-        self.mcp_command = _normalize_cmd(self.mcp_command)
         if isinstance(self.timeout_sec, bool) or self.timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive")
 
@@ -118,6 +124,11 @@ class ProviderResult:
     fallback_reason: Optional[str] = None
     stem_decision: Optional[Dict[str, Any]] = None
     constitutional: Dict[str, Any] = field(default_factory=dict)
+    agent_execution_mode: str = "zoe_local_offline"
+    user_agent_own_risk: bool = False
+    safety_net_owner: str = SAFETY_NET_OWNER
+    risk_notice: Optional[str] = None
+    safety_net: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if not self.constitutional:
@@ -135,6 +146,11 @@ class ProviderResult:
             "fallback_applied": self.fallback_applied,
             "fallback_reason": self.fallback_reason,
             "stem_decision": dict(self.stem_decision) if self.stem_decision is not None else None,
+            "agent_execution_mode": self.agent_execution_mode,
+            "user_agent_own_risk": self.user_agent_own_risk,
+            "safety_net_owner": self.safety_net_owner,
+            "risk_notice": self.risk_notice,
+            "safety_net": dict(self.safety_net) if self.safety_net is not None else None,
             "constitutional": dict(self.constitutional),
         }
 
@@ -146,7 +162,6 @@ def resolve_provider_config(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     cli_command: Sequence[str] | str | None = None,
-    mcp_command: Sequence[str] | str | None = None,
     offline_only: bool = False,
     probe_local: bool = True,
     strict_local: bool = False,
@@ -157,7 +172,13 @@ def resolve_provider_config(
     if offline_only and resolved_mode not in {"zoe-auto", "zoe-eliza", "zoe-local"}:
         resolved_mode = "zoe-auto"
 
-    resolved_base = base_url
+    # Precedence: explicit model (--model) > ABLATION_LLM_MODEL > provider default
+    env_model = os.environ.get("ABLATION_LLM_MODEL", "").strip() or None
+    resolved_model = (str(model).strip() if model is not None and str(model).strip() else None) or env_model
+
+    # Precedence: explicit base_url (--base-url) > ABLATION_LLM_BASE_URL > provider env
+    env_base_url = os.environ.get("ABLATION_LLM_BASE_URL", "").strip() or None
+    resolved_base = (str(base_url).strip() if base_url is not None and str(base_url).strip() else None) or env_base_url
     if not resolved_base:
         if resolved_mode in {"zoe-auto", "zoe-local"}:
             resolved_base = os.environ.get("ABLATION_LOCAL_URL", "").strip() or DEFAULT_LOCAL_QWEN_URL
@@ -190,11 +211,10 @@ def resolve_provider_config(
 
     return ProviderConfig(
         mode=resolved_mode,
-        model=model,
+        model=resolved_model,
         api_key=resolved_key,
         base_url=resolved_base,
         cli_command=_normalize_cmd(cli_command),
-        mcp_command=_normalize_cmd(mcp_command),
         offline_only=bool(offline_only),
         probe_local=bool(probe_local),
         strict_local=bool(strict_local),
@@ -203,11 +223,12 @@ def resolve_provider_config(
 
 
 class AgentProvider:
-    """Executes prompts against Zoe free-token modes or BYO-Agent providers."""
+    """Executes prompts against Zoe Offline / 0-Cloud-Token modes or BYO-Agent providers."""
 
-    def __init__(self, config: ProviderConfig) -> None:
+    def __init__(self, config: ProviderConfig, *, safety_net: Optional[ZoeSafetyNet] = None) -> None:
         self.config = config
         self._eliza = Gear1ElizaEngine()
+        self.safety_net = safety_net or ZoeSafetyNet()
 
     def run(
         self,
@@ -224,27 +245,69 @@ class AgentProvider:
         if self.config.offline_only and mode not in {"zoe-auto", "zoe-eliza", "zoe-local"}:
             mode = "zoe-auto"
 
+        out_guard = self.safety_net.guard_outbound(
+            cleaned or "triage",
+            context=context,
+            mode=mode,
+            cloud_tokens_used=0,
+        )
+        if out_guard.blocked:
+            return ProviderResult(
+                text=out_guard.refusal_text or "Constitutional safety boundary triggered.",
+                provider=mode,
+                model=self.config.model or "zoe-safety-firewall",
+                tier="safety_firewall",
+                input_tokens=0,
+                output_tokens=0,
+                cloud_tokens_used=0,
+                agent_execution_mode=out_guard.agent_execution_mode,
+                user_agent_own_risk=out_guard.user_agent_own_risk,
+                safety_net_owner=out_guard.safety_net_owner,
+                risk_notice=out_guard.risk_notice,
+                safety_net=out_guard.telemetry,
+                constitutional=constitutional_flags(cloud_tokens_used=0),
+            )
+
+        safe_prompt = out_guard.scrubbed_prompt
+        safe_context = out_guard.scrubbed_context if isinstance(out_guard.scrubbed_context, Mapping) else context
+
         if mode == "zoe-eliza":
-            return self._run_zoe_eliza(cleaned or "triage", context=context)
-        if mode == "zoe-local":
-            return self._run_zoe_local(cleaned or "triage", system=system, context=context)
-        if mode == "zoe-auto":
-            return self._run_zoe_auto(cleaned or "triage", system=system, context=context)
-        if mode == "amazon-ergo":
-            return self._run_amazon(cleaned or "triage", system=system, context=context, preferred_backend=None)
-        if mode == "bedrock":
-            return self._run_amazon(cleaned or "triage", system=system, context=context, preferred_backend="bedrock")
-        if mode == "openai":
-            return self._run_openai(cleaned, system=system)
-        if mode == "anthropic":
-            return self._run_anthropic(cleaned, system=system)
-        if mode == "gemini":
-            return self._run_gemini(cleaned, system=system)
-        if mode == "cli":
-            return self._run_cli(cleaned, system=system)
-        if mode == "mcp":
-            return self._run_mcp(cleaned, system=system, context=context)
-        raise ValueError(f"Unsupported mode: {mode!r}")
+            result = self._run_zoe_eliza(safe_prompt, context=safe_context)
+        elif mode == "zoe-local":
+            result = self._run_zoe_local(safe_prompt, system=system, context=safe_context)
+        elif mode == "zoe-auto":
+            result = self._run_zoe_auto(safe_prompt, system=system, context=safe_context)
+        elif mode == "amazon-ergo":
+            result = self._run_amazon(safe_prompt, system=system, context=safe_context, preferred_backend=None)
+        elif mode == "bedrock":
+            result = self._run_amazon(safe_prompt, system=system, context=safe_context, preferred_backend="bedrock")
+        elif mode == "openai":
+            result = self._run_openai(safe_prompt, system=system)
+        elif mode == "anthropic":
+            result = self._run_anthropic(safe_prompt, system=system)
+        elif mode == "gemini":
+            result = self._run_gemini(safe_prompt, system=system)
+        elif mode == "cli":
+            result = self._run_cli(safe_prompt, system=system)
+        else:
+            raise ValueError(f"Unsupported mode: {mode!r}")
+
+        in_guard = self.safety_net.guard_inbound(
+            result.text,
+            prompt=safe_prompt,
+            mode=mode,
+            has_context=out_guard.untrusted_context_fenced,
+            cloud_tokens_used=result.cloud_tokens_used,
+        )
+        exec_mode, own_risk, risk_notice = resolve_execution_boundary(mode)
+        result.text = in_guard.text
+        result.agent_execution_mode = exec_mode
+        result.user_agent_own_risk = own_risk
+        result.safety_net_owner = SAFETY_NET_OWNER
+        result.risk_notice = risk_notice
+        result.safety_net = in_guard.telemetry
+        result.constitutional = constitutional_flags(cloud_tokens_used=result.cloud_tokens_used)
+        return result
 
     def _run_zoe_eliza(
         self,
@@ -420,7 +483,12 @@ class AgentProvider:
         )
 
     def _run_openai(self, prompt: str, *, system: str = "") -> ProviderResult:
-        base_url = (self.config.base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        base_url = (
+            self.config.base_url
+            or os.environ.get("ABLATION_LLM_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
         loopback = _is_loopback_url(base_url)
         api_key = self.config.api_key or os.environ.get("OPENAI_API_KEY") or ""
         if not loopback and not api_key:
@@ -485,6 +553,8 @@ class AgentProvider:
             except ImportError as exc:
                 raise RuntimeError("anthropic package is required when ANTHROPIC_API_KEY is set") from exc
             kwargs: Dict[str, Any] = {"api_key": api_key}
+            if self.config.base_url:
+                kwargs["base_url"] = self.config.base_url
             workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID", "")
             if workspace_id:
                 kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
@@ -656,106 +726,6 @@ class AgentProvider:
             provider="cli",
             model=self.config.model or os.path.basename(cmd[0]),
             tier="byo_cli",
-            input_tokens=0,
-            output_tokens=0,
-            cloud_tokens_used=0,
-            constitutional=constitutional_flags(cloud_tokens_used=0),
-        )
-
-    def _run_mcp(
-        self,
-        prompt: str,
-        *,
-        system: str = "",
-        context: Optional[Mapping[str, Any]] = None,
-    ) -> ProviderResult:
-        cmd = list(self.config.mcp_command or [])
-        if not cmd:
-            raise RuntimeError("mcp mode requires mcp_command (or --mcp-cmd)")
-
-        req_init = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "ablation-zoe", "version": "1.0.0"},
-            },
-        }
-        notif_init = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
-        req_call = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "sampling/createMessage",
-            "params": {
-                "messages": [{"role": "user", "content": {"type": "text", "text": prompt}}],
-                "systemPrompt": system or "Authorized defensive reverse engineering assistant.",
-                "maxTokens": 1024,
-                "metadata": {"task": (context or {}).get("task", "triage")},
-            },
-        }
-        wire = "\n".join(json.dumps(msg, ensure_ascii=True) for msg in (req_init, notif_init, req_call)) + "\n"
-
-        with tempfile.TemporaryDirectory() as cwd:
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    input=wire,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.config.timeout_sec,
-                    cwd=cwd,
-                    shell=False,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise RuntimeError(f"MCP server failed: {exc}") from exc
-
-        if proc.returncode != 0:
-            raise RuntimeError(f"MCP server exit {proc.returncode}: {(proc.stderr or proc.stdout)[:300]}")
-
-        responses: List[Dict[str, Any]] = []
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                if isinstance(obj, dict):
-                    responses.append(obj)
-            except json.JSONDecodeError:
-                continue
-
-        target_resp = next((r for r in responses if r.get("id") == 2), None)
-        if target_resp is None and responses:
-            target_resp = responses[-1]
-        if target_resp is None:
-            raise RuntimeError("MCP server returned no JSON-RPC response")
-        if "error" in target_resp and target_resp["error"]:
-            raise RuntimeError(f"MCP error: {target_resp['error']}")
-
-        result_obj = target_resp.get("result") or {}
-        text = ""
-        if isinstance(result_obj, dict):
-            content = result_obj.get("content")
-            if isinstance(content, dict) and "text" in content:
-                text = str(content["text"]).strip()
-            elif isinstance(content, list):
-                text = "".join(
-                    str(item.get("text", ""))
-                    for item in content
-                    if isinstance(item, dict)
-                ).strip()
-            elif isinstance(result_obj.get("text"), str):
-                text = result_obj["text"].strip()
-        if not text:
-            text = json.dumps(result_obj, ensure_ascii=True)
-
-        return ProviderResult(
-            text=text,
-            provider="mcp",
-            model=self.config.model or os.path.basename(cmd[0]),
-            tier="byo_mcp",
             input_tokens=0,
             output_tokens=0,
             cloud_tokens_used=0,

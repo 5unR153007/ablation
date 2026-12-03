@@ -433,5 +433,4 @@ Uncovered: 6 (1%)
   ablation/cli.py | code-ablation | 1317 lines | suggested: A??
   ablation/export/json_export.py | code-ablation | 66 lines | suggested: A??
   ablation/export/sarif.py | code-ablation | 202 lines | suggested: A??
-  ablation/integrations/binja_plugin.py | code-ablation | 221 lines | suggested: A??
   docs/demo_curl.py | code-other | 126 lines | suggested: ??

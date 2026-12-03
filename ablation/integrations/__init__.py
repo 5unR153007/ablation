@@ -1,1 +1,3 @@
-# Ablation integrations: Binary Ninja plugin, IDA script, VS Code extension scaffold.
+"""Ablation standalone platform package (external third-party IDE plugins removed)."""
+
+__all__: list[str] = []

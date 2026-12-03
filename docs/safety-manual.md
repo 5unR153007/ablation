@@ -33,7 +33,7 @@ TCL3 applies to modules where a false negative missed finding could propagate in
 | LA64MaxNotMinScanner | `ablation/analyzers/loongarch64_max_not_min_scanner.py` | GCC max-not-min bug CRITICAL |
 | WindowsPoolTaintTracker | `ablation/analyzers/windows_pool_taint_tracker.py` | Windows kernel pool taint |
 
-Other Ablation modules (`BinaryContext`, `SemanticSearcher`, utility parsers) are not TCL3 scope and do not require safety manual coverage.
+Other Ablation modules such as `BinaryContext`, `SemanticSearcher`, and utility parsers are not TCL3 scope and do not require safety manual coverage.
 
 ---
 
@@ -111,3 +111,45 @@ This safety manual is maintained alongside the Ablation codebase. It is updated 
 **Source document:** `docs/standards-ablation.md` §2.5 the section this file extracts 
 **Known anomalies:** `docs/reference-anomalies/` 
 **Qualification plan:** `docs/standards-ablation.md` §10 compliance matrix
+
+---
+
+## 8. Zoe Stability & Security Safety Net (`ablation/zoe_stem/safety_net.py`)
+
+Zoe is optimized specifically for Ablation as the **personification of stability and security**. Every interactive session (`ablation zoe`, `gem launch`, or `ablation gui`), headless batch run (`ablation headless`), and BYO-LLM / BYO-agent invocation passes through `ZoeSafetyNet` (`ablation-zoe-safety-net/v1`).
+
+### 8.1 Documented Safety Background
+
+1. **Autonomy Equation `A(S)` by Nicholas Michael Kloster, March 2026:** Computes total behavioral freedom `A(S)` and decomposed `A_refusal`, `A_compliance`, and `A_neutral` over defensive reverse-engineering action categories so refusal integrity and safe exploration remain objectively measurable.
+2. **Operational Metacognition `A_tau(p)` & `K_phi(p)` (`ablation/zoe_stem/metacognition.py`):** Prevents premature hypothesis collapse onto unverified vulnerability claims when static binary provenance is thin.
+3. **Theorem 15 Multi-Agent Consensus & Abstention Arbitration:** Guards against echo-chamber agreement and surfaces explicit abstention when supporting evidence is below threshold.
+4. **Constitutional & Prompt-Injection Firewall:** Enforces `directive_violation()` with NFKD Unicode homoglyph normalization, untrusted binary data fencing so symbols, strings, paths, and decompiled bytes are treated strictly as data, `shell=False` subprocess policy, loopback SSRF validation, and ordered outbound DLP secret redaction (`redact_secrets()` runs before directive evaluation and receipt emission).
+5. **CNSA 2.0 SHA-384 Merkle Receipt Chain:** Thread-safe `MerkleReceiptChain` binds each safety evaluation to a tamper-evident 96-character hex SHA-384 receipt.
+
+### 8.2 Objective Safety Measurements
+
+Run `ablation safety [--prompt TEXT] [--binary PATH] [--json]` or open the **Zoe Safety Net** status view inside GEM Lab (`Alt+O`) to inspect live telemetry:
+
+- `directive_violations_blocked`: count of prompt-injection or policy-bypass attempts stopped by the firewall.
+- `secrets_redacted_count` & `redacted_categories`: count and classes of API keys, tokens, or private keys scrubbed prior to logging or outbound transport.
+- `untrusted_context_fenced`: confirms binary strings/metadata are isolated from instruction channels.
+- `a_tau_breadth` & `k_phi_integral`: Kloster operational metacognition breadth metrics computed deterministically from plain-text turns without requiring token logprobs.
+- `a_s_autonomy`, `a_refusal`, `a_compliance`, `a_neutral`: Kloster Autonomy Equation decomposition.
+- `external_actions`: always `0` inside advisory analysis.
+- `merkle_receipt_sha384`: SHA-384 Merkle chain digest covering the evaluation.
+
+### 8.3 Bring-Your-Own LLM / Agent Boundary
+
+Users may connect any LLM model (`--mode openai`, `--mode zoe-local`, `--mode anthropic`, `--mode gemini`, `--mode bedrock`, or `--mode amazon-ergo`) or external AI agent CLI (`--mode cli --agent-cmd ...`). External agents and cloud models execute under the user's own credentials and agent policy **at the user's own risk** (`agent_execution_mode="byo_user_agent"` and `user_agent_own_risk=True`) while Ablation supplies the reverse-engineering utility and the Zoe Stability & Security safety net.
+
+### 8.4 Constitutional Invariants (Enforced Globally)
+
+All 7 constitutional flags are enforced across CLI, Python APIs, and GEM Lab UI:
+
+- `advisory_only=True`
+- `clinical_action_authorized=False`
+- `cure_claim=False`
+- `wet_lab_validation_required=True`
+- `sentience_claimed=False`
+- `zoe_clone_claimed=False`
+- `l5_agi_qualified=False`

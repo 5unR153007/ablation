@@ -4,13 +4,13 @@
 
 ## v2.96.0
 
-**Zoe Free-Token & BYO-Agent Dual Execution, Packaging Reliability, and Commercial Readiness.**
+**Zoe Offline / 0-Cloud-Token & BYO-Agent Dual Execution, Packaging Reliability, and Commercial Readiness.**
 
-- Added self-contained `ablation.zoe_stem` package (Kloster $A_\tau(p)$ / $K_\phi(p)$ operational metacognition, Theorem 15 consensus arbitration, Gear-1 deterministic Zoe-ELIZA `<5 ms` / `0` cloud tokens, loopback `local_qwen` / `ollama` / `eliza_studio` router, and unified `ProviderConfig` / `AgentProvider` adapters for `zoe-auto`, `zoe-eliza`, `zoe-local`, Anthropic, OpenAI, Gemini, CLI, and MCP).
+- Added self-contained `ablation.zoe_stem` package (Kloster $A_\tau(p)$ / $K_\phi(p)$ operational metacognition, Theorem 15 consensus arbitration, Gear-1 deterministic Zoe-ELIZA `<5 ms` / `0` cloud tokens, loopback `local_qwen` / `ollama` / `eliza_studio` router, and unified `ProviderConfig` / `AgentProvider` adapters for `zoe-auto`, `zoe-eliza`, `zoe-local`, Anthropic, OpenAI, Gemini, and CLI).
 - Added `ablation zoe`, `ablation doctor`, and `ablation gui` (`ablation workbench`) CLI hooks, plus dual-mode `AgentLoop` integration preserving full backwards compatibility when `mode=None`.
 - Hardened `ablation.analyzers` startup via PEP 562 lazy `__getattr__` / `__dir__`, added missing `CppVtableReconstructorAnalyzer` (`VtableSpec`, `SlotSpec`, `TypePropSite`, `VtableReconstructorResult`) exports, and guarded `pyyaml` lazily inside `JunosTargetProfile.from_name()`.
 - Bumped package version to `2.96.0`, declared `pydantic>=2.0.0` in core dependencies and `requirements/base.txt`, and isolated optional extras (`byo-agent`, `gui`, `emulation` for `unicorn` due to its GPL-2.0-only C core, and `yaml`).
-- Hardened `gem-lab` for standalone and cross-Python deployments: moved `tkinterdnd2==0.7.0` to `[project.optional-dependencies] dnd` (`required=False` in `gem/safety.py` and non-blocking in `gem-lab/packaging/`), added `--zoe-free` support and fallback in `gem/cli.py`, `gem/lab_cli.py`, `gem/launcher.py`, `gem/safety.py`, and `gem/agent_bridge.py`, and added standalone `ablation.zoe_stem` fallback in `gem/autonomy.py`.
+- Hardened `gem-lab` for standalone and cross-Python deployments: moved `tkinterdnd2==0.7.0` to `[project.optional-dependencies] dnd` (`required=False` in `gem/safety.py` and non-blocking in `gem-lab/packaging/`), added `--zoe-offline` support and fallback in `gem/cli.py`, `gem/lab_cli.py`, `gem/launcher.py`, `gem/safety.py`, and `gem/agent_bridge.py`, and added standalone `ablation.zoe_stem` fallback in `gem/autonomy.py`.
 - Added `LICENSES-AND-ATTRIBUTIONS.md`, `docs/COMMERCIAL-AND-MONETIZATION.md`, scoped `.github-tos-audit.json`, isolated `tests/test_zoe_integration.py`, and `tests/test_packaging_reliability.py`.
 
 ## Unreleased

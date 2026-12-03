@@ -310,7 +310,6 @@ code-ablation|290|5|ablation/export/__init__.py
 code-ablation|1692|66|ablation/export/json_export.py
 code-ablation|6218|202|ablation/export/sarif.py
 code-ablation|86|1|ablation/integrations/__init__.py
-code-ablation|7539|221|ablation/integrations/binja_plugin.py
 other|3498|88|ablation/profiles/fortinet.yaml
 binary-fixture|935317|2951|assets/branding/ablation-1a-pink-ink-header-2560.png
 binary-fixture|377546|1127|assets/branding/ablation-1b-riveted-plate-header-1280.png
@@ -382,7 +381,6 @@ doc-other|5949|182|docs/i18n/vi/getting-started.md
 doc-other|21803|256|docs/i18n/zh/README.md
 doc-other|5066|182|docs/i18n/zh/getting-started.md
 doc-other|1998|41|docs/index.md
-doc-other|3137|112|docs/integrations/binja.md
 doc-other|4579|141|docs/integrations/claude-code.md
 doc-other|16695|283|docs/oreilly-book-improvements.md
 doc-other|58742|615|docs/overview.md
@@ -467,7 +465,6 @@ doc-refmod|6380|157|docs/reference-modules/binary-format-and-platform-identifica
 doc-refmod|9108|230|docs/reference-modules/binary-lifter-sh2a.md
 doc-refmod|13446|249|docs/reference-modules/binary-lifter.md
 doc-refmod|7184|137|docs/reference-modules/binary-lifting.md
-doc-refmod|6054|113|docs/reference-modules/binary-ninja-plugin.md
 doc-refmod|7611|128|docs/reference-modules/browser-extension-auditing.md
 doc-refmod|5879|135|docs/reference-modules/browser-extension-auditor.md
 doc-refmod|2662|70|docs/reference-modules/build-integrity-analyzer.md

@@ -79,7 +79,6 @@ Zero dedicated test files confirmed for most audit units (A01–A14, C01, M01–
 - **`ablation/cli.py`** (1317 lines, 30+ subcommands): the package's entire public CLI surface has no reference doc. The embedded `_RECENT_UPDATES` string (lines 401–581) is the only per-version changelog.
 - **`loongarch_decoder_v2.py`** (348 lines): no reference doc, no CLI wiring; reachable programmatically only.
 - **`ablation/export/`** (`json_export.py`, `sarif.py`): `write_sarif()` in json_export is identical to `write_json()` — not a SARIF validator.
-- **`ablation/integrations/binja_plugin.py`**: module docstring claims auto-annotation on binary open; not implemented.
 
 ### Misleading docs (top 3 by analyst impact)
 

@@ -4,8 +4,9 @@
 
 Binary RE toolkit for stripped firmware. No symbols. No source.
 
-**Version:** 2.95.0. Install: `pip install -e ~/ablation/`
-**GitHub:** `Ablation-Tool/ablation`. All repo ops via `gh` CLI. `mcp__github` is BANNED.
+**Version:** 3.0.0. Install: `pip install -e ~/ablation/`
+**Pricing:** Single flat **$500 one-time purchase** (teams & updates included, keep forever; zero free tier, zero subscriptions).
+**GitHub:** `Nicholas-Michael-Kloster/ablation` (via `Ablation-Tool` `gh` CLI profile). Zero MCP or plugin modes.
 
 ---
 
@@ -14,10 +15,11 @@ Binary RE toolkit for stripped firmware. No symbols. No source.
 ```
 ablation/
   core/          # parsers + platform detection (not for direct use)
-  analyzers/     # all analysis tools — the RE surface
+  analyzers/     # all analysis tools: the RE surface
+  zoe_stem/      # Zoe Stability & Security safety net, metacognition & BYO-LLM provider
   profiles/      # vendor-specific YAML sinks/safe patterns
 sweeps/          # standalone sweep scripts
-re/              # LOCAL ONLY — per-target findings + session state
+re/              # LOCAL ONLY: per-target findings + session state
 docs/            # module reference + tool selection guide
 tests/
 ```
@@ -83,14 +85,20 @@ See `docs/reference-modules/` for per-module constructor patterns and key method
 5. Write finding to `re/<vendor>/<target>_re.py` (NOT into ablation itself)
 6. Update `re/<vendor>/SESSION_<target>.md`
 
-**Custom scanner workflow:**
+**Custom scanner workflow (live module builder):**
 
 1. Confirm SemanticSearcher has no existing pattern (run a query first)
-2. Create `ablation/analyzers/<scanner_name>.py`; follow `length_underflow.py` as template
+2. Scaffold directly while reverse engineering: `ablation module create <scanner_name> --template scanner --binary <target> --register` (or `ablation/module_builder.py`); follow `length_underflow.py` as template
 3. Wire: `from_context(ctx)` classmethod, `scan()` → findings list, `report(findings)` → str
-4. Run on a known-positive binary first; analyze FPs (cross-BB clobber? trusted source? callee reads register?)
+4. Validate (`ablation module validate <path>`) and test on a known-positive binary first; analyze FPs (cross-BB clobber? trusted source? callee reads register?)
 5. Add to `docs/guide-tool-selection.md`
 6. Write `docs/reference-modules/<module>.md`. Open with "Why this exists" as numbered gaps.
+
+**Zoe Safety Net & BYO-LLM:**
+
+- Run `ablation safety --prompt "..." --json` to inspect Zoe Stability & Security telemetry, DLP secret redaction, Kloster `A(S)` / `A_tau(p)` / `K_phi(p)` metrics, and all 7 constitutional flags (`advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`).
+- External BYO LLMs and agents (`--mode openai --base-url ... --model ...` or `--mode cli --agent-cmd ...`) execute at the user's own risk under `ZoeSafetyNet`.
+- Use `--accessible` and `--no-color` (or `NO_COLOR=1`) for plain screen-reader-friendly CLI output.
 
 **Cross-version patch analysis:**
 
@@ -102,7 +110,7 @@ See `docs/reference-modules/` for per-module constructor patterns and key method
 
 ## Hard rules
 
-- **GitHub:** active account is `Ablation-Tool`. ALL repo ops via `gh` CLI. `mcp__github` is BANNED.
+- **GitHub:** active account is `Nicholas-Michael-Kloster` (`Ablation-Tool` keyring profile). ALL repo ops via `gh` CLI. Zero MCP or plugin dependencies.
 - **Push:** after every commit: `env HOME=/home/cowboy GIT_LFS_SKIP_SMUDGE=1 git push origin main`
 - **Edits:** main session only. Never fork or delegate ablation work.
 - **Repo integrity:** `~/ablation/` is never deleted, moved, or destructively modified.

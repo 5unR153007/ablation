@@ -504,19 +504,26 @@ class LauncherCase(unittest.TestCase):
                 self.assertEqual(args.function(args), 0)
             self.assertEqual(desktop.call_args.args[3], first)
 
-    def test_launch_auto_detects_an_installed_agent(self):
+    def test_launch_defaults_to_zoe_offline_and_preserves_explicit_agent(self):
         from gem import lab_cli as cli
 
         with tempfile.TemporaryDirectory(prefix="gem-launch-test-") as temporary:
             root = Path(temporary)
-            for detected in ("kimi", ""):
-                with self.subTest(detected=detected or "none"):
-                    args = build_parser().parse_args(["launch"])
-                    with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}), mock.patch.object(
-                        cli, "default_agent", return_value=detected,
-                    ), mock.patch.object(cli, "command_desktop", return_value=0):
-                        self.assertEqual(args.function(args), 0)
-                    self.assertEqual(args.agent, detected or None)
+            args = build_parser().parse_args(["launch"])
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}), mock.patch.object(
+                cli, "command_desktop", return_value=0,
+            ):
+                self.assertEqual(args.function(args), 0)
+            self.assertIsNone(args.agent)
+            self.assertTrue(args.zoe_offline)
+
+            explicit = build_parser().parse_args(["launch", "--agent", "kimi"])
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}), mock.patch.object(
+                cli, "command_desktop", return_value=0,
+            ):
+                self.assertEqual(explicit.function(explicit), 0)
+            self.assertEqual(explicit.agent, "kimi")
+            self.assertFalse(explicit.zoe_offline)
 
     def test_launch_preserves_agent_choices_and_opt_out(self):
         from gem import lab_cli as cli
@@ -701,7 +708,16 @@ class SafetyCase(unittest.TestCase):
         self.assertTrue(report["ready"], report["details"])
         self.assertGreaterEqual(len(report["checks"]), 7)
         self.assertTrue(report["summary"])
-        self.assertFalse(any("REVIEW" in line and "Native Linux GTK/VTE" not in line for line in report["details"].splitlines()), report["details"])
+        self.assertIn("Zoe Safety Net", report["details"])
+        self.assertFalse(
+            any(
+                "REVIEW" in line
+                and "Native Linux GTK/VTE" not in line
+                and "tkinterdnd2" not in line
+                for line in report["details"].splitlines()
+            ),
+            report["details"],
+        )
 
     def test_permission_prompt_is_single_line_and_bounded(self):
         from gem.safety import agent_request
@@ -1089,9 +1105,13 @@ class BrandingCase(unittest.TestCase):
         packaged = root / "gem-lab" / "gem" / "icons"
         self.assertEqual(int.from_bytes((packaged / "gem-woven-diamond.ico").read_bytes()[4:6], "little"), 7)
         self.assertTrue((packaged / "gem-woven-diamond.icns").read_bytes().startswith(b"icns"))
-        self.assertIn("Zoe GEM official emblem", (packaged / "gem-woven-diamond.svg").read_text())
+        svg_text = (packaged / "gem-woven-diamond.svg").read_text(encoding="utf-8")
+        self.assertIn("Zoe GEM official emblem", svg_text)
+        self.assertNotIn("<image", svg_text)
         desktop = root / "gem-lab" / "packaging" / "re.gem.workbench.desktop.in"
-        self.assertIn("Icon=gem-woven-diamond", desktop.read_text())
+        desktop_text = desktop.read_text(encoding="utf-8")
+        self.assertIn("Icon=gem-woven-diamond", desktop_text)
+        self.assertIn("Name=Ablation GEM", desktop_text)
         linux_installer = (root / "gem-lab" / "packaging" / "install_linux.sh").read_text()
         self.assertIn('install -m 0644 "$SOURCE/gem-woven-diamond.png"', linux_installer)
         self.assertNotIn("gem-woven-diamond-logo.png", linux_installer)

@@ -136,8 +136,8 @@ class GemLabHardeningTests(unittest.TestCase):
             content = (GEM_LAB_ROOT / "packaging" / script_name).read_text(encoding="utf-8")
             self.assertIn("check=False", content, f"{script_name} must keep tkinterdnd2 download non-fatal")
 
-    def test_safety_allows_missing_tkinterdnd2_and_resolves_zoe_free_executable(self):
-        from gem.safety import evaluate_safety
+    def test_safety_allows_missing_tkinterdnd2_and_resolves_zoe_offline_executable(self):
+        from gem.safety import evaluate_safety, evaluate_zoe_safety_net
 
         with mock.patch("subprocess.run", side_effect=AssertionError("audit must be read-only")):
             report = evaluate_safety([sys.executable, "-m", "ablation.cli", "zoe", "--repl"])
@@ -146,15 +146,35 @@ class GemLabHardeningTests(unittest.TestCase):
         self.assertFalse(dnd_check["required"])
         agent_check = next(item for item in report["checks"] if item["name"] == "AI agent")
         self.assertTrue(agent_check["ok"])
-        self.assertIn("Zoe Free-Token", agent_check["detail"])
+        self.assertIn("Zoe Offline / 0-Cloud-Token", agent_check["detail"])
+        zoe_net_check = next(item for item in report["checks"] if item["name"] == "Zoe Safety Net")
+        self.assertTrue(zoe_net_check["ok"])
+        self.assertTrue(report["zoe_safety_net"]["constitutional"]["advisory_only"])
+        self.assertFalse(report["zoe_safety_net"]["constitutional"]["sentience_claimed"])
+        self.assertTrue(report["zoe_safety_net"]["constitutional"]["wet_lab_validation_required"])
 
-    def test_agent_bridge_and_launcher_zoe_free_mode(self):
-        from gem.agent_bridge import prepare_agent_command
+        for cmd, expected_own_risk in (
+            ([sys.executable, "-m", "ablation.cli", "zoe", "--repl"], False),
+            (["custom-agent"], True),
+        ):
+            snap = evaluate_zoe_safety_net(cmd)
+            self.assertEqual(snap["user_agent_own_risk"], expected_own_risk)
+            receipt = snap.get("merkle_receipt_sha384", "")
+            self.assertEqual(len(receipt), 96, snap)
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in receipt), receipt)
+            self.assertGreaterEqual(snap["measurements"].get("a_tau_breadth", 0), 1)
+            self.assertTrue(snap["risk_notice"])
+
+    def test_agent_bridge_and_launcher_zoe_offline_mode(self):
+        from gem.agent_bridge import byo_agent_safety_notice, is_zoe_offline_command, prepare_agent_command
         from gem.events import Session
-        from gem.launcher import resolve_launch_agent, zoe_free_command
+        from gem.launcher import resolve_launch_agent, zoe_offline_command
 
-        zoe_cmd = zoe_free_command()
+        zoe_cmd = zoe_offline_command()
         self.assertEqual(zoe_cmd, [sys.executable, "-m", "ablation.cli", "zoe", "--repl"])
+        self.assertTrue(is_zoe_offline_command(zoe_cmd))
+        self.assertIn("Zoe Offline / 0-Cloud-Token", byo_agent_safety_notice(zoe_cmd))
+        self.assertIn("own risk", byo_agent_safety_notice(["custom-agent"]))
 
         with tempfile.TemporaryDirectory() as tmp:
             session = Session(Path(tmp) / "session", "/bin/true")
@@ -164,7 +184,7 @@ class GemLabHardeningTests(unittest.TestCase):
             self.assertNotIn("--agent-file", prepared)
             self.assertNotIn("--append-system-prompt", prepared)
 
-        # Fallback to zoe_free_command when no external CLI is present
+        # Fallback to zoe_offline_command when no external CLI is present
         agent, cmd = resolve_launch_agent(detector=lambda: "")
         self.assertIsNone(agent)
         self.assertEqual(cmd, zoe_cmd)
@@ -174,42 +194,154 @@ class GemLabHardeningTests(unittest.TestCase):
         self.assertIsNone(agent)
         self.assertIsNone(cmd)
 
-        # Explicit --zoe-free selects zoe_free_command even if kimi exists
-        agent, cmd = resolve_launch_agent(zoe_free=True, detector=lambda: "kimi")
+        # Explicit --zoe-offline selects zoe_offline_command even if kimi exists
+        agent, cmd = resolve_launch_agent(zoe_offline=True, detector=lambda: "kimi")
         self.assertIsNone(agent)
         self.assertEqual(cmd, zoe_cmd)
 
-    def test_gem_cli_and_lab_cli_accept_zoe_free(self):
+    def test_gem_cli_and_lab_cli_accept_zoe_offline(self):
         from gem.cli import _parser as gem_parser
         from gem.lab_cli import build_parser as lab_parser
 
-        lab_args = lab_parser().parse_args(["desktop", "/bin/true", "--zoe-free"])
-        self.assertTrue(lab_args.zoe_free)
-        launch_args = lab_parser().parse_args(["launch", "--zoe-free"])
-        self.assertTrue(launch_args.zoe_free)
+        lab_args = lab_parser().parse_args(["desktop", "/bin/true", "--zoe-offline"])
+        self.assertTrue(lab_args.zoe_offline)
+        launch_args = lab_parser().parse_args(["launch", "--zoe-offline"])
+        self.assertTrue(launch_args.zoe_offline)
 
-        cli_lab_args = gem_parser().parse_args(["lab", "/bin/true", "--session", "/tmp/s", "--zoe-free"])
-        self.assertTrue(cli_lab_args.zoe_free)
-        cli_launch_args = gem_parser().parse_args(["launch", "--zoe-free"])
-        self.assertTrue(cli_launch_args.zoe_free)
+        cli_lab_args = gem_parser().parse_args(["lab", "/bin/true", "--session", "/tmp/s", "--zoe-offline"])
+        self.assertTrue(cli_lab_args.zoe_offline)
+        cli_launch_args = gem_parser().parse_args(["launch", "--zoe-offline"])
+        self.assertTrue(cli_launch_args.zoe_offline)
+
+        with self.assertRaises(SystemExit):
+            lab_parser().parse_args(["desktop", "/bin/true", "--zoe-free"])
+        with self.assertRaises(SystemExit):
+            gem_parser().parse_args(["launch", "--zoe-free"])
+
+    def test_tk_build_custom_module_background_thread_and_zoe_safety_net(self):
+        import os
+        import time
+        import tkinter as tk
+        from gem.app import InvestigationApp
+        from gem.events import Session
+
+        try:
+            tk_root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No Tk display available")
+        tk_root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="gem-tk-mod-") as tmp:
+            modules_dir = Path(tmp) / "modules"
+            session = Session(Path(tmp) / "session", "/bin/true")
+            app = InvestigationApp(tk_root, session)
+            try:
+                self.assertIn("[ZOE SAFETY NET: ACTIVE]", app.zoe_safety_net_var.get())
+                self.assertEqual(app.module_builder_button.cget("text"), "Build Custom Module")
+                features = app.accessibility_features()
+                self.assertTrue(all(features.values()), features)
+
+                fake_proc = mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"name": "demo_scanner", "template": "scanner", "path": "/tmp/demo_scanner.py"}),
+                    stderr="",
+                )
+                with mock.patch("gem.app.subprocess.run", return_value=fake_proc) as mocked_run:
+                    app.build_custom_module(module_name="demo_scanner", template="scanner", description="test")
+                    deadline = time.monotonic() + 3.0
+                    while app.module_build_running and time.monotonic() < deadline:
+                        tk_root.update()
+                        time.sleep(0.01)
+                self.assertFalse(app.module_build_running)
+                mocked_run.assert_called_once()
+                called_cmd = mocked_run.call_args.args[0]
+                self.assertEqual(called_cmd[1:5], ["-m", "ablation.cli", "module", "create"])
+                self.assertIn("[PASS] Custom module 'demo_scanner' ready", app.counts_variable.get())
+
+                fake_err = mock.Mock(returncode=1, stdout="", stderr="cli unavailable")
+                with (
+                    mock.patch.dict(os.environ, {"ABLATION_MODULES_DIR": str(modules_dir)}),
+                    mock.patch("gem.app.subprocess.run", return_value=fake_err) as mocked_fallback_run,
+                ):
+                    app.build_custom_module(
+                        module_name="fallback_scanner",
+                        template="scanner",
+                        description="fallback test",
+                        register=True,
+                    )
+                    deadline = time.monotonic() + 3.0
+                    while app.module_build_running and time.monotonic() < deadline:
+                        tk_root.update()
+                        time.sleep(0.01)
+                self.assertFalse(app.module_build_running)
+                mocked_fallback_run.assert_called_once()
+                self.assertIn("[PASS] Custom module 'fallback_scanner' ready", app.counts_variable.get())
+                self.assertTrue((modules_dir / "fallback_scanner.py").is_file())
+                registry_file = modules_dir / "registry.json"
+                self.assertTrue(registry_file.is_file())
+                registry_payload = json.loads(registry_file.read_text(encoding="utf-8"))
+                self.assertIn("fallback_scanner", registry_payload.get("modules", {}))
+            finally:
+                app.close()
 
 
 class DocsAndComplianceTests(unittest.TestCase):
     def test_license_monetization_and_tos_allowlist(self):
         licenses_doc = (ROOT / "LICENSES-AND-ATTRIBUTIONS.md").read_text(encoding="utf-8")
         commercial_doc = (ROOT / "docs" / "COMMERCIAL-AND-MONETIZATION.md").read_text(encoding="utf-8")
+        readme_doc = (ROOT / "README.md").read_text(encoding="utf-8")
+        claude_doc = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        safety_doc = (ROOT / "docs" / "safety-manual.md").read_text(encoding="utf-8")
+        claude_code_doc = (ROOT / "docs" / "integrations" / "claude-code.md").read_text(encoding="utf-8")
+        nav_text = (ROOT / ".github" / "wiki" / "navigation.json").read_text(encoding="utf-8")
 
-        self.assertNotIn("\u2014", licenses_doc)
-        self.assertNotIn("\u2014", commercial_doc)
+        for label, text in (
+            ("LICENSES", licenses_doc),
+            ("COMMERCIAL", commercial_doc),
+            ("README", readme_doc),
+            ("CLAUDE", claude_doc),
+            ("SAFETY_MANUAL", safety_doc),
+            ("CLAUDE_CODE", claude_code_doc),
+        ):
+            self.assertNotIn("\u2014", text, label)
+            self.assertNotIn("companion", text.lower(), label)
+            self.assertNotIn("artificial", text.lower(), label)
+
         self.assertIn("GPL-3.0-or-later", licenses_doc)
         self.assertIn("GPL-2.0-only", licenses_doc)
         self.assertIn("cerotto", licenses_doc.lower())
         self.assertIn("Baobab", licenses_doc)
         self.assertIn("Vanilla Framework", licenses_doc)
-        self.assertIn("Ablation Free", commercial_doc)
-        self.assertIn("$1,099 / year", commercial_doc)
-        self.assertIn("Ablation Headless", commercial_doc)
-        self.assertIn("$8,599 / year", commercial_doc)
+
+        self.assertIn("$500", commercial_doc)
+        self.assertIn("One-time purchase", commercial_doc)
+        self.assertIn("Teams", commercial_doc)
+        self.assertNotIn("Ablation Free", commercial_doc)
+        self.assertNotIn("$1,099", commercial_doc)
+        self.assertNotIn("$8,599", commercial_doc)
+        self.assertNotIn("+$3,300", commercial_doc)
+        self.assertNotIn("MCP", commercial_doc)
+
+        self.assertIn("$500", readme_doc)
+        self.assertNotIn("Ablation Free", readme_doc)
+        self.assertNotIn("$1,099", readme_doc)
+        self.assertNotIn("$8,599", readme_doc)
+        self.assertNotIn("binja_plugin", readme_doc)
+        self.assertNotIn("binary-ninja-plugin", nav_text)
+        self.assertFalse((ROOT / "docs" / "integrations" / "binja.md").exists())
+        self.assertFalse((ROOT / "docs" / "reference-modules" / "binary-ninja-plugin.md").exists())
+        self.assertNotIn("MCP server coming soon", claude_code_doc)
+
+        for doc_name, doc_text in (("README", readme_doc), ("safety-manual", safety_doc)):
+            for flag in (
+                "advisory_only=True",
+                "clinical_action_authorized=False",
+                "cure_claim=False",
+                "wet_lab_validation_required=True",
+                "sentience_claimed=False",
+                "zoe_clone_claimed=False",
+                "l5_agi_qualified=False",
+            ):
+                self.assertIn(flag, doc_text, f"Missing {flag} in {doc_name}")
 
         tos = json.loads((ROOT / ".github-tos-audit.json").read_text(encoding="utf-8"))
         self.assertEqual(tos["schema_version"], 1)

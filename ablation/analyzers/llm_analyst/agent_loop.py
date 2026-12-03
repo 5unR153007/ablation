@@ -1,18 +1,19 @@
 """
-agent_loop.py — Single-shot LLM analysis of binary functions.
+agent_loop.py - Single-shot LLM analysis of binary functions.
 
 Sends pre-fetched binary data (disassembly, strings, imports, CFG) in one
-prompt; returns a structured AnalysisResult.  Two transport backends:
+prompt; returns a structured AnalysisResult. Two transport backends on the
+legacy path, plus unified AgentProvider / BYO-LLM routing via ZoeSafetyNet:
 
-  SDK (preferred): uses anthropic.Anthropic().messages.create() — requires
-    ANTHROPIC_API_KEY env var or explicit api_key= argument.  Returns real
+  SDK (preferred): uses anthropic.Anthropic().messages.create() - requires
+    ANTHROPIC_API_KEY env var or explicit api_key= argument. Returns real
     token counts for the execution log.
 
-  CLI (fallback): shells out to `claude -p -` via subprocess.  Used when no
-    API key is available (e.g., oauth-only sessions).  Token counts are 0.
+  CLI (fallback): shells out to `claude -p -` via subprocess. Used when no
+    API key is available (e.g., oauth-only sessions). Token counts are 0.
 
 Cascade routing (book Ch. 8 pattern): model is auto-selected per task unless
-overridden with model=.  Cheap tasks (naming, struct) use a fast model;
+overridden with model=. Cheap tasks (naming, struct) use a fast model;
 complex tasks (exploit chain) use the full model.
 
 Public API is unchanged: AgentLoop, AnalysisResult, run(), run_patch(),
@@ -23,7 +24,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import tempfile
 import time
@@ -34,26 +34,27 @@ from .tool_registry import ToolRegistry
 from .context_builder import ContextBuilder
 from .rag_retriever import RAGRetriever
 from .schemas import AnalysisOutput, parse_analysis_output
+from ablation.zoe_stem.safety_net import BYO_RISK_NOTICE, SAFETY_NET_OWNER, ZoeSafetyNet
 
-# ── cascade routing ────────────────────────────────────────────────────────────
-# Maps task name → model tier.  Only ~20% of tasks (exploit_chain) justify the
-# full frontier model.  Callers can override per-instance with model=.
+# -- cascade routing -----------------------------------------------------------
+# Maps task name -> model tier. Only ~20% of tasks (exploit_chain) justify the
+# full frontier model. Callers can override per-instance with model=.
 
 _MODEL_FOR_TASK: dict[str, str] = {
-    'name_function':     'claude-haiku-4-5',
+    'name_function':      'claude-haiku-4-5',
     'struct_reconstruct': 'claude-haiku-4-5',
-    'vuln_hypothesis':   'claude-sonnet-4-6',
-    'patch_analysis':    'claude-sonnet-4-6',
-    'exploit_chain':     'claude-opus-4-7',
+    'vuln_hypothesis':    'claude-sonnet-4-6',
+    'patch_analysis':     'claude-sonnet-4-6',
+    'exploit_chain':      'claude-opus-4-7',
 }
 _DEFAULT_TASK_MODEL = 'claude-sonnet-4-6'
 
-# Appended to every prompt — overrides the ContextBuilder "call done()/tools"
+# Appended to every prompt - overrides the ContextBuilder "call done()/tools"
 # instructions since no tools are wired in the child session.
 _JSON_INSTRUCTION = (
     '\n\n[OUTPUT INSTRUCTIONS]\n'
     'All binary data is pre-loaded above. No tool calls are available.\n'
-    'Respond with ONLY a valid JSON object — no prose, no markdown fences:\n'
+    'Respond with ONLY a valid JSON object - no prose, no markdown fences:\n'
     '{"name": "snake_case_name", "role": "ROLE_FROM_TAXONOMY", '
     '"confidence": 0.0, "rationale": "explanation", "vuln_notes": ""}'
 )
@@ -62,7 +63,7 @@ _JSON_INSTRUCTION = (
 _DISALLOWED_TOOLS = 'Bash,Edit,Write,MultiEdit,WebSearch,WebFetch,Workflow,Agent,Task'
 
 
-# ── Result type ────────────────────────────────────────────────────────────────
+# -- Result type ---------------------------------------------------------------
 
 @dataclass
 class AnalysisResult:
@@ -78,15 +79,15 @@ class AnalysisResult:
     task:         str
 
 
-# ── Agent loop ─────────────────────────────────────────────────────────────────
+# -- Agent loop ----------------------------------------------------------------
 
 class AgentLoop:
     """
     Single-shot LLM analysis of a binary function.
 
     Pre-fetches disassembly, strings, imports, and CFG from ToolRegistry,
-    assembles them into one prompt, and calls the Anthropic SDK (or falls back
-    to the claude CLI subprocess when no API key is available).
+    assembles them into one prompt, and routes through ZoeSafetyNet +
+    configured Zoe / BYO-LLM provider (or Anthropic SDK / claude CLI).
     """
 
     def __init__(
@@ -108,7 +109,6 @@ class AgentLoop:
         base_url:        Optional[str] = None,
         offline_only:    bool = False,
         cli_command:     Optional[list[str]] = None,
-        mcp_command:     Optional[list[str]] = None,
         probe_local:     bool = True,
     ):
         self._registry      = registry
@@ -126,9 +126,10 @@ class AgentLoop:
         self._base_url      = base_url
         self._offline_only  = offline_only
         self._cli_command   = list(cli_command) if cli_command else None
-        self._mcp_command   = list(mcp_command) if mcp_command else None
         self._probe_local   = probe_local
+        self._safety_net    = ZoeSafetyNet()
         self._last_provider_result = None
+        self._last_safety_telemetry = None
         self._kg_context    = self._fetch_kg_context()
 
     @classmethod
@@ -147,7 +148,6 @@ class AgentLoop:
             base_url = config.get('base_url')
             offline_only = bool(config.get('offline_only', False))
             cli_command = config.get('cli_command')
-            mcp_command = config.get('mcp_command')
             probe_local = bool(config.get('probe_local', True))
         else:
             mode = getattr(config, 'mode', 'zoe-auto')
@@ -156,7 +156,6 @@ class AgentLoop:
             base_url = getattr(config, 'base_url', None)
             offline_only = bool(getattr(config, 'offline_only', False))
             cli_command = getattr(config, 'cli_command', None)
-            mcp_command = getattr(config, 'mcp_command', None)
             probe_local = bool(getattr(config, 'probe_local', True))
         return cls(
             registry=registry,
@@ -167,12 +166,11 @@ class AgentLoop:
             base_url=kwargs.pop('base_url', base_url),
             offline_only=kwargs.pop('offline_only', offline_only),
             cli_command=kwargs.pop('cli_command', cli_command),
-            mcp_command=kwargs.pop('mcp_command', mcp_command),
             probe_local=kwargs.pop('probe_local', probe_local),
             **kwargs,
         )
 
-    # ── public API ────────────────────────────────────────────────────────────
+    # -- public API ------------------------------------------------------------
 
     def run(
         self,
@@ -187,7 +185,8 @@ class AgentLoop:
     ) -> AnalysisResult:
         """
         Analyze a single function. Pre-fetches all binary data, then makes one
-        LLM call via SDK or claude CLI. Raises RuntimeError on transport failure.
+        LLM call via unified Zoe/BYO provider or Anthropic SDK / claude CLI.
+        Raises RuntimeError on transport failure.
         """
         prior = self._retrieve_prior(func_addr, callees, role_hint)
 
@@ -293,7 +292,7 @@ class AgentLoop:
             provider_context=provider_context,
         )
 
-    # ── result persistence ────────────────────────────────────────────────────
+    # -- result persistence ----------------------------------------------------
 
     def persist_result(self, result: AnalysisResult, binary_sha256: str):
         """Write a high-confidence result back into func_id_db as ANGR_INFERRED."""
@@ -321,14 +320,14 @@ class AgentLoop:
         except Exception:
             pass
 
-    # ── KnowledgeGraph memory interface ───────────────────────────────────────
+    # -- KnowledgeGraph memory interface ---------------------------------------
 
     def _fetch_kg_context(self) -> str:
         """
         Fetch arch/format context from the KnowledgeGraph at construction time.
 
         Returns an empty string when no KG is configured, when arch is unknown,
-        or when the KG raises.  Fetched once at construction so every run() call
+        or when the KG raises. Fetched once at construction so every run() call
         shares the same context without paying the SQLite round-trip again.
         """
         if self._kg is None or not self._arch:
@@ -344,17 +343,35 @@ class AgentLoop:
                 print(f'[llm_analyst] KG context fetch failed: {exc}')
             return ''
 
-    # ── transport ─────────────────────────────────────────────────────────────
+    # -- transport -------------------------------------------------------------
 
     def _use_sdk(self) -> bool:
         """True when an API key is available (explicit arg or ANTHROPIC_API_KEY env)."""
         return bool(self._api_key or os.environ.get('ANTHROPIC_API_KEY'))
 
     def _effective_model(self, task: str) -> str:
-        """Return the model to use for this task — explicit override or cascade default."""
+        """Return the model to use for this task - explicit override or cascade default."""
         if self._model:
             return self._model
         return _MODEL_FOR_TASK.get(task, _DEFAULT_TASK_MODEL)
+
+    def _should_use_provider_router(self) -> tuple[bool, Optional[str]]:
+        if self._mode is not None:
+            return True, self._mode
+        env_mode = os.environ.get('ABLATION_AGENT_MODE', '').strip().lower() or None
+        env_base = os.environ.get('ABLATION_LLM_BASE_URL', '').strip() or None
+        env_model = os.environ.get('ABLATION_LLM_MODEL', '').strip() or None
+        eff_base = self._base_url or env_base
+        eff_model = self._model or env_model
+        non_anthropic_base = bool(eff_base and 'anthropic.com' not in eff_base.lower())
+        non_claude_model = bool(eff_model and not eff_model.lower().startswith('claude'))
+        if env_mode:
+            return True, env_mode
+        if non_anthropic_base or non_claude_model or env_base or env_model:
+            if non_anthropic_base or non_claude_model:
+                return True, 'openai'
+            return True, 'anthropic'
+        return False, None
 
     def _run_analysis(
         self,
@@ -366,30 +383,35 @@ class AgentLoop:
         provider_context: Optional[dict] = None,
     ) -> AnalysisResult:
         """
-        Dispatch to SDK, CLI, or configured Zoe/BYO-agent provider, parse with Pydantic,
-        log execution, return result.
+        Dispatch to unified Zoe/BYO-LLM provider or legacy Anthropic SDK/CLI
+        wrapped with ZoeSafetyNet, parse with Pydantic, log execution, return result.
         """
         t0 = time.monotonic()
+        use_provider, resolved_mode = self._should_use_provider_router()
 
-        if self._mode is not None:
+        if use_provider:
             from ablation.zoe_stem.agent_provider import AgentProvider, resolve_provider_config
 
             explicit_model = self._model
-            if self._mode == 'anthropic' and explicit_model is None:
+            if resolved_mode == 'anthropic' and explicit_model is None and not os.environ.get('ABLATION_LLM_MODEL'):
                 explicit_model = self._effective_model(task)
 
             cfg = resolve_provider_config(
-                self._mode,
+                resolved_mode,
                 model=explicit_model,
                 api_key=self._api_key,
                 base_url=self._base_url,
                 cli_command=self._cli_command,
-                mcp_command=self._mcp_command,
                 offline_only=self._offline_only,
                 probe_local=self._probe_local,
             )
-            prov_res = AgentProvider(cfg).run(prompt, system=system, context=provider_context)
+            prov_res = AgentProvider(cfg, safety_net=self._safety_net).run(
+                prompt,
+                system=system,
+                context=provider_context,
+            )
             self._last_provider_result = prov_res
+            self._last_safety_telemetry = prov_res.safety_net
             text = prov_res.text
             model = prov_res.model
             if prov_res.provider in {'zoe-eliza', 'zoe-local'}:
@@ -399,12 +421,51 @@ class AgentLoop:
                 in_tok = prov_res.input_tokens
                 out_tok = prov_res.output_tokens
         else:
+            from ablation.zoe_stem.agent_provider import ProviderResult
+
             model = self._effective_model(task)
-            if self._use_sdk():
-                text, in_tok, out_tok = self._call_sdk(system, prompt, model)
-            else:
-                text  = self._call_claude_cli(system, prompt, model)
+            out_guard = self._safety_net.guard_outbound(
+                prompt,
+                context=provider_context,
+                mode='anthropic',
+                cloud_tokens_used=0,
+            )
+            if out_guard.blocked:
+                text = out_guard.refusal_text or 'Constitutional safety boundary triggered.'
                 in_tok = out_tok = 0
+                telemetry = out_guard.telemetry
+            else:
+                if self._use_sdk():
+                    raw_text, in_tok, out_tok = self._call_sdk(system, out_guard.scrubbed_prompt, model)
+                    prov_name = 'anthropic'
+                else:
+                    raw_text = self._call_claude_cli(system, out_guard.scrubbed_prompt, model)
+                    in_tok = out_tok = 0
+                    prov_name = 'anthropic-cli'
+                in_guard = self._safety_net.guard_inbound(
+                    raw_text,
+                    prompt=out_guard.scrubbed_prompt,
+                    mode='anthropic',
+                    has_context=out_guard.untrusted_context_fenced,
+                    cloud_tokens_used=in_tok + out_tok,
+                )
+                text = in_guard.text
+                telemetry = in_guard.telemetry
+                self._last_provider_result = ProviderResult(
+                    text=text,
+                    provider=prov_name,
+                    model=model,
+                    tier='byo_anthropic',
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cloud_tokens_used=in_tok + out_tok,
+                    agent_execution_mode='byo_user_agent',
+                    user_agent_own_risk=True,
+                    safety_net_owner=SAFETY_NET_OWNER,
+                    risk_notice=BYO_RISK_NOTICE,
+                    safety_net=telemetry,
+                )
+            self._last_safety_telemetry = telemetry
 
         latency_ms = int((time.monotonic() - t0) * 1000)
 
@@ -454,6 +515,8 @@ class AgentLoop:
         kwargs: dict = {}
         if api_key:
             kwargs['api_key'] = api_key
+        if self._base_url:
+            kwargs['base_url'] = self._base_url
         if workspace_id:
             kwargs['default_headers'] = {'anthropic-workspace-id': workspace_id}
         client = anthropic.Anthropic(**kwargs)
@@ -504,6 +567,7 @@ class AgentLoop:
                 text=True,
                 timeout=120,
                 cwd=cwd,
+                shell=False,
             )
 
         if proc.returncode != 0:
@@ -531,7 +595,7 @@ class AgentLoop:
 
         return result_event.get('result', '').strip()
 
-    # ── helpers ───────────────────────────────────────────────────────────────
+    # -- helpers ---------------------------------------------------------------
 
     def _retrieve_prior(
         self, func_addr: int, callees: list | None, role_hint: str

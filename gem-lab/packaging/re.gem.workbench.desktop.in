@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=GEM
-Comment=Agent-guided reverse-engineering workbench
+Name=Ablation GEM
+Comment=Ablation reverse-engineering workbench with Zoe Stability and Security
 Exec=@GEM_EXECUTABLE@ launch
 Icon=gem-woven-diamond
 Terminal=false

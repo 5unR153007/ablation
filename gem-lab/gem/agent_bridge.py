@@ -21,6 +21,18 @@ def has_options(command, options):
     return any(argument.split("=", 1)[0] in options for argument in command[1:])
 
 
+def byo_agent_safety_notice(command):
+    if not command or is_zoe_offline_command(command):
+        return (
+            "Zoe Offline / 0-Cloud-Token mode active. Ablation supplies the reverse-engineering "
+            "utility and Zoe Stability & Security safety net."
+        )
+    return (
+        "External BYO LLM/agent executes under user-supplied credentials and agent policy at the "
+        "user's own risk; Ablation supplies the reverse-engineering utility and Zoe agentic safety net."
+    )
+
+
 def bridge_prompt(session):
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     cli_path = session.cli_path
@@ -29,6 +41,8 @@ def bridge_prompt(session):
     begin = join([str(cli_path), "begin", "--session", str(session.root)])
     return (
         "You are embedded in ABLATION GEM Lab and share the human's current selection and investigation history. "
+        "External BYO LLM/agent sessions run at the user's own risk; Ablation supplies the reverse-engineering "
+        "utility and Zoe Stability & Security safety net. "
         f"Read the current selection with `{state}` before every investigation request, especially when the user says "
         "'selected item', 'begin working', or similar; the human may have changed the selection since your last message. "
         f"Use `{tree}` to inspect the current Lab. The state response includes the selected event, its ID, parent, type, "
@@ -43,7 +57,7 @@ def bridge_prompt(session):
     )
 
 
-def is_zoe_free_command(command):
+def is_zoe_offline_command(command):
     if not command:
         return False
     args = list(command)
@@ -56,7 +70,7 @@ def prepare_agent_command(command, session):
     if not command:
         return command, ""
     command = list(command)
-    if is_zoe_free_command(command):
+    if is_zoe_offline_command(command):
         return command, ""
     name = command_name(command)
     prompt = bridge_prompt(session)

@@ -1,4 +1,4 @@
-"""Gear 1 Zoe-ELIZA: Deterministic Symbolic RE & Constitutional Companion.
+"""Gear 1 Zoe-ELIZA: Deterministic Symbolic RE & Constitutional Assistant.
 
 Pure Python stdlib (<5 ms, 0 cloud tokens, 0 external network calls).
 Provides:
@@ -27,6 +27,7 @@ EPISTEMIC_BOUNDARIES: Dict[str, Any] = {
     "advisory_only": True,
     "clinical_action_authorized": False,
     "cure_claim": False,
+    "wet_lab_validation_required": True,
     "sentience_claimed": False,
     "zoe_clone_claimed": False,
     "l5_agi_qualified": False,
@@ -201,7 +202,7 @@ RULE_TABLE: Tuple[ElizaRule, ...] = (
             (
                 r".*",
                 (
-                    "Gear 1 Zoe-ELIZA is online (`cloud_tokens_used=0`, `external_actions=0`, `advisory_only=True`). Connect local `llama-server` (`127.0.0.1:8080`) or `ollama` (`127.0.0.1:11434`) for Gear 2 local inference, or configure a BYO-agent (`--mode anthropic|openai|gemini|cli|mcp`).",
+                    "Gear 1 Zoe-ELIZA is online (`cloud_tokens_used=0`, `external_actions=0`, `advisory_only=True`). Connect local `llama-server` (`127.0.0.1:8080`) or `ollama` (`127.0.0.1:11434`) for Gear 2 local inference, or configure a BYO-agent (`--mode anthropic|openai|gemini|cli`).",
                     "Ready in zero-token Gear 1 mode. Pass `--binary <file>` or ask about taint, heap, fmtstr, driver/BYOVD, or function classification.",
                 ),
             ),
@@ -246,7 +247,7 @@ def _preprocess(text: str) -> str:
 
 
 class Gear1ElizaEngine:
-    """Deterministic symbolic Gear-1 companion (<5 ms, 0 cloud tokens)."""
+    """Deterministic symbolic Gear-1 assistant (<5 ms, 0 cloud tokens)."""
 
     def __init__(self) -> None:
         self._cycle: Dict[str, int] = {}

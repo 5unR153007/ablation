@@ -68,7 +68,7 @@ for index in range(1, 13):
 
 def human_size(value):
     if value is None:
-        return "—"
+        return "-"
     units = ("B", "KiB", "MiB", "GiB", "TiB")
     amount = float(value)
     index = 0
@@ -131,7 +131,7 @@ class TerminalPanel(ttk.Frame):
             self.configure_drop_target()
             self.after_idle(self.start)
         else:
-            self.text.insert("1.0", "No external CLI configured.\nRestart with --zoe-free, --agent kimi, or --agent-command.")
+            self.text.insert("1.0", "No external CLI configured.\nRestart with --zoe-offline, --agent kimi, or --agent-command.")
             self.text.configure(state="disabled")
         self.poll_after_id = self.after(30, self.poll)
         self.render_after_id = self.after(60, self.render)
@@ -642,7 +642,7 @@ class MetrixDesktop:
         except (OSError, ValueError, json.JSONDecodeError) as error:
             self.status_variable.set(f"Unable to load output: {error}")
             return
-        values = {field: ["All"] + sorted({str(record.get(field) or "—") for record in self.records}) for field, _ in self.FILTER_FIELDS}
+        values = {field: ["All"] + sorted({str(record.get(field) or "-") for record in self.records}) for field, _ in self.FILTER_FIELDS}
         for field, box in self.filter_boxes.items():
             current = self.filter_variables[field].get()
             box.configure(values=values[field])
@@ -680,7 +680,7 @@ class MetrixDesktop:
             haystack = json.dumps(record, ensure_ascii=False).casefold()
             if any(term not in haystack for term in terms):
                 continue
-            if any(self.filter_variables[field].get() != "All" and str(record.get(field) or "—") != self.filter_variables[field].get() for field, _ in self.FILTER_FIELDS):
+            if any(self.filter_variables[field].get() != "All" and str(record.get(field) or "-") != self.filter_variables[field].get() for field, _ in self.FILTER_FIELDS):
                 continue
             self.visible.append(record)
         def sort_value(record):
@@ -693,7 +693,7 @@ class MetrixDesktop:
         for record in self.visible:
             values = [record.get(column) for column in self.COLUMNS]
             values[4] = human_size(record.get("size_bytes"))
-            values[5] = f"{record['sha256'][:16]}…" if record.get("sha256") else "—"
+            values[5] = f"{record['sha256'][:16]}…" if record.get("sha256") else "-"
             self.tree.insert("", "end", iid=record["id"], values=values)
         self.status_variable.set(f"{len(self.visible)} of {len(self.records)} artifacts · {self.summary.get('root', '')}")
 

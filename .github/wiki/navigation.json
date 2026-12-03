@@ -218,7 +218,6 @@
             {"path": "reference-modules/export.md", "title": "Export Formats", "description": "Write JSON and SARIF reports for review and automation."},
             {"path": "reference-modules/yara-json-sarif-export.md", "title": "YARA, JSON & SARIF", "description": "Turn findings into detection rules and structured reports."},
             {"path": "reference-modules/finding-validation.md", "title": "Finding Validation", "description": "Validate and preserve evidence for reporting."},
-            {"path": "reference-modules/binary-ninja-plugin.md", "title": "Binary Ninja Plugin", "description": "Use Ablation annotations inside Binary Ninja."},
             {"path": "reference-modules/attandck-labeling.md", "title": "ATT&CK Labeling", "description": "Classify findings with MITRE ATT&CK techniques and tactics."},
             {"path": "reference-modules/dependency-and-supply-chain-tooling.md", "title": "Dependency & Supply-Chain Tooling", "description": "Extract provenance and inspect dependency risk."},
             {"path": "reference-modules/structural-sim.md", "title": "Structural Function Matching", "description": "Match functions across architectures and optimized builds."},

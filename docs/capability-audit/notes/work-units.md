@@ -24,7 +24,6 @@ Total work units: 20
   - docs/reference-modules/binary-lifter.md
   - docs/reference-modules/binary-lifter-sh2a.md
   - docs/reference-modules/binary-lifting.md
-  - docs/reference-modules/binary-ninja-plugin.md
   - docs/reference-modules/build-integrity-analyzer.md
   - ... (23 more, see doc-unit-mapping.json)
 

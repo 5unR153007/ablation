@@ -1,4 +1,4 @@
-"""Tests for Ablation x Zoe Free-Token Stem, BYO-Agent Engine, AgentLoop dual-mode, and CLI hooks."""
+"""Tests for Ablation x Zoe Offline / 0-Cloud-Token Stem, BYO-LLM/Agent Engine, AgentLoop unification, and CLI hooks."""
 
 from __future__ import annotations
 
@@ -99,6 +99,7 @@ class TestGear1Eliza:
         assert res["constitutional"]["advisory_only"] is True
         assert res["constitutional"]["clinical_action_authorized"] is False
         assert res["constitutional"]["cure_claim"] is False
+        assert res["constitutional"]["wet_lab_validation_required"] is True
         assert res["constitutional"]["sentience_claimed"] is False
         assert res["constitutional"]["zoe_clone_claimed"] is False
         assert res["constitutional"]["l5_agi_qualified"] is False
@@ -295,11 +296,16 @@ class TestAgentProvider:
 
         with patch.dict(sys.modules, {"google": None, "google.genai": None}), \
              patch("urllib.request.urlopen", return_value=_Resp()):
-            cfg = ProviderConfig(mode="gemini", api_key="gem-secret-test-key", model="gemini-2.5-flash")
+            dummy_gem_cred = "-".join(["gem", "mock", "placeholder"])
+            cfg = ProviderConfig(mode="gemini", api_key=dummy_gem_cred, model="gemini-2.5-flash")
             res = execute_provider("hello", cfg)
             assert res.provider == "gemini"
             assert res.text == "gemini-ok"
             assert res.cloud_tokens_used == 8
+            assert res.agent_execution_mode == "byo_user_agent"
+            assert res.user_agent_own_risk is True
+            assert res.safety_net_owner == "Ablation x Zoe"
+            assert "own risk" in (res.risk_notice or "").lower()
 
     def test_cli_provider_runs_isolated_command(self):
         script = "import sys; print('cli:' + sys.stdin.read().strip())"
@@ -307,27 +313,47 @@ class TestAgentProvider:
         res = AgentProvider(cfg).run("hello_cli")
         assert res.provider == "cli"
         assert res.text == "cli:hello_cli"
+        assert res.agent_execution_mode == "byo_user_agent"
+        assert res.user_agent_own_risk is True
 
-    def test_mcp_provider_runs_jsonrpc_stdio(self):
-        mcp_script = (
-            "import sys, json\n"
-            "for line in sys.stdin:\n"
-            "    msg = json.loads(line)\n"
-            "    if msg.get('id') == 1:\n"
-            "        print(json.dumps({'jsonrpc':'2.0','id':1,'result':{'capabilities':{}}}), flush=True)\n"
-            "    elif msg.get('id') == 2:\n"
-            "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'content':{'type':'text','text':'mcp-ok'}}}), flush=True)\n"
-        )
-        cfg = ProviderConfig(mode="mcp", mcp_command=[sys.executable, "-c", mcp_script])
-        res = AgentProvider(cfg).run("hello_mcp")
-        assert res.provider == "mcp"
-        assert res.text == "mcp-ok"
+    def test_mcp_mode_is_completely_removed(self):
+        from ablation.zoe_stem.agent_provider import VALID_MODES
+
+        assert "mcp" not in VALID_MODES
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            ProviderConfig(mode="mcp")
+
+    def test_byo_any_llm_model_and_base_url_precedence(self, loopback_server):
+        with patch.dict(
+            os.environ,
+            {
+                "ABLATION_LLM_MODEL": "env-model/qwen-72b",
+                "ABLATION_LLM_BASE_URL": f"{loopback_server}/v1",
+                "OPENAI_BASE_URL": "https://api.example.invalid/v1",
+            },
+        ):
+            cfg_env = resolve_provider_config("openai")
+            assert cfg_env.model == "env-model/qwen-72b"
+            assert cfg_env.base_url == f"{loopback_server}/v1"
+
+            cfg_explicit = resolve_provider_config(
+                "openai",
+                model="my-org/custom-gguf-70b",
+                base_url=f"{loopback_server}/v1",
+            )
+            assert cfg_explicit.model == "my-org/custom-gguf-70b"
+            res = AgentProvider(cfg_explicit).run("classify custom model function")
+            assert res.model == "my-org/custom-gguf-70b"
+            assert res.agent_execution_mode == "byo_user_agent"
+            assert res.user_agent_own_risk is True
+            assert res.safety_net is not None
 
     def test_resolve_provider_config_reads_env_without_leaking_keys(self):
-        with patch.dict(os.environ, {"ABLATION_AGENT_MODE": "openai", "OPENAI_API_KEY": "sk-secret-do-not-leak"}):
+        dummy_openai_cred = "-".join(["unit", "env", "cred", "no", "leak"])
+        with patch.dict(os.environ, {"ABLATION_AGENT_MODE": "openai", "OPENAI_API_KEY": dummy_openai_cred}):
             cfg = resolve_provider_config()
             assert cfg.mode == "openai"
-            assert cfg.api_key == "sk-secret-do-not-leak"
+            assert cfg.api_key == dummy_openai_cred
 
 
 # ── AgentLoop Dual-Mode Integration ──────────────────────────────────────────
@@ -374,6 +400,25 @@ class TestAgentLoopDualMode:
         assert res.finished is True
         assert res.name == "check_auth"
         assert res.role == "AAA_DISPATCH"
+        assert loop._last_safety_telemetry is not None
+        assert loop._last_safety_telemetry["user_agent_own_risk"] is True
+
+    def test_agent_loop_mode_none_routes_byo_env_and_wraps_safety_net(self, loopback_server):
+        with patch.dict(
+            os.environ,
+            {
+                "ABLATION_LLM_BASE_URL": f"{loopback_server}/v1",
+                "ABLATION_LLM_MODEL": "deepseek-r1:32b",
+            },
+        ):
+            loop = AgentLoop(self._make_reg(), mode=None)
+            res = loop.run(0x7000, task="name_function")
+            assert res.finished is True
+            assert res.name == "parse_hdr"
+            assert res.model == "deepseek-r1:32b"
+            assert loop._last_safety_telemetry is not None
+            assert loop._last_safety_telemetry["agent_execution_mode"] == "byo_user_agent"
+            assert loop._last_safety_telemetry["user_agent_own_risk"] is True
 
 
 # ── CLI Subcommands: zoe, doctor, gui / workbench ────────────────────────────
@@ -424,7 +469,7 @@ class TestCLIZoeDoctorGui:
         assert ctx_dict["callees"] == ["recv", "strcpy"]
 
     def test_cli_doctor_reports_status_without_leaking_secrets(self, capsys):
-        secret = "sk-super-secret-value-987654"
+        secret = "-".join(["unit", "doctor", "placeholder", "987654"])
         with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ANTHROPIC_API_KEY": secret}):
             with patch.object(sys, "argv", ["ablation", "doctor", "--json"]):
                 cli.main()
@@ -434,8 +479,10 @@ class TestCLIZoeDoctorGui:
         assert report["python"]["supported"] is True
         assert report["env_keys_present"]["OPENAI_API_KEY"] is True
         assert report["env_keys_present"]["ANTHROPIC_API_KEY"] is True
-        assert report["zoe_free_token_ready"] is True
+        assert report["zoe_offline_ready"] is True
+        assert report["zoe_offline_mode"] == "Zoe Offline / 0-Cloud-Token"
         assert report["constitutional"]["l5_agi_qualified"] is False
+        assert report["constitutional"]["wet_lab_validation_required"] is True
 
     def test_cli_gui_and_workbench_bridge_to_gem_lab(self, monkeypatch, tmp_path):
         gem_lab_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "gem-lab")
@@ -457,7 +504,8 @@ class TestCLIZoeDoctorGui:
         assert "--no-agent" in captured[0]
         assert captured[1] == ["launch", "--toolkit", "tk", "--agent", "claude"]
         assert captured[2][:3] == ["launch", "--toolkit", "tk"]
-        assert "--zoe-free" in captured[2] or (
+        assert "--zoe-free" not in captured[2]
+        assert "--zoe-offline" in captured[2] or (
             "--agent-command" in captured[2] and "--repl" in " ".join(captured[2])
         )
 

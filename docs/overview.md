@@ -45,7 +45,8 @@ The tools use bounded static approximations and heuristics. A hit is a lead, a s
 | `ablation/analyzers/` | The main analysis library: binary context, xrefs, CFGs, dataflow/taint, semantic search, registries, diffing, crypto, Go analysis, kernel/heap/format-string scanners, and architecture-specific decoders. |
 | `ablation/analyzers/llm_analyst/` | Optional Anthropic-backed analysis loop, context construction, retrieval, tools, and analyst tasks. It is an optional component, not required for Codex to use the CLI. |
 | `ablation/export/` | JSON and SARIF serialization. |
-| `ablation/integrations/` | Disassembler integrations; the current tree includes a Binary Ninja plugin. |
+| `ablation/module_builder.py` | Safe AST-validated custom module builder for scaffolding, validating, and registering scanners, parsers, and analyzers during reverse engineering. |
+| `ablation/zoe_stem/` | Zoe Stability & Security safety net (`safety_net.py`), BYO any-LLM / own-agent provider (`agent_provider.py`), and Kloster operational metacognition. |
 | `ablation/data/` | Seed finding and signature data shipped with the package. |
 | `sweeps/` | A separate, older sweep implementation and report generation path. Its behavior/model should not be conflated with the main CLI's corpus and pattern path. |
 | `modules/` | Standalone and target-oriented research scripts. This is not one uniform public API. |
@@ -731,7 +732,7 @@ flowchart LR
 
 **JSON export.** `ablation sweep --json results.json` produces a flat JSON array with one entry per candidate: pattern text, score, function VA, binary path, and hit metadata. Use this for downstream scripts and custom reporting tools.
 
-**Binary Ninja plugin.** The Binary Ninja plugin loads Ablation data inside the Binary Ninja session. Name overlays from NameRegistry apply to the Binary Ninja address view. Taint findings and pattern matches appear as annotations on the relevant functions and call sites.
+**Live custom module building.** While analyzing a binary, run `ablation module create <name> --binary <path> --register` (or use `Build Custom Module` in GEM Lab) to scaffold, AST-validate, SHA-256 verify, and register new custom analyzers directly into `~/.ablation/local_modules/` with zero MCP or plugin dependencies.
 
 ## Additional analysis families
 
@@ -744,8 +745,8 @@ The sections above cover every major capability. The following entries point to 
 - **Windows and PE:** `KernelDriverAnalyzer`, `ByovdDetector`, `CFGBypassDetector`, `ETWProviderExtractor`, `RPCServerAnalyzer`, `COMAttackSurfaceMapper`, `WindowsPoolTaintTracker`: see Windows and PE analysis.
 - **Go binaries:** `GoFuncTable`, `GoStringResolver`, `GoSubprocessScanner`, `go_garble_re`: see Go binary analysis.
 - **ECU and automotive:** `EcuArchDetector`, ISA decoders, `ECUSecurityAccessScanner`, `ECURomLayoutAnalyzer`, `Structurizer`: see ECU and automotive analysis.
-- **LLM analyst:** `AgentLoop`, `RAGRetriever`, `ToolRegistry`: see LLM analyst.
-- **Exports:** SARIF, JSON, Binary Ninja plugin: see Exports and integrations.
+- **LLM analyst & Zoe Safety Net:** `AgentLoop`, `RAGRetriever`, `ToolRegistry`, `ZoeSafetyNet`: see LLM analyst.
+- **Exports:** SARIF, JSON, Custom Module Builder (`ablation module`): see Exports and integrations.
 
 ## Using Ablation with Codex
 

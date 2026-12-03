@@ -564,7 +564,7 @@ Grouped by primary unit. Status key: **covered** = full capability entry; **part
 
 ## 4. Unmapped Files
 
-6 file(s) not mentioned in any unit notes:
+5 file(s) not mentioned in any unit notes:
 
 | File | Lines | Classification | Suggested Unit |
 |------|-------|---------------|----------------|
@@ -572,7 +572,6 @@ Grouped by primary unit. Status key: **covered** = full capability entry; **part
 | `ablation/cli.py` | 1317 | genuine gap — CLI entry point undocumented | A04 or A12 |
 | `ablation/export/json_export.py` | 66 | genuine gap — export module undocumented | A14 |
 | `ablation/export/sarif.py` | 202 | genuine gap — export module undocumented | A14 |
-| `ablation/integrations/binja_plugin.py` | 221 | genuine gap — Binary Ninja plugin undocumented | A14 |
 | `docs/demo_curl.py` | 126 | example/demo script | S01 (example only) |
 
 ### Notes on unmapped files
@@ -588,9 +587,6 @@ Grouped by primary unit. Status key: **covered** = full capability entry; **part
 
 **`ablation/export/sarif.py`** (202 lines, code-ablation)
 : genuine gap — export module undocumented. Suggested unit: A14.
-
-**`ablation/integrations/binja_plugin.py`** (221 lines, code-ablation)
-: genuine gap — Binary Ninja plugin undocumented. Suggested unit: A14.
 
 **`docs/demo_curl.py`** (126 lines, code-other)
 : example/demo script. Suggested unit: S01 (example only).

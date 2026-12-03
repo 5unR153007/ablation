@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from .agent_bridge import prepare_agent_command
 from .environment import configure_environment
 from .events import STATUSES, Session
 from .layout import LAYOUTS, load_layout, save_layout
-from .safety import agent_request, evaluate_safety, safety_colors
+from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, safety_colors
 
 
 UBUNTU = {
@@ -111,15 +112,27 @@ class InvestigationApp:
         self.debug_button.pack(side="left")
         self.measurement_button = tk.Button(self.settings_bar, text="Operational Metacognition", command=self.run_accessible_volume)
         self.measurement_button.pack(side="left")
-        self.accent_buttons = (self.accessibility_button, self.safety_button, self.debug_button, self.measurement_button)
+        self.module_builder_button = tk.Button(self.settings_bar, text="Build Custom Module", command=self.build_custom_module)
+        self.module_builder_button.pack(side="left")
+        self.accent_buttons = (
+            self.accessibility_button,
+            self.safety_button,
+            self.debug_button,
+            self.measurement_button,
+            self.module_builder_button,
+        )
         self.apply_system_accent()
         self.accessibility_button.pack(side="left", before=self.safety_button)
         self.safety_panel = ttk.Frame(self.root, padding=(8, 4, 8, 0))
         ttk.Label(self.safety_panel, text="Read-only audit: no changes until Allow Permission").pack(fill="x")
+        self.zoe_safety_net_var = tk.StringVar()
+        self.zoe_safety_net_label = ttk.Label(self.safety_panel, textvariable=self.zoe_safety_net_var, wraplength=1400)
+        self.zoe_safety_net_label.pack(fill="x")
+        self._refresh_zoe_safety_net_status()
         self.safety_summary = tk.StringVar()
         self.safety_summary_label = ttk.Label(self.safety_panel, textvariable=self.safety_summary, wraplength=1400)
         self.safety_summary_label.pack(fill="x")
-        self.safety_details = tk.Text(self.safety_panel, height=8, wrap="word", state="disabled")
+        self.safety_details = tk.Text(self.safety_panel, height=8, wrap="word", state="disabled", takefocus=True)
         self.safety_details.pack(fill="x", pady=4)
         permissions = ttk.Frame(self.safety_panel)
         permissions.pack(fill="x")
@@ -191,12 +204,12 @@ class InvestigationApp:
         ttk.Label(self.accessibility_panel, textvariable=self.accessibility_status_var, wraplength=1400).pack(fill="x")
         keyboard_help = (
             "Keyboard: Alt+S opens Settings, Alt+O opens the audit, Alt+A opens a11y Optimization, "
-            "Ctrl++/Ctrl+-/Ctrl+0 scales text, and Escape closes these panels. "
+            "Alt+M opens Build Custom Module, Ctrl++/Ctrl+-/Ctrl+0 scales text, and Escape closes these panels. "
             "Tab and Shift+Tab move between controls. Enter activates a control. Arrow keys navigate the Lab tree and charts. "
             "The Lab tree is the text alternative to every chart."
         )
         ttk.Label(self.accessibility_panel, text=keyboard_help, wraplength=1400).pack(fill="x", pady=4)
-        self.accessibility_details = tk.Text(self.accessibility_panel, height=6, wrap="word", state="disabled")
+        self.accessibility_details = tk.Text(self.accessibility_panel, height=6, wrap="word", state="disabled", takefocus=True)
         self.accessibility_details.pack(fill="x", pady=4)
         accessibility_permissions = ttk.Frame(self.accessibility_panel)
         accessibility_permissions.pack(fill="x")
@@ -240,7 +253,7 @@ class InvestigationApp:
         if session.target_kind == "directory":
             ttk.Button(bottom, text="Rescan directory", command=self.rescan_directory).pack(side="right", padx=(0, 6))
         for sequence in (
-            "<Alt-s>", "<Alt-o>", "<Alt-a>", "<Escape>",
+            "<Alt-s>", "<Alt-o>", "<Alt-a>", "<Alt-m>", "<Escape>",
             "<Control-plus>", "<Control-equal>", "<Control-minus>", "<Control-0>",
         ):
             self.root.bind(sequence, self.on_accessibility_key)
@@ -283,23 +296,173 @@ class InvestigationApp:
         self.measurement_running = True
         self.measurement_button.configure(text="Measuring…", state="disabled")
         self.counts_variable.set("Operational Metacognition: running the local model")
+        result_queue = queue.Queue(maxsize=1)
 
         def worker():
             try:
                 from .accessible_volume import measure_session
                 result = measure_session(self.session)
+                result_queue.put((result, None))
             except Exception as error:
+                result_queue.put((None, error))
+
+        def poll():
+            self.measurement_after_id = None
+            if getattr(self, "closed", False):
+                return
+            try:
+                result, error = result_queue.get_nowait()
+            except queue.Empty:
                 try:
-                    self.root.after_idle(lambda error=error: self.finish_measurement(None, error))
+                    self.measurement_after_id = self.root.after(20, poll)
                 except tk.TclError:
                     pass
-            else:
-                try:
-                    self.root.after_idle(lambda result=result: self.finish_measurement(result, None))
-                except tk.TclError:
-                    pass
+                return
+            self.finish_measurement(result, error)
 
         threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.measurement_after_id = self.root.after(20, poll)
+        except tk.TclError:
+            pass
+
+    def _refresh_zoe_safety_net_status(self, snapshot=None):
+        net = snapshot if isinstance(snapshot, dict) else evaluate_zoe_safety_net(self.command)
+        flags = net.get("constitutional", {})
+        mode = net.get("agent_execution_mode", "zoe_local_offline")
+        risk = "own-risk BYO agent" if net.get("user_agent_own_risk") else "Zoe offline local"
+        self.zoe_safety_net_var.set(
+            f"[ZOE SAFETY NET: ACTIVE] {net.get('persona', 'Zoe (Stability & Security)')} | "
+            f"mode={mode} ({risk}) | advisory_only={flags.get('advisory_only', True)} | "
+            f"external_actions={flags.get('external_actions', 0)}"
+        )
+
+    def build_custom_module(self, module_name=None, template="scanner", description=None, register=True):
+        if getattr(self, "module_build_running", False):
+            return
+        if module_name is None:
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Build Custom Module")
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            frame = ttk.Frame(dialog, padding=14)
+            frame.pack(fill="both", expand=True)
+            ttk.Label(frame, text="Build Custom Module while reverse engineering", font=("TkDefaultFont", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            ttk.Label(frame, text="Module name (snake_case):").grid(row=1, column=0, sticky="w")
+            name_var = tk.StringVar(value="custom_re_scanner")
+            name_entry = ttk.Entry(frame, textvariable=name_var, width=28)
+            name_entry.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=2)
+            ttk.Label(frame, text="Template:").grid(row=2, column=0, sticky="w")
+            template_var = tk.StringVar(value="scanner")
+            template_combo = ttk.Combobox(frame, textvariable=template_var, values=("scanner", "parser", "taint", "analyzer"), state="readonly", width=26)
+            template_combo.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=2)
+            ttk.Label(frame, text="Description:").grid(row=3, column=0, sticky="w")
+            desc_var = tk.StringVar()
+            ttk.Entry(frame, textvariable=desc_var, width=28).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=2)
+            reg_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(frame, text="Validate and register in local modules", variable=reg_var).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 8))
+            buttons = ttk.Frame(frame)
+            buttons.grid(row=5, column=0, columnspan=2, sticky="e")
+
+            def submit():
+                chosen_name = name_var.get().strip()
+                chosen_tpl = template_var.get().strip() or "scanner"
+                chosen_desc = desc_var.get().strip() or None
+                chosen_reg = bool(reg_var.get())
+                dialog.destroy()
+                if chosen_name:
+                    self.build_custom_module(
+                        module_name=chosen_name,
+                        template=chosen_tpl,
+                        description=chosen_desc,
+                        register=chosen_reg,
+                    )
+
+            ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left")
+            ttk.Button(buttons, text="Build Module", command=submit, style="Accent.TButton").pack(side="left", padx=(6, 0))
+            dialog.bind("<Escape>", lambda _event: dialog.destroy())
+            dialog.bind("<Return>", lambda _event: submit())
+            name_entry.focus_set()
+            return
+
+        self.module_build_running = True
+        self.module_builder_button.configure(text="Building Module...", state="disabled")
+        self.counts_variable.set(f"[INFO] Building custom module '{module_name}' ({template})...")
+        result_queue = queue.Queue(maxsize=1)
+
+        def worker():
+            payload = None
+            err = None
+            try:
+                cmd = [
+                    sys.executable, "-m", "ablation.cli", "module", "create",
+                    str(module_name), "--template", str(template), "--json",
+                ]
+                if getattr(self.session, "target_kind", None) == "file" and self.session.target:
+                    cmd.extend(["--binary", str(self.session.target)])
+                if description:
+                    cmd.extend(["--description", str(description)])
+                if register:
+                    cmd.append("--register")
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                if proc.returncode == 0:
+                    try:
+                        payload = json.loads(proc.stdout)
+                    except json.JSONDecodeError:
+                        payload = {"name": module_name, "template": template, "output": proc.stdout.strip()}
+                else:
+                    try:
+                        from ablation.module_builder import scaffold_module
+                        created = scaffold_module(
+                            name=str(module_name),
+                            template=str(template),
+                            binary_path=str(self.session.target) if getattr(self.session, "target_kind", None) == "file" else None,
+                            description=description,
+                            register=bool(register),
+                        )
+                        payload = {
+                            "name": created.get("name", module_name),
+                            "template": created.get("template", template),
+                            "path": str(created["path"]),
+                            "registered": bool(created.get("registered", register)),
+                        }
+                    except Exception:
+                        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                        raise RuntimeError(detail)
+            except Exception as error:
+                err = error
+            result_queue.put((payload, err))
+
+        def poll():
+            self.module_build_after_id = None
+            if getattr(self, "closed", False):
+                return
+            try:
+                payload, err = result_queue.get_nowait()
+            except queue.Empty:
+                try:
+                    self.module_build_after_id = self.root.after(20, poll)
+                except tk.TclError:
+                    pass
+                return
+            self.finish_custom_module(payload, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.module_build_after_id = self.root.after(20, poll)
+        except tk.TclError:
+            pass
+
+    def finish_custom_module(self, payload, error):
+        self.module_build_running = False
+        self.module_builder_button.configure(text="Build Custom Module", state="normal")
+        if error is not None:
+            self.counts_variable.set(f"[FAIL] Build Custom Module failed: {error}")
+            return
+        path = payload.get("path", "") if isinstance(payload, dict) else ""
+        name = payload.get("name", "module") if isinstance(payload, dict) else "module"
+        suffix = f" at {path}" if path else ""
+        self.counts_variable.set(f"[PASS] Custom module '{name}' ready{suffix}")
 
     def finish_measurement(self, result, error):
         self.measurement_running = False
@@ -327,7 +490,13 @@ class InvestigationApp:
         self.run_accessibility_check()
 
     def accessibility_features(self):
-        named_buttons = (self.brand_button, self.accessibility_button, self.allow_safety_button, self.deny_safety_button)
+        named_buttons = (
+            self.brand_button,
+            self.accessibility_button,
+            self.module_builder_button,
+            self.allow_safety_button,
+            self.deny_safety_button,
+        )
         return {
             "Descriptive control labels": all(button.cget("text") for button in named_buttons),
             "Screen reader instructions": bool(self.accessibility_status_var.get() and self.accessibility_details.winfo_exists()),
@@ -513,6 +682,10 @@ class InvestigationApp:
             if not self.settings_bar.winfo_ismapped():
                 self.toggle_settings()
             self.show_accessibility()
+        elif event.keysym == "m":
+            if not self.settings_bar.winfo_ismapped():
+                self.toggle_settings()
+            self.build_custom_module()
         else:
             return None
         return "break"
@@ -523,6 +696,7 @@ class InvestigationApp:
         return safety_colors(luminance > 0.55, self.accessibility_palette, system_accent_color())
 
     def present_safety_report(self, report, error=None):
+        self._refresh_zoe_safety_net_status(report.get("zoe_safety_net") if isinstance(report, dict) else None)
         colors = self.safety_palette()
         summary = error or report["summary"]
         ready = False if error else report["ready"]
@@ -1007,7 +1181,7 @@ class InvestigationApp:
             )
             for label, key in fields:
                 self.details.insert("end", f"{label}: ", "detail-label")
-                self.details.insert("end", f"{event.get(key) or '—'}\n")
+                self.details.insert("end", f"{event.get(key) or '-'}\n")
         self.details.configure(state="disabled")
         self.fit_details()
 
@@ -1110,18 +1284,14 @@ class InvestigationApp:
         self.save_project()
         self.close_preferences()
         self.closed = True
-        if self.layout_after_id is not None:
-            try:
-                self.root.after_cancel(self.layout_after_id)
-            except tk.TclError:
-                pass
-            self.layout_after_id = None
-        if self.refresh_after_id is not None:
-            try:
-                self.root.after_cancel(self.refresh_after_id)
-            except tk.TclError:
-                pass
-            self.refresh_after_id = None
+        for attr in ("layout_after_id", "refresh_after_id", "measurement_after_id", "module_build_after_id"):
+            handle = getattr(self, attr, None)
+            if handle is not None:
+                try:
+                    self.root.after_cancel(handle)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
         self.terminal.stop()
         for font_name, base_size in getattr(self, "_base_tk_fonts", {}).items():
             try:

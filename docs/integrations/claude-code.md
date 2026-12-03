@@ -127,15 +127,15 @@ call, traces argument provenance, and estimates reach from network input.
 
 - Pass `--top-k 20` to `ablation search` to give Claude more candidates to reason over.
 - Pipe long outputs to a file and then `Read` it: `! ablation sweep fw.so > /tmp/sweep.txt`
- then ask Claude to analyze `/tmp/sweep.txt`.
+  then ask Claude to analyze `/tmp/sweep.txt`.
 - After Claude identifies a likely finding, confirm it with
   `ablation cfg <binary> <va> --insns` and paste the output back.
 - Use `ablation sigs firmware.so --dry-run` to preview function naming before committing.
+- Build and register custom reverse-engineering modules live during analysis with `ablation module create <name> --template scanner --binary firmware.so --register`.
+- Inspect Zoe Stability & Security safety telemetry at any time with `ablation safety --json`, or pass `--accessible --no-color` for plain screen-reader-friendly output.
 
 ---
 
-## MCP server coming soon
+## BYO-Agent Boundary (Zero MCP / Plugin Modes)
 
-A structured MCP server wrapping all Ablation commands is planned. It will allow
-Claude Code to invoke Ablation as a tool with structured input/output rather than
-parsing CLI text. Track progress in [GitHub Issues](https://github.com/Ablation-Tool/ablation/issues).
+Ablation does not ship or require an MCP server or disassembler plugin. Claude Code and any other BYO AI agent invoke the standard `ablation` CLI directly under the user's own credentials and agent policy at the user's own risk, while Ablation supplies the reverse-engineering utility and the Zoe Stability & Security safety net (`ablation safety`).

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">Zoe GEM official emblem</title>
+  <desc id="description">Faceted crimson-ruby diamond with gentle happy eyes and a two-leaf mint-green sprout rising from the bottom facet.</desc>
+  <defs>
+    <linearGradient id="crownTop" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF5572"/>
+      <stop offset="100%" stop-color="#F73353"/>
+    </linearGradient>
+    <linearGradient id="crownLeft" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FF4C6A"/>
+      <stop offset="100%" stop-color="#DC1B3B"/>
+    </linearGradient>
+    <linearGradient id="crownRight" x1="85%" y1="0%" x2="15%" y2="100%">
+      <stop offset="0%" stop-color="#FF3E5E"/>
+      <stop offset="100%" stop-color="#C8102E"/>
+    </linearGradient>
+    <linearGradient id="tableCenter" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFC2CE"/>
+      <stop offset="100%" stop-color="#FF8DA2"/>
+    </linearGradient>
+    <linearGradient id="tableLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD0DA"/>
+      <stop offset="100%" stop-color="#FF9FB2"/>
+    </linearGradient>
+    <linearGradient id="tableRight" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFA9BA"/>
+      <stop offset="100%" stop-color="#FF7893"/>
+    </linearGradient>
+    <linearGradient id="pavilionInnerLeft" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFC0CD"/>
+      <stop offset="55%" stop-color="#F47189"/>
+      <stop offset="100%" stop-color="#DF3756"/>
+    </linearGradient>
+    <linearGradient id="pavilionInnerRight" x1="85%" y1="0%" x2="15%" y2="100%">
+      <stop offset="0%" stop-color="#FF8CA2"/>
+      <stop offset="60%" stop-color="#EE4B68"/>
+      <stop offset="100%" stop-color="#CE2240"/>
+    </linearGradient>
+    <linearGradient id="pavilionOuterLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EE2647"/>
+      <stop offset="100%" stop-color="#BA0C29"/>
+    </linearGradient>
+    <linearGradient id="pavilionOuterRight" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DC1838"/>
+      <stop offset="100%" stop-color="#B00A25"/>
+    </linearGradient>
+    <linearGradient id="leafLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#80ECB8"/>
+      <stop offset="100%" stop-color="#65DA9F"/>
+    </linearGradient>
+    <linearGradient id="leafRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A6F5CE"/>
+      <stop offset="100%" stop-color="#7EEAB6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer dark crimson-ruby bezel -->
+  <polygon points="128,74 384,74 490,198 256,466 22,198" fill="#BD0C2A"/>
+
+  <!-- Inner crown and pavilion facets -->
+  <polygon points="134,84 378,84 344,122 168,122" fill="url(#crownTop)"/>
+  <polygon points="134,84 168,122 106,198 36,198" fill="url(#crownLeft)"/>
+  <polygon points="378,84 476,198 406,198 344,122" fill="url(#crownRight)"/>
+
+  <polygon points="168,122 256,198 106,198" fill="url(#tableLeft)"/>
+  <polygon points="168,122 344,122 256,198" fill="url(#tableCenter)"/>
+  <polygon points="344,122 406,198 256,198" fill="url(#tableRight)"/>
+
+  <polygon points="36,198 106,198 256,408 256,451" fill="url(#pavilionOuterLeft)"/>
+  <polygon points="476,198 256,451 256,408 406,198" fill="url(#pavilionOuterRight)"/>
+  <polygon points="106,198 256,198 256,408" fill="url(#pavilionInnerLeft)"/>
+  <polygon points="256,198 406,198 256,408" fill="url(#pavilionInnerRight)"/>
+
+  <!-- Crisp light-pink facet edges -->
+  <g fill="none" stroke="#FCE5EA" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <polygon points="134,84 378,84 476,198 256,451 36,198"/>
+    <line x1="36" y1="198" x2="476" y2="198"/>
+    <line x1="134" y1="84" x2="168" y2="122"/>
+    <line x1="378" y1="84" x2="344" y2="122"/>
+    <line x1="168" y1="122" x2="344" y2="122"/>
+    <line x1="168" y1="122" x2="106" y2="198"/>
+    <line x1="344" y1="122" x2="406" y2="198"/>
+    <line x1="168" y1="122" x2="256" y2="198"/>
+    <line x1="344" y1="122" x2="256" y2="198"/>
+    <line x1="106" y1="198" x2="256" y2="408"/>
+    <line x1="406" y1="198" x2="256" y2="408"/>
+    <line x1="256" y1="198" x2="256" y2="451"/>
+  </g>
+
+  <!-- Gentle closed-arc happy eyes and smile -->
+  <g fill="none" stroke="#353239" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 197 177 Q 211 157 225 177"/>
+    <path d="M 287 177 Q 301 157 315 177"/>
+    <path d="M 244 191 Q 256 204 268 191"/>
+  </g>
+
+  <!-- Two-leaf mint-green sprout rising from bottom facet -->
+  <g>
+    <line x1="256" y1="388" x2="256" y2="310" stroke="#72E3AC" stroke-width="11" stroke-linecap="round"/>
+    <path d="M 256 323 C 254 295 237 281 223 284 C 210 287 209 306 221 319 C 232 331 248 329 256 323 Z" fill="url(#leafLeft)"/>
+    <path d="M 256 321 C 254 291 272 273 289 277 C 304 281 306 303 291 318 C 278 331 262 328 256 321 Z" fill="url(#leafRight)"/>
+  </g>
+</svg>

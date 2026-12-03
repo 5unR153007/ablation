@@ -175,7 +175,7 @@ Analyze hardware description language source files: extract constants, compare v
 | [C++ Vtable Reconstructor](reference-modules/cpp-vtable-reconstructor.md) | CppVtableReconstructorAnalyzer: any-arch vtable extraction RELA + byte scan, slot naming via exports/string-xref/callees, x86-64 + ARM64 call-site tracing, IDAPython set_type script emitter |
 | [PS3 OPD Vtable Scanner](reference-modules/ps3-opd-vtable-scanner.md) | PS3OPDVtableScanner: PPC64 ABI v1 OPD two-level indirection vtable_ptr→OPD→code_va; dense-run scan; dual-TOC support via explicit toc=; inject_into_context; string-proximity class hints |
 | [VtableDispatchMapper](reference-modules/vtable-dispatch-mapper.md) | VtableDispatchMapper: PIE x86-64 vtable recovery from R_X86_64_RELATIVE; callers_via_vtable() answers "which vtable(s) contain this function"; prerequisite for CrossBinaryExportDetector |
-| [CrossBinaryExportDetector](reference-modules/cross-binary-export-detector.md) | CrossBinaryExportDetector: zero-caller + canary + source-path xref heuristic identifies functions called from companion binaries in multi-binary firmware suites |
+| [CrossBinaryExportDetector](reference-modules/cross-binary-export-detector.md) | CrossBinaryExportDetector: zero-caller + canary + source-path xref heuristic identifies functions called from peer binaries in multi-binary firmware suites |
 | [SnprintfVariableFilter](reference-modules/snprintf-variable-filter.md) | SnprintfVariableFilter: SAC post-filter; upgrades SNPRINTF_RODATA→SNPRINTF_RODATA_VARIABLE when format string contains %s/%S/%n; severity set to HIGH |
 | [Firmware Parsing: From Artifacts to Analysis](reference-modules/firmware-parsing.md) | Layered container, filesystem, and executable parsing; validation versus security evidence; how small parsers compose into an RE workflow |
 | [Firmware Containers](reference-modules/firmware-containers.md) | FirmwareContainer partitioned image parser + payload detection, VideoContainerAnalyzer MP4/MKV/AVI forensics |
@@ -307,12 +307,13 @@ Analyze hardware description language source files: extract constants, compare v
 
 ---
 
-## Integrations
+## Integrations & Governance
 
 | Document | |
 |---|---|
-| [Claude Code](integrations/claude-code.md) | Using Ablation inside a Claude Code session |
-| [Binary Ninja](integrations/binja.md) | Plugin installation and commands |
+| [Claude Code](integrations/claude-code.md) | Using Ablation inside a Claude Code session (CLI-first, zero MCP/plugin dependencies) |
+| [Commercial & Licensing](COMMERCIAL-AND-MONETIZATION.md) | Single flat $500 one-time purchase (teams & updates included, zero free tier, zero subscriptions) |
+| [Safety Manual](safety-manual.md) | ISO 26262 TCL3 qualification and Zoe Stability & Security safety net |
 | [Documentation Wiki](reference-modules/documentation-wiki.md) | Automatic, validated publication of the complete documentation library into a navigable GitHub Wiki |
 
 ---

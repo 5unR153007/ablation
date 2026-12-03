@@ -44,6 +44,65 @@ def safety_colors(light_background, palette="system", accent=None):
     return colors
 
 
+CONSTITUTIONAL_INVARIANTS = {
+    "advisory_only": True,
+    "clinical_action_authorized": False,
+    "cure_claim": False,
+    "wet_lab_validation_required": True,
+    "sentience_claimed": False,
+    "zoe_clone_claimed": False,
+    "l5_agi_qualified": False,
+    "external_actions": 0,
+}
+
+
+def evaluate_zoe_safety_net(agent_command=None):
+    is_zoe_offline = bool(
+        agent_command
+        and (
+            (len(agent_command) >= 4 and agent_command[1:4] == ["-m", "ablation.cli", "zoe"])
+            or (os.path.basename(agent_command[0]).lower() == "ablation" and len(agent_command) >= 2 and agent_command[1] == "zoe")
+        )
+    )
+    execution_mode = "zoe_local_offline" if (not agent_command or is_zoe_offline) else "byo_user_agent"
+    user_agent_own_risk = execution_mode == "byo_user_agent"
+    payload = {
+        "contract": "ablation-zoe-safety-net/v1",
+        "persona": "Zoe (Stability & Security)",
+        "agent_execution_mode": execution_mode,
+        "user_agent_own_risk": user_agent_own_risk,
+        "safety_net_owner": "Ablation x Zoe",
+        "constitutional": dict(CONSTITUTIONAL_INVARIANTS),
+        "measurements": {
+            "directive_violations_blocked": 0,
+            "secrets_redacted_count": 0,
+            "untrusted_context_fenced": True,
+            "external_actions": 0,
+        },
+        "risk_notice": (
+            "External BYO LLM/agent executes under user-supplied credentials and agent policy at the "
+            "user's own risk; Ablation supplies the reverse-engineering utility and Zoe agentic safety net."
+            if user_agent_own_risk
+            else "Zoe Offline / 0-Cloud-Token mode runs locally with Zoe Stability & Security safety net active."
+        ),
+    }
+    try:
+        from ablation.zoe_stem.safety_net import ZoeSafetyNet
+    except ImportError:
+        return payload
+
+    net = ZoeSafetyNet()
+    snapshot = net.measure(
+        mode="zoe-auto" if execution_mode == "zoe_local_offline" else "cli",
+    )
+    if isinstance(snapshot, dict):
+        preserved_risk_notice = payload["risk_notice"]
+        payload.update(snapshot)
+        if not payload.get("risk_notice"):
+            payload["risk_notice"] = preserved_risk_notice
+    return payload
+
+
 def evaluate_safety(agent_command=None):
     checks = []
     remediations = []
@@ -139,11 +198,11 @@ def evaluate_safety(agent_command=None):
             agent_path = executable
         else:
             agent_path = shutil.which(executable)
-        is_zoe_free = (
-            len(agent_command) >= 4
-            and agent_command[1:4] == ["-m", "ablation.cli", "zoe"]
+        is_zoe_offline = (
+            (len(agent_command) >= 4 and agent_command[1:4] == ["-m", "ablation.cli", "zoe"])
+            or (os.path.basename(agent_command[0]).lower() == "ablation" and len(agent_command) >= 2 and agent_command[1] == "zoe")
         )
-        label = "Zoe Free-Token executable resolved" if is_zoe_free else "Agent executable resolved"
+        label = "Zoe Offline / 0-Cloud-Token executable resolved" if is_zoe_offline else "BYO Agent executable resolved (own-risk policy)"
         add(
             "AI agent",
             agent_path is not None,
@@ -152,6 +211,18 @@ def evaluate_safety(agent_command=None):
         )
     else:
         checks.append({"name": "AI agent", "ok": True, "required": False, "detail": "No embedded AI agent is configured; local audit remains available"})
+    zoe_net = evaluate_zoe_safety_net(agent_command)
+    flags = zoe_net.get("constitutional", CONSTITUTIONAL_INVARIANTS)
+    add(
+        "Zoe Safety Net",
+        True,
+        (
+            f"{zoe_net.get('persona', 'Zoe (Stability & Security)')} | mode={zoe_net.get('agent_execution_mode')} "
+            f"| advisory_only={flags.get('advisory_only', True)} | external_actions={flags.get('external_actions', 0)} "
+            f"| {zoe_net.get('risk_notice', '')}"
+        ),
+        required=False,
+    )
     data_root = user_data_root()
     existing = data_root
     while not existing.exists() and existing != existing.parent:
@@ -181,6 +252,7 @@ def evaluate_safety(agent_command=None):
         "remediations": remediations,
         "summary": summary,
         "ready": not blocking,
+        "zoe_safety_net": zoe_net,
     }
 
 

@@ -176,3 +176,60 @@ def test_sunos_delegates_all_arguments(monkeypatch):
     arguments = ['calls', 'sample.aout', '--target', '0xf624', '--json']
     cli.cmd_sunos(SimpleNamespace(arguments=arguments))
     assert called['arguments'] is arguments
+
+
+def test_tiers_reports_flat_500_perpetual_only(capsys):
+    import json
+    import sys
+    from unittest.mock import patch
+
+    with patch.object(sys, 'argv', ['ablation', 'tiers', '--json']):
+        cli.main()
+    data = json.loads(capsys.readouterr().out)
+    assert data['contract'] == 'ablation-tiers/v2'
+    assert data['price_usd'] == 500
+    assert data['free_tier_available'] is False
+    assert data['subscriptions_available'] is False
+    assert data['teams_included'] is True
+    assert data['updates_included'] is True
+    assert data['keep_forever'] is True
+    assert data['addons'] == []
+    assert len(data['editions']) == 1
+    assert data['editions'][0]['price'] == '$500'
+
+
+def test_safety_subcommand_json_and_accessible(capsys):
+    import json
+    import sys
+    from unittest.mock import patch
+
+    with patch.object(sys, 'argv', ['ablation', 'safety', '--json']):
+        cli.main()
+    data = json.loads(capsys.readouterr().out)
+    assert data['contract'] == 'ablation-zoe-safety-net/v1'
+    assert data['constitutional']['wet_lab_validation_required'] is True
+    assert data['constitutional']['external_actions'] == 0
+    assert len(data['telemetry']['merkle_receipt_sha384']) == 96
+
+    with patch.object(sys, 'argv', ['ablation', '--accessible', 'safety']):
+        cli.main()
+    out = capsys.readouterr().out
+    assert '\x1b[' not in out
+    assert '[PASS]' in out
+    assert 'Ruby Diamond with Sprout' in out
+
+
+def test_mcp_mode_rejected_by_cli():
+    import sys
+    from unittest.mock import patch
+
+    for argv in (
+        ['ablation', 'zoe', '--mode', 'mcp'],
+        ['ablation', 'zoe', '--mcp-cmd', 'echo hi'],
+        ['ablation', 'headless', '/bin/true', '--mode', 'mcp'],
+        ['ablation', 'gui', '--mode', 'mcp'],
+    ):
+        with patch.object(sys, 'argv', argv):
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main()
+            assert exc_info.value.code != 0

@@ -289,7 +289,6 @@
       "binary-lifter",
       "binary-lifter-sh2a",
       "binary-lifting",
-      "binary-ninja-plugin",
       "build-integrity-analyzer",
       "cfg-builder-additions",
       "cfg-fixpoint-dataflow",

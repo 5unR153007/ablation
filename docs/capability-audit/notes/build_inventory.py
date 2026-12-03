@@ -421,7 +421,7 @@ def main():
     lines.append(f"**Version:** 2.86.0  ")
     lines.append(f"**Generated:** 2026-10-24  ")
     lines.append(f"**Source:** {len(caps)} capability records across 20 audit units  ")
-    lines.append(f"**Plus:** 6 undocumented capabilities (cli.py, sarif.py, binja_plugin.py, "
+    lines.append(f"**Plus:** 5 undocumented capabilities (cli.py, sarif.py, "
                  "loongarch_decoder_v2.py, json_export.py, demo_curl.py)")
     lines.append("")
     lines.append("---")
@@ -484,14 +484,6 @@ def main():
          "Sweep results and confirmed findings; no per-arch taint output (mips/ppc/riscv subcommands do not emit SARIF)",
          "implemented",
          "ablation/ablation/export/sarif.py"),
-        ("binja_plugin — annotate_from_corpus, sweep_binary, semantic_search",
-         "Three Binary Ninja menu commands under Ablation\\: corpus-name annotation from "
-         "~/.ablation/func_id.db, PatternLibrary sweep with bookmark tagging, and "
-         "SemanticSearcher query with navigation to highest-scoring function. Note: "
-         "auto-annotation on binary open described in the module docstring is NOT implemented.",
-         "Any BN-supported binary format indexed via ablation corpus",
-         "implemented",
-         "ablation/ablation/integrations/binja_plugin.py"),
         ("LoongArchDecoderV2, LoongArchFrameV2, LoongArchDisasmV2",
          "Extends LoongArchDecoder (V1) with a two-pass KASAN/KCOV instrumentation-stripping "
          "layer for CONFIG_KASAN=y / CONFIG_KCOV=y debug kernels. Tags bl calls to KASAN/KCOV "

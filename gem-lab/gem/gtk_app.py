@@ -42,7 +42,7 @@ from .view import GemView
 from .map_view import InvestigationMap
 from .layout import LAYOUTS
 from .rings_view import InvestigationRings
-from .safety import agent_request, evaluate_safety, safety_colors
+from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, safety_colors
 from .preferences import (
     SCHEME_LABELS, SCHEMES,
     WorkbenchPreferences, color_hex, parse_color,
@@ -541,12 +541,26 @@ class AblationWindow(Gtk.Window):
         self.measurement_button.get_style_context().add_class("suggested-action")
         self.measurement_button.connect("clicked", lambda _button: self.current_workspace().run_accessible_volume())
         self.settings_bar.pack_start(self.measurement_button, False, False, 0)
+        self.module_builder_button = Gtk.Button(label="Build Custom Module")
+        apply_atk_metadata(
+            self.module_builder_button,
+            name="Build Custom Module",
+            description="Scaffold and register a custom reverse-engineering module (Alt+M)",
+        )
+        self.module_builder_button.get_style_context().add_class("suggested-action")
+        self.module_builder_button.connect("clicked", lambda _button: self.build_custom_module())
+        self.settings_bar.pack_start(self.module_builder_button, False, False, 0)
         self.settings_bar.reorder_child(self.accessibility_button, 0)
         self.settings_bar.reorder_child(self.safety_button, 1)
         header.pack_start(self.settings_bar)
         self.safety_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.safety_panel.set_no_show_all(True)
         self.safety_panel.pack_start(Gtk.Label(label="Read-only audit: no changes until Allow Permission", xalign=0), False, False, 0)
+        self.zoe_safety_net_status = Gtk.Label(xalign=0)
+        self.zoe_safety_net_status.set_line_wrap(True)
+        self.zoe_safety_net_status.get_accessible().set_role(Atk.Role.STATUSBAR)
+        self._refresh_zoe_safety_net_status()
+        self.safety_panel.pack_start(self.zoe_safety_net_status, False, False, 0)
         self.safety_summary = Gtk.Label(xalign=0)
         self.safety_summary.set_line_wrap(True)
         self.safety_summary.get_accessible().set_role(Atk.Role.STATUSBAR)
@@ -654,7 +668,7 @@ class AblationWindow(Gtk.Window):
         keyboard_help.set_line_wrap(True)
         keyboard_help.set_text(
             "Keyboard: Alt+S opens Settings, Alt+O opens the audit, Alt+A opens a11y Optimization, "
-            "Ctrl++/Ctrl+-/Ctrl+0 scales text, and Escape closes these panels. "
+            "Alt+M opens Build Custom Module, Ctrl++/Ctrl+-/Ctrl+0 scales text, and Escape closes these panels. "
             "Tab and Shift+Tab move between controls. Enter activates a control. Arrow keys navigate the Lab tree and charts. "
             "The Lab tree is the text alternative to every chart.",
         )
@@ -721,6 +735,9 @@ class AblationWindow(Gtk.Window):
         save_item = Gtk.MenuItem(label="Save project")
         save_item.connect("activate", lambda _item: self.save_project())
         menu.append(save_item)
+        module_item = Gtk.MenuItem(label="Build Custom Module")
+        module_item.connect("activate", lambda _item: self.build_custom_module())
+        menu.append(module_item)
         preferences_item = Gtk.MenuItem(label="Preferences")
         preferences_item.connect("activate", lambda _item: self.show_preferences())
         menu.append(preferences_item)
@@ -766,7 +783,15 @@ class AblationWindow(Gtk.Window):
 
     def accessibility_features(self):
         workspace = self.current_workspace()
-        named_controls = (self.brand_button, self.accessibility_button, self.allow_safety_button, self.deny_safety_button, workspace.tree, workspace.terminal)
+        named_controls = (
+            self.brand_button,
+            self.accessibility_button,
+            self.module_builder_button,
+            self.allow_safety_button,
+            self.deny_safety_button,
+            workspace.tree,
+            workspace.terminal,
+        )
         return {
             "Descriptive control labels": all(control.get_accessible().get_name() for control in named_controls),
             "Screen reader descriptions": all(control.get_accessible().get_description() for control in named_controls),
@@ -988,9 +1013,139 @@ class AblationWindow(Gtk.Window):
             if not self.settings_bar.get_visible():
                 self.toggle_settings(None)
             self.show_accessibility()
+        elif key == "m":
+            if not self.settings_bar.get_visible():
+                self.toggle_settings(None)
+            self.build_custom_module()
         else:
             return False
         return True
+
+    def _refresh_zoe_safety_net_status(self, snapshot=None):
+        net = snapshot if isinstance(snapshot, dict) else evaluate_zoe_safety_net(self.command)
+        flags = net.get("constitutional", {})
+        mode = net.get("agent_execution_mode", "zoe_local_offline")
+        risk = "own-risk BYO agent" if net.get("user_agent_own_risk") else "Zoe offline local"
+        text = (
+            f"[ZOE SAFETY NET: ACTIVE] {net.get('persona', 'Zoe (Stability & Security)')} | "
+            f"mode={mode} ({risk}) | advisory_only={flags.get('advisory_only', True)} | "
+            f"external_actions={flags.get('external_actions', 0)}"
+        )
+        self.zoe_safety_net_status.set_text(text)
+        apply_atk_metadata(self.zoe_safety_net_status, name="Zoe Safety Net", description=text)
+
+    def build_custom_module(self, module_name=None, template="scanner", description=None, register=True):
+        if getattr(self, "module_build_running", False):
+            return
+        if module_name is None:
+            dialog = Gtk.Dialog(title="Build Custom Module", transient_for=self, modal=True)
+            dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Build Module", Gtk.ResponseType.OK)
+            area = dialog.get_content_area()
+            area.set_spacing(8)
+            area.set_border_width(12)
+            grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+            area.pack_start(grid, True, True, 0)
+            name_entry = Gtk.Entry()
+            name_entry.set_text("custom_re_scanner")
+            apply_atk_metadata(name_entry, name="Module name", description="Snake-case module name")
+            template_combo = Gtk.ComboBoxText()
+            for item in ("scanner", "parser", "taint", "analyzer"):
+                template_combo.append(item, item)
+            template_combo.set_active_id("scanner")
+            apply_atk_metadata(template_combo, name="Module template", description="Choose scanner, parser, taint, or analyzer")
+            desc_entry = Gtk.Entry()
+            apply_atk_metadata(desc_entry, name="Module description", description="Optional description")
+            reg_check = Gtk.CheckButton(label="Validate and register in local modules")
+            reg_check.set_active(True)
+            grid.attach(Gtk.Label(label="Module name (snake_case):", xalign=0), 0, 0, 1, 1)
+            grid.attach(name_entry, 1, 0, 1, 1)
+            grid.attach(Gtk.Label(label="Template:", xalign=0), 0, 1, 1, 1)
+            grid.attach(template_combo, 1, 1, 1, 1)
+            grid.attach(Gtk.Label(label="Description:", xalign=0), 0, 2, 1, 1)
+            grid.attach(desc_entry, 1, 2, 1, 1)
+            grid.attach(reg_check, 0, 3, 2, 1)
+            dialog.show_all()
+            try:
+                response = dialog.run()
+                chosen_name = name_entry.get_text().strip()
+                chosen_tpl = template_combo.get_active_id() or "scanner"
+                chosen_desc = desc_entry.get_text().strip() or None
+                chosen_reg = bool(reg_check.get_active())
+            finally:
+                dialog.destroy()
+            if response != Gtk.ResponseType.OK or not chosen_name:
+                return
+            module_name = chosen_name
+            template = chosen_tpl
+            description = chosen_desc
+            register = chosen_reg
+
+        self.module_build_running = True
+        self.module_builder_button.set_sensitive(False)
+        status_msg = f"[INFO] Building custom module '{module_name}' ({template})..."
+        self.project_status.set_text(status_msg)
+        self.project_status.show()
+        apply_atk_metadata(self.project_status, name=status_msg)
+
+        def worker():
+            payload = None
+            err = None
+            try:
+                cmd = [
+                    sys.executable, "-m", "ablation.cli", "module", "create",
+                    str(module_name), "--template", str(template), "--json",
+                ]
+                if getattr(self.session, "target_kind", None) == "file" and self.session.target:
+                    cmd.extend(["--binary", str(self.session.target)])
+                if description:
+                    cmd.extend(["--description", str(description)])
+                if register:
+                    cmd.append("--register")
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                if proc.returncode == 0:
+                    try:
+                        payload = json.loads(proc.stdout)
+                    except json.JSONDecodeError:
+                        payload = {"name": module_name, "template": template, "output": proc.stdout.strip()}
+                else:
+                    try:
+                        from ablation.module_builder import scaffold_module
+                        created = scaffold_module(
+                            name=str(module_name),
+                            template=str(template),
+                            binary_path=str(self.session.target) if getattr(self.session, "target_kind", None) == "file" else None,
+                            description=description,
+                            register=bool(register),
+                        )
+                        payload = {
+                            "name": created.get("name", module_name),
+                            "template": created.get("template", template),
+                            "path": str(created["path"]),
+                            "registered": bool(created.get("registered", register)),
+                        }
+                    except Exception:
+                        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                        raise RuntimeError(detail)
+            except Exception as error:
+                err = error
+            GLib.idle_add(self.finish_custom_module, payload, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_custom_module(self, payload, error):
+        self.module_build_running = False
+        self.module_builder_button.set_sensitive(True)
+        if error is not None:
+            msg = f"[FAIL] Build Custom Module failed: {error}"
+        else:
+            path = payload.get("path", "") if isinstance(payload, dict) else ""
+            name = payload.get("name", "module") if isinstance(payload, dict) else "module"
+            suffix = f" at {path}" if path else ""
+            msg = f"[PASS] Custom module '{name}' ready{suffix}"
+        self.project_status.set_text(msg)
+        self.project_status.show()
+        apply_atk_metadata(self.project_status, name=msg)
+        return GLib.SOURCE_REMOVE
 
     def safety_palette(self):
         style = self.safety_details.get_style_context()
@@ -1016,6 +1171,7 @@ class AblationWindow(Gtk.Window):
         buffer.apply_tag(tag, buffer.get_start_iter(), buffer.get_end_iter())
 
     def present_safety_report(self, report):
+        self._refresh_zoe_safety_net_status(report.get("zoe_safety_net") if isinstance(report, dict) else None)
         colors = self.safety_palette()
         self.set_safety_summary(report["summary"], colors["pass"] if report["ready"] else colors["review"])
         self.safety_summary.get_accessible().set_name(report["summary"])
@@ -2176,7 +2332,7 @@ class InvestigationWorkspace(Gtk.Box):
         self.update_action_sensitivity()
         self.update_navigation(event["id"])
         for name, key in DETAIL_FIELDS:
-            value = event.get(key) or "—"
+            value = event.get(key) or "-"
             if key == "status":
                 value = STATUS_LABELS.get(event[key], event[key])
             elif key == "type":

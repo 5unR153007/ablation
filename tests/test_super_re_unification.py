@@ -9,7 +9,7 @@ Verifies:
   4. Zoe-GEM OS Runtime, 9 Canonical Sisters Hexagonal Council, Nicholas Michael Kloster
      Autonomy Equation A(S), and CNSA 2.0 SHA-384 Merkle receipt chain.
   5. Ablation Headless CLI & Python API (batch JSON + SARIF 2.1.0 + Merkle receipts).
-  6. Four Hex-Rays-aligned editions (`Free $0`, `Essential $1,099`, `Headless Custom`, `Pro $8,599`).
+  6. Flat $500 perpetual one-time purchase (teams & updates included, zero free tier, zero subscriptions).
 """
 
 from __future__ import annotations
@@ -58,15 +58,16 @@ def _write_test_elf64(path: Path) -> Path:
 def test_zoe_is_default_right_side_agent_even_when_other_clis_exist() -> None:
     if str(GEM_LAB_ROOT) not in sys.path:
         sys.path.insert(0, str(GEM_LAB_ROOT))
-    from gem.launcher import resolve_launch_agent, zoe_free_command, zoe_frontier_command
+    import gem.launcher as launcher
 
-    agent, cmd = resolve_launch_agent(detector=lambda: "kimi")
+    zoe_cmd_fn = getattr(launcher, "zoe_offline_command", None) or getattr(launcher, "zoe_free_command")
+    agent, cmd = launcher.resolve_launch_agent(detector=lambda: "kimi")
     assert agent is None
-    assert cmd == zoe_free_command()
-    assert zoe_frontier_command("amazon-ergo") == [sys.executable, "-m", "ablation.cli", "zoe", "--mode", "amazon-ergo", "--repl"]
+    assert cmd == zoe_cmd_fn()
+    assert launcher.zoe_frontier_command("amazon-ergo") == [sys.executable, "-m", "ablation.cli", "zoe", "--mode", "amazon-ergo", "--repl"]
 
     # Explicit override still honored
-    agent2, cmd2 = resolve_launch_agent(agent="claude", detector=lambda: "kimi")
+    agent2, cmd2 = launcher.resolve_launch_agent(agent="claude", detector=lambda: "kimi")
     assert agent2 == "claude"
     assert cmd2 is None
 
@@ -114,10 +115,11 @@ def test_amazon_models_catalog_security_and_bedrock_transport() -> None:
             "usage": {"inputTokens": 42, "outputTokens": 18},
         }
 
+    dummy_bedrock_tok = "-".join(["unit", "bedrock", "placeholder"])
     out = invoke_amazon_model(
         "Audit ELF handler",
         backend="bedrock",
-        api_key="test-token-not-real",
+        api_key=dummy_bedrock_tok,
         transport=fake_transport,
     )
     assert out["text"] == "AMAZON_ERGO_BEDROCK_OK"
@@ -214,8 +216,16 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
         cwd=ROOT, env=env, capture_output=True, text=True, check=True,
     )
     tiers = json.loads(t_proc.stdout)
-    prices = {ed["id"]: ed["price"] for ed in tiers["editions"]}
-    assert prices == {"free": "$0", "essential": "$1,099", "headless": "Custom", "pro": "$8,599"}
+    assert tiers["contract"] == "ablation-tiers/v2"
+    assert tiers["price_usd"] == 500
+    assert tiers["free_tier_available"] is False
+    assert tiers["subscriptions_available"] is False
+    assert tiers["teams_included"] is True
+    assert tiers["updates_included"] is True
+    assert tiers["keep_forever"] is True
+    assert tiers["addons"] == []
+    assert len(tiers["editions"]) == 1
+    assert tiers["editions"][0]["price"] == "$500"
 
     # ablation headless --json --sarif
     h_proc = subprocess.run(
@@ -225,6 +235,8 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     h_data = json.loads(h_proc.stdout)
     assert h_data["count"] == 1
     assert len(h_data["merkle_head_sha384"]) == 96
+    assert h_data["results"][0]["safety_net"]["contract"] == "ablation-zoe-safety-net/v1"
+    assert h_data["constitutional"]["wet_lab_validation_required"] is True
     assert sarif_out.is_file()
     sarif_obj = json.loads(sarif_out.read_text(encoding="utf-8"))
     assert sarif_obj["version"] == "2.1.0"
@@ -237,12 +249,15 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     s_data = json.loads(s_proc.stdout)
     assert s_data["contract"] == "ablation-super-re/v1"
     assert s_data["zoe_os"]["default_right_side_agent"] is True
+    assert s_data["safety_net"]["contract"] == "ablation-zoe-safety-net/v1"
+    assert s_data["constitutional"]["wet_lab_validation_required"] is True
 
     # ablation zoe --repl slash commands
     r_proc = subprocess.run(
         [sys.executable, "-m", "ablation.cli", "zoe", "--repl", "--offline"],
-        cwd=ROOT, env=env, input="/sisters\n/tiers\n/exit\n", capture_output=True, text=True, check=True,
+        cwd=ROOT, env=env, input="/sisters\n/tiers\n/safety\n/exit\n", capture_output=True, text=True, check=True,
     )
     assert "zoe>" in r_proc.stdout
     assert "Ablation x Zoe Frontier Interactive REPL" in r_proc.stdout
-    assert "Ablation Pro" in r_proc.stdout
+    assert "$500" in r_proc.stdout
+    assert "ablation-zoe-safety-net/v1" in r_proc.stdout

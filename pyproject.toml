@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ablation-tool"
 version = "3.0.0"
-description = "Ablation Super Reverse Engineering Platform powered by Zoe Frontier, Amazon-FMR/Ergo, CellGemma, and Zoe-GEM OS."
+description = "Ablation Super Reverse Engineering Platform ($500 perpetual) with Zoe stability and security safety net, 37+ ISA engines, custom module builder, and BYO-LLM support."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"

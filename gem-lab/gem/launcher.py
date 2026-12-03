@@ -23,13 +23,13 @@ def prepare_agent_path():
     os.environ["PATH"] = os.pathsep.join(entries)
 
 
-def zoe_free_command():
+def zoe_offline_command():
     return [sys.executable, "-m", "ablation.cli", "zoe", "--repl"]
 
 
 def zoe_frontier_command(mode="zoe-auto"):
     if mode == "zoe-auto":
-        return zoe_free_command()
+        return zoe_offline_command()
     return [sys.executable, "-m", "ablation.cli", "zoe", "--mode", str(mode), "--repl"]
 
 
@@ -38,16 +38,18 @@ def default_agent():
     return next((name for name in AGENT_NAMES if shutil.which(name)), "")
 
 
-def resolve_launch_agent(no_agent=False, agent=None, agent_command=None, zoe_free=False, detector=None):
-    """Resolve the right-side working AI agent. Zoe Frontier is always the default."""
+def resolve_launch_agent(no_agent=False, agent=None, agent_command=None, zoe_offline=False, detector=None):
+    """Resolve the right-side working AI agent. Zoe Offline / 0-Cloud-Token is the default."""
     if no_agent:
         return None, None
+    if zoe_offline:
+        return None, zoe_offline_command()
     if agent_command:
         return None, agent_command
     if agent:
         return agent, None
-    # Zoe Frontier is the default right-side working AI agent in Ablation GEM Lab.
-    return None, zoe_free_command()
+    # Zoe Offline is the default right-side working AI agent in Ablation GEM Lab.
+    return None, zoe_offline_command()
 
 
 def default_workspace():

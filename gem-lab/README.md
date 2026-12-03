@@ -45,7 +45,8 @@ The human selects an artifact. The agent reads `gem state`, calls `gem begin` wi
 - Offers native terminal schemes, editable foreground/background and all 16 ANSI palette colors, and a terminal font selector through **Preferences**. Four numbered visual previews select the Lab/terminal arrangement without text-heavy options. Lab, Workspace layout, Terminal, and ANSI palette use independent collapsed disclosure sections in GTK; Tk presents a compact graphical layout dialog. Preferences apply to all open Labs and persist in the root session.
 - Provides scrollbars, directory rescanning, and a selection-specific follow-up prompt.
 - Accepts local files and folders dragged into the embedded CLI on Linux, Windows, and macOS. Drops insert shell-quoted paths and a trailing space without Enter, so the user reviews the command before running it. Missing paths, control characters, non-local URIs, unavailable CLIs, and batches over 8 MiB are rejected explicitly.
-- Uses Zoe's official red-and-white GEM emblem as the titlebar settings toggle and application icon, retaining the existing asset paths, with **a11y Optimization**, **OS Optimization**, and **Debug**. Each runs a read-only audit and shows findings before **Allow Permission** sends one bounded request to an active AI agent. **Deny Permission** performs no terminal action. OS Optimization checks Python/OS support, Tkinter, terminal and drag-and-drop dependencies, Linux GTK/VTE, data-directory writability, and the configured agent. Debug uses the same evidence for scoped troubleshooting.
+- Uses the ruby-diamond-with-sprout emblem as the titlebar settings toggle and application icon, retaining the existing asset paths, with **a11y Optimization**, **OS Optimization**, **Zoe Safety Net**, **Debug**, **Operational Metacognition**, and **Build Custom Module** (`Alt+M`). Each safety/a11y audit runs read-only and shows findings before **Allow Permission** sends one bounded request to an active AI agent. **Deny Permission** performs no terminal action. **Zoe Safety Net** displays Zoe Stability & Security status, mode (`zoe_local_offline` vs `byo_user_agent`), and all 7 constitutional flags (`advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`). External BYO agents/LLMs run under user credentials at the user's own risk while Ablation supplies the reverse-engineering utility and Zoe agentic safety net. **Build Custom Module** scaffolds, validates, and registers custom reverse-engineering modules in a background thread without blocking the UI.
+- Supports **Zoe Offline / 0-Cloud-Token** mode (`--zoe-offline`, default when no external agent is selected) as well as any BYO-LLM or external agent CLI (`--agent` / `--agent-command`) with zero MCP or plugin dependencies.
 - Offers **Operational Metacognition** in Settings. The optional local DistilGPT2 provider measures the current selection and recent evidence, writes the raw probabilities and report, and selects a separate `tool` evidence event. `gem measure --session SESSION` provides the same workflow; repeated `--candidate` options compare concentration deltas for proposed actions without authorizing or executing them. Interactive agents are not measured, and concentration is not correctness, safety, or action authorization.
 - Provides built-in accessibility preferences with persistent system, colorblind-safe, and high-contrast palettes, text scaling (85% to 200%, with Ctrl++/Ctrl+-/Ctrl+0 shortcuts), line spacing (1.0x to 2.0x), reduced motion, extra letter spacing, high-visibility focus rings, and one-click OS accessibility sync. Text contrast is measured against the active background with a 4.5:1 WCAG AA target (7.0:1 WCAG AAA in high-contrast mode). PASS and REVIEW labels, bold subjects, and section headings preserve meaning independently of color. Descriptive control labels, screen-reader descriptions, status roles, the text-based Lab tree alternative, and keyboard shortcuts are built in: Alt+S opens Settings, Alt+O opens OS Optimization, Alt+A opens a11y Optimization, and Escape closes the panels. Automated checks do not replace manual validation with the user's assistive technology.
 - Offers **Show in file manager** to reveal selected evidence in Nautilus, Finder, or Windows Explorer after an explicit user action; it does not execute artifacts.
@@ -134,16 +135,16 @@ The native **Preferences** dialog offers Ubuntu/system, Tango, Linux console, XT
 
 With `desktop`, omit `--agent` and `--agent-command` or pass `--no-agent` to use only the investigation tree; `launch` auto-detects an agent unless `--no-agent` is present. Both commands start the agent in the `gem-lab` root by default; `--workspace` overrides it. New Labs always ask for a directory. The embedded CLI receives:
 
-- `GEM_SESSION` — session directory containing authoritative state
-- `GEM_WORKSPACE` — this terminal's actual working directory, independent of the session and RE target
-- `GEM_STATE` — selected-node state file
-- `GEM_EVENTS` — append-only event log
-- `GEM_CLI` — executable session-local `bin/gem` wrapper
-- `GEM_TARGET` — file or directory being investigated
-- `GEM_TARGET_KIND` — `file` or `directory`
-- `GEM_ROOT_ID` — root node ID for new discoveries
-- `ABLATION_BINARY` — current binary only for a single-file target
-- `ABLATION_CLI` — Ablation command, defaulting to `ablation`
+- `GEM_SESSION`: session directory containing authoritative state
+- `GEM_WORKSPACE`: this terminal's actual working directory, independent of the session and RE target
+- `GEM_STATE`: selected-node state file
+- `GEM_EVENTS`: append-only event log
+- `GEM_CLI`: executable session-local `bin/gem` wrapper
+- `GEM_TARGET`: file or directory being investigated
+- `GEM_TARGET_KIND`: `file` or `directory`
+- `GEM_ROOT_ID`: root node ID for new discoveries
+- `ABLATION_BINARY`: current binary only for a single-file target
+- `ABLATION_CLI`: Ablation command, defaulting to `ablation`
 
 The wrapper directory and current Python executable directory are added to the agent's `PATH`, so both `"$GEM_CLI"` and `gem` work as shell commands. The wrapper invokes the current Python interpreter and preserves all arguments; it is not a multiword command string. The agent's command runner must be able to access that interpreter and installed packages. If it uses a sandbox or restricted filesystem, choose an accessible installation location rather than bypassing the restriction.
 

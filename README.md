@@ -2,22 +2,28 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey) [![NIST SP 800-218](https://img.shields.io/badge/NIST%20SP%20800--218-SSDF-grey)](docs/standards-ablation.md) [![CISA Secure by Design](https://img.shields.io/badge/CISA-Secure%20by%20Design-grey)](docs/standards-ablation.md) [![MIL-HDBK-115C](https://img.shields.io/badge/MIL--HDBK--115C-Compliant-grey)](docs/standards-ablation.md)
 
-ABL∀TION v3.0 is a Super Reverse Engineering platform with **Zoe** as its default right-side Frontier AI agent, unifying 37+ ISA decompilers, **Zoe-GEM OS**, **Amazon Frontier Models** (`Amazon-FMR/Ergo` 1.1T MoE / 1M context & Bedrock Nova/Titan), **CellGemma** residual boilerplate subtraction & CFG min-cut, 38-family cryptanalysis, and **Ablation Headless** CI/CD automation.
+ABL∀TION v3.0 is a Super Reverse Engineering platform optimized with **Zoe** as the personification of stability and security, unifying 37+ ISA decompilers, live custom module building while reverse engineering, bring-any-LLM and own-agent support under the **Zoe Safety Net**, **Zoe-GEM OS**, **Amazon Frontier Models**, **CellGemma** residual boilerplate subtraction and CFG min-cut, 38-family cryptanalysis, full UI/CLI accessibility, and **Ablation Headless** CI/CD automation.
 
 | Edition | Price | Highlights |
 | :--- | :--- | :--- |
-| **Ablation Free** | **$0** | x86/x86-64 disassembly & decompilation + default right-side Zoe Frontier Agent (Gear-1 & local models) |
-| **Ablation Essential** | **$1,099 / year** | 37+ ISAs, CellGemma boilerplate subtraction, Amazon-FMR/Ergo & Bedrock Nova BYO bridge, 38-family Cryptanalysis |
-| **Ablation Headless** | **Custom** | GUI-free `ablation headless` CLI & Python engine for CI/CD pipelines, server fleets & automated Zoe agent loops |
-| **Ablation Pro** | **$8,599 / year** | Complete Super-RE Suite: all 37+ local decompilers, Zoe-GEM OS, 9-Sister Council, Amazon-FMR/Ergo 1.1T MoE, Teams & CNSA 2.0 Vault (Floating +$3,300/yr) |
+| **Ablation Perpetual** | **$500 one-time** | Single flat license for everyone including teams. Keep forever with updates included when released. Zero free tier and zero monthly or annual subscriptions. Includes all 37+ ISA engines, live custom module builder, BYO any-LLM and own-agent safety net, GEM Lab workbench, Headless CLI with SARIF 2.1.0, and Zoe Stability & Security telemetry. |
+
+### Zoe Stability & Security Safety Net
+
+Zoe is optimized specifically for Ablation as the personification of stability and security (`ablation safety`). Every local or BYO-agent session passes through `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`) with NFKD Unicode homoglyph normalization, untrusted binary data fencing, `shell=False` execution, loopback SSRF validation, outbound secret DLP redaction, CNSA 2.0 SHA-384 Merkle receipt chaining, and objective Kloster `A(S)` / `A_tau(p)` / `K_phi(p)` measurements. Users who bring their own LLM or AI agent do so at their own risk while Ablation supplies the reverse-engineering utility and Zoe agentic safety net.
+
+Constitutional invariants enforced across CLI and UI: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
 
 Quick commands:
 ```bash
-ablation gui <binary>                 # Left: Ablation Lab | Right: Zoe Frontier Agent (default)
-ablation zoe --repl                   # Interactive Zoe Frontier REPL (/sisters /os /amazon /cellgemma /autonomy /tiers)
+ablation gui <binary>                 # Left: Ablation Lab | Right: Zoe Stability & Security (default)
+ablation zoe --repl                   # Interactive Zoe REPL (/module /safety /tiers /sisters /os /autonomy)
+ablation module create <name> --binary <bin> --register   # Build & register custom RE module while analyzing
+ablation safety --prompt "..." --json # Objective Zoe safety measurements, DLP, and 7 constitutional flags
 ablation super-re <binary> --json     # CellGemma residual subtraction + 9-Sister Council + Zoe OS runtime
 ablation headless <bin...> --sarif out.sarif   # GUI-free CI/CD batch engine with SHA-384 Merkle receipts
-ablation tiers                        # View Free, Essential, Headless, and Pro editions
+ablation tiers                        # View the $500 one-time perpetual license
+ablation --accessible --no-color tiers # Screen-reader and NO_COLOR accessible output
 ```
 
 ---
@@ -30,7 +36,8 @@ ablation tiers                        # View Free, Essential, Headless, and Pro 
 
 ## ZOE · allgems
 
-<img src="zoe/assets/branding/zoe-gem.png" width="220" alt="ZOE official red-and-white GEM emblem">
+<img src="assets/branding/ablation-ruby-sprout.svg" width="180" alt="Ablation Ruby Diamond with Sprout desktop icon and Zoe CLI emblem">
+<img src="zoe/assets/branding/zoe-gem.png" width="180" alt="ZOE official red-and-white GEM emblem">
 
 **ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and the other GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
 
@@ -261,7 +268,6 @@ zoe launch ablation -- --help
 |:---|:---|:---|
 | [**Finding Export**](docs/reference-modules/yara-json-sarif-export.md) | [1](ablation/core/yara_generator.py)&nbsp;[2](ablation/export/json_export.py)&nbsp;[3](ablation/export/sarif.py) | Exports findings as YARA, SARIF, and JSON |
 | [**FORGE Gate**](docs/reference-modules/forge.md) | [1](ablation/analyzers/forge.py) | Blocks commits with high-risk audit findings |
-| [**Ninja Plugin**](docs/reference-modules/binary-ninja-plugin.md) | [1](ablation/integrations/binja_plugin.py) | Annotates Binary Ninja with analysis findings |
 | [**Patch Tracking**](docs/workflows/cross-version.md) | [1](ablation/analyzers/version_delta.py) | Matches functions and reports patch changes |
 | [**Sequence Matching**](docs/reference-modules/dtw-matrix-profile-similarity.md) | [1](ablation/analyzers/dtw_matcher.py)&nbsp;[2](ablation/analyzers/matrix_profile_diff.py) | Matches functions and localizes patched windows |
 | [**Structural Matching**](docs/reference-modules/structural.md) | [1](modules/structural_sim.py) | Matches functions using control-flow topology |
@@ -288,8 +294,8 @@ zoe launch ablation -- --help
 ```text
 Ask me to choose one installation type and wait for my answer before installing anything:
 
-1. GEM — install the standard Ablation CLI and GEM, then launch the workbench with you—the AI Agent I am currently using—embedded in its terminal.
-2. CLI Only — install the standard Ablation CLI without GEM.
+1. GEM: install the standard Ablation CLI and GEM, then launch the workbench with you, the AI Agent I am currently using, embedded in its terminal.
+2. CLI Only: install the standard Ablation CLI without GEM.
 
 Do not continue until I explicitly choose GEM or CLI Only.
 
@@ -299,7 +305,7 @@ If I choose GEM:
 - Open GEM and choose the RE target inside the application; the session is created automatically outside the target. On macOS, open the generated GEM.app. On Windows and macOS, use --toolkit tk when launching through the CLI. Use your actual executable for the embedded AI Agent; if you cannot identify it, ask me instead of substituting another agent.
 - Verify ablation --help and gem --help, choose a target in GEM, and confirm that the workbench opens with your real CLI inside it. Select an artifact, ask the agent to begin working on the selected item, and verify that it reads the current GEM selection and records an evidence-backed status update visible in the Lab; do not treat terminal startup alone as proof of integration.
 - If I explicitly do not want a Desktop shortcut, use python forall.py --no-desktop-shortcut. Otherwise, confirm that the installed icon opens GEM directly with in-app Open binary and Open directory actions, stable per-target sessions, installed Kimi, Claude, or Codex CLI detection when available, and the GEM session and workspace environment supplied to its embedded terminal. Use gem launch --no-agent only when I explicitly want the investigation tree without an agent. Dropping local files or folders into the embedded CLI inserts quoted paths without pressing Enter; never execute an RE artifact merely to validate it.
-- The turned-A logo exposes **a11y Optimization**, **OS Optimization**, and **Debug**. Each provides a read-only audit with visible findings and proposed commands before requesting permission; Deny must do nothing, and Allow may send only the displayed bounded request to the active AI agent. Accessibility includes persistent colorblind-safe and high-contrast palettes, descriptive labels, text alternatives, and keyboard navigation. Do not claim screen-reader or accessibility compliance without testing with the user's assistive technology.
+- The ruby-diamond-with-sprout emblem exposes **a11y Optimization**, **OS Optimization**, **Zoe Safety Net**, **Debug**, **Operational Metacognition**, and **Build Custom Module** (`Alt+M`). Each audit shows visible findings and proposed commands before requesting permission; Deny must do nothing, and Allow may send only the displayed bounded request to the active AI agent. Accessibility includes persistent colorblind-safe and high-contrast palettes, descriptive labels, text alternatives, and keyboard navigation. Do not claim screen-reader or accessibility compliance without testing with the user's assistive technology.
 
 If I choose CLI Only:
 - Create a project-local virtual environment and activate it for my operating system. For an existing source checkout, verify its origin and preserve uncommitted changes.

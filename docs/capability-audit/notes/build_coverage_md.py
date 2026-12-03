@@ -209,9 +209,6 @@ def classify_uncovered(path, lines, ftype):
     # export
     if "export" in path:
         return "genuine gap — export module undocumented", "A14"
-    # integration
-    if "integrations" in path or "binja" in path:
-        return "genuine gap — Binary Ninja plugin undocumented", "A14"
     # LoongArch v2
     if "loongarch" in basename and "v2" in basename:
         return "genuine gap — KASAN/KCOV-aware LoongArch64 decoder undocumented", "A03"

@@ -24,6 +24,8 @@ Task-to-tool lookup. For constructor patterns and key methods, see `docs/referen
 | "What values are passed to this sink?" | `FuncProfiler.profile(va).fmt()` — native x86-64, ARM32, and ARM64 argument annotation; ARM64 uses `ARM64RegAnnotator` |
 | "Filter SAC results to network-reachable sinks (networked daemon)" | `NetworkSinkFinder.from_context(ctx).find(depth=3)` — run after SAC, before TaintTracker; skip for local-only binaries |
 | "Trace taint from network recv to sink" | `TaintTracker.run_interprocedural()` |
+| "Build and register a custom module while reverse engineering" | `ablation module create <name> --template scanner --binary <elf> --register` (or `ablation.module_builder`) |
+| "Inspect Zoe Stability & Security measurements, DLP, and 7 constitutional flags" | `ablation safety --prompt "..." --json` (or `ablation.zoe_stem.safety_net.ZoeSafetyNet`) |
 
 ---
 
@@ -216,7 +218,7 @@ Task-to-tool lookup. For constructor patterns and key methods, see `docs/referen
 | "Reconstruct ET_DYN vtable slots from.rela.dyn (x86-64)" | `ELFVtableReconstructor.from_path(elf).reconstruct_class('ClassName')` |
 | "Extract C++ vtables from any ELF" | `CppVtableReconstructorAnalyzer.from_path(elf).scan()` |
 | "Recover all vtable layouts from PIE x86-64 ELF, find which vtable(s) contain a function — virtual callers invisible to call_edges" | `VtableDispatchMapper.from_context(ctx).callers_via_vtable(func_va)` → `List[VtableSlot]`; groups R_X86_64_RELATIVE relocs by 8-byte stride in .rela.dyn; import from `ablation.analyzers.vtable_dispatch_mapper`; see docs/reference-modules/vtable-dispatch-mapper.md |
-| "Function has zero call_edges callers in binary A but is called from companion binary (daemon+helper pattern)" | `CrossBinaryExportDetector.from_context(ctx).detect(vtable_mapper=mapper)` → `List[CrossBinaryExport]`; heuristic: zero callers + not in vtable + stack canary + source-path xref; import from `ablation.analyzers.cross_binary_export_detector`; see docs/reference-modules/cross-binary-export-detector.md |
+| "Function has zero call_edges callers in binary A but is called from peer binary (daemon+helper pattern)" | `CrossBinaryExportDetector.from_context(ctx).detect(vtable_mapper=mapper)` → `List[CrossBinaryExport]`; heuristic: zero callers + not in vtable + stack canary + source-path xref; import from `ablation.analyzers.cross_binary_export_detector`; see docs/reference-modules/cross-binary-export-detector.md |
 | "Parse a PowerPC PEF (CFM) binary" | `PEFBinaryAnalyzer.from_path(pef).stubs()` |
 | "Extract key material from BMP LSB steganography" | `BmpKeyExtractor('/path/to/keys.bmp').extract('seed')` |
 | "Parse TunerPro XDF calibration file" | `EcuXDFParser.from_filexdf_path` |

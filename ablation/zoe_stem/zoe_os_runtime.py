@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from .router import constitutional_flags
@@ -222,31 +223,35 @@ def compute_kloster_autonomy(
 
 
 class MerkleReceiptChain:
-    """CNSA 2.0 SHA-384 chained session receipt ledger for Ablation x Zoe."""
+    """Thread-safe CNSA 2.0 SHA-384 chained session receipt ledger for Ablation x Zoe."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._head: str = "0" * 96
         self._entries: List[Dict[str, Any]] = []
 
     @property
     def head(self) -> str:
-        return self._head
+        with self._lock:
+            return self._head
 
     def append(self, event_type: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-        digest = hashlib.sha384(f"{self._head}|{event_type}|{serialized}".encode("utf-8")).hexdigest()
-        entry = {
-            "index": len(self._entries) + 1,
-            "event_type": str(event_type),
-            "prev_sha384": self._head,
-            "receipt_sha384": digest,
-        }
-        self._head = digest
-        self._entries.append(entry)
-        return entry
+        with self._lock:
+            digest = hashlib.sha384(f"{self._head}|{event_type}|{serialized}".encode("utf-8")).hexdigest()
+            entry = {
+                "index": len(self._entries) + 1,
+                "event_type": str(event_type),
+                "prev_sha384": self._head,
+                "receipt_sha384": digest,
+            }
+            self._head = digest
+            self._entries.append(entry)
+            return entry
 
     def entries(self) -> List[Dict[str, Any]]:
-        return list(self._entries)
+        with self._lock:
+            return list(self._entries)
 
 
 class ZoeOSRuntime:

@@ -1,35 +1,35 @@
 """
-forge.py — FORGE: module development, validation, and local storage for Ablation.
+forge.py - FORGE: module development, validation, and local storage for Ablation.
 
-FORGE is the quality gate for any Python module built on Ablation — native or local.
+FORGE is the quality gate for any Python module built on Ablation - native or local.
 Before code commits or registers to the local store, FORGE requires the full
 Ablation-SAFE CODE.md 10-section production readiness audit with a DEV & TEST
-ORCHESTRATION PLAN. The audit is performed inline by Claude Code reading the file
-directly — no subprocess, no Anthropic API key.
+ORCHESTRATION PLAN. The audit is performed inline by reading the file
+directly - no subprocess, no API key required.
 
 Three entry points:
 
-    FORGE.audit_module(path)     — check cache for a prior SAFE CODE audit result.
+    FORGE.audit_module(path)     - check cache for a prior SAFE CODE audit result.
                                     Returns ForgeReport on hit; raises
                                     ForgeAuditRequired on miss. Perform the audit
                                     inline, then call FORGE.record_result().
 
-    FORGE.audit_source(path)     — source security audit on any codebase.
-                                    SourceContext → SourceEntryClassifier →
-                                    SourceSinkScanner → SourceAuditCompressor.
+    FORGE.audit_source(path)     - source security audit on any codebase.
+                                    SourceContext -> SourceEntryClassifier ->
+                                    SourceSinkScanner -> SourceAuditCompressor.
                                     No LLM required. Returns ranked findings.
 
-    FORGE.register(path)         — validate a module with audit_module, then
-                                    copy it to ~/.ablation/local_modules/ so it
-                                    loads automatically in future sessions.
-                                    Blocks if gate_passed is False.
+    FORGE.register(path)         - validate a module with AST security checks
+                                    and audit_module, then register it to
+                                    ~/.ablation/local_modules/ with SHA-256
+                                    manifest verification.
 
 Local module store:
 
-    ~/.ablation/local_modules/   — user-owned modules. Separate from native
+    ~/.ablation/local_modules/   - user-owned modules. Separate from native
                                     Ablation modules. Never overwritten by
-                                    Ablation updates. Loaded at session start
-                                    via FORGE.load_local_modules().
+                                    Ablation updates. Loaded safely via
+                                    FORGE.load_local_modules().
 
 Usage:
     from ablation.analyzers.forge import FORGE
@@ -217,10 +217,10 @@ class ForgeFinding:
     source: str         # "module_audit" or "source_audit"
     cwe: str = ""
     detection_stage: str = "deploy"
-    # develop — mypy/arity/import check catches it immediately (baseline cost)
-    # debug   — first manual test run exposes it (~2-3x develop)
-    # test    — integration or system test required (~8x develop)
-    # deploy  — only surfaces in production; users hit it first (~18x develop)
+    # develop - mypy/arity/import check catches it immediately (baseline cost)
+    # debug   - first manual test run exposes it (~2-3x develop)
+    # test    - integration or system test required (~8x develop)
+    # deploy  - only surfaces in production; users hit it first (~18x develop)
 
 
 @dataclass
@@ -296,7 +296,7 @@ class ForgeReport:
             finding_lines.append(
                 DIM + "  stage    : " + RESET
                 + sc + stage.upper() + RESET
-                + DIM + f" — surfaces at {stage} without this audit ({_STAGE_COST.get(stage, '?')})" + RESET
+                + DIM + f" - surfaces at {stage} without this audit ({_STAGE_COST.get(stage, '?')})" + RESET
             )
             out.append(sbox(finding_lines, sev_color))
             out.append("")
@@ -313,7 +313,7 @@ def _load_system_prompt() -> str:
             return candidate.read_text(encoding='utf-8')
     warnings.warn(
         "FORGE: forge_system.md not found in package data or on external drive. "
-        "Using minimal fallback prompt — DEV & TEST ORCHESTRATION PLAN will be absent. "
+        "Using minimal fallback prompt - DEV & TEST ORCHESTRATION PLAN will be absent. "
         "Run: cp '/media/cowboy/research/repos/Downloads/Ablation-SAFE CODE.md' "
         f"{_PROMPT_CANDIDATES[0]}",
         stacklevel=3,
@@ -349,7 +349,7 @@ class FORGE:
         """
         Return a cached FORGE audit for a module, or raise ForgeAuditRequired.
 
-        On a cache hit, returns the ForgeReport immediately — no subprocess, no LLM call.
+        On a cache hit, returns the ForgeReport immediately - no subprocess, no LLM call.
         On a cache miss, raises ForgeAuditRequired with instructions.
 
         The audit is always done inline: read the file in the Claude Code session,
@@ -432,7 +432,7 @@ class FORGE:
         Returns ForgeReport with:
           - sink findings (CRITICAL/HIGH/MEDIUM/LOW)
           - unauthenticated route findings (MEDIUM)
-          - priority read recommendations (INFO) — the files worth reading manually
+          - priority read recommendations (INFO) - the files worth reading manually
         """
         repo_path = Path(path).expanduser().resolve()
         if not repo_path.exists():
@@ -441,7 +441,7 @@ class FORGE:
         ctx = SourceContext.from_path(str(repo_path))
         findings: list[ForgeFinding] = []
 
-        # Phase 1: unauthenticated routes — full-chain attack surface.
+        # Phase 1: unauthenticated routes - full-chain attack surface.
         clf = SourceEntryClassifier.from_context(ctx)
         routes = clf.classify()
         for r in routes:
@@ -459,7 +459,7 @@ class FORGE:
                     source="source_audit",
                 ))
 
-        # Phase 2: sink scanner — dangerous patterns across the entire codebase.
+        # Phase 2: sink scanner - dangerous patterns across the entire codebase.
         scanner = SourceSinkScanner.from_context(ctx)
         sink_hits = scanner.scan()
         for sh in sink_hits:
@@ -471,13 +471,13 @@ class FORGE:
                 description=sh.line_text.strip(),
                 recommendation=(
                     f"Trace {sh.cwe} pattern; verify all inputs are sanitized before this call."
-                    + (" (guarded — severity already reduced)" if sh.guarded else "")
+                    + (" (guarded - severity already reduced)" if sh.guarded else "")
                 ),
                 source="source_audit",
                 cwe=sh.cwe,
             ))
 
-        # Phase 3: compressor — profiles 8+ need individual reads; surface as INFO.
+        # Phase 3: compressor - profiles 8+ need individual reads; surface as INFO.
         compressor = SourceAuditCompressor.from_context(ctx)
         buckets = compressor.compress()
         for bucket in SourceAuditCompressor.priority_reads(buckets):
@@ -487,7 +487,7 @@ class FORGE:
                     category="priority_read",
                     title=f"Priority read: {fp.rel_path}",
                     location=fp.rel_path,
-                    description=f"profile={fp.profile_str} signals={fp.signals} — {bucket.audit_action}",
+                    description=f"profile={fp.profile_str} signals={fp.signals} - {bucket.audit_action}",
                     recommendation="Read individually; trace signals to their data origin.",
                     source="source_audit",
                 ))
@@ -540,60 +540,24 @@ class FORGE:
 
         if not report.gate_passed and not force:
             raise RuntimeError(
-                f"FORGE.register: gate failed for {source_path.name} — "
+                f"FORGE.register: gate failed for {source_path.name} - "
                 f"{len(report.highs())} HIGH/CRITICAL finding(s). "
                 "Fix all findings before registering. Use force=True to override."
             )
 
-        _LOCAL_MODULES_DIR.mkdir(parents=True, exist_ok=True)
-        dest = _LOCAL_MODULES_DIR / source_path.name
-        if dest.exists():
-            warnings.warn(
-                f"FORGE.register: overwriting existing local module {dest.name}",
-                stacklevel=2,
-            )
-        shutil.copy2(source_path, dest)
-        if dest.stat().st_size != source_path.stat().st_size:
-            raise RuntimeError(
-                f"FORGE.register: copy size mismatch for {dest} "
-                f"({dest.stat().st_size} != {source_path.stat().st_size}) — "
-                "file may be corrupt"
-            )
+        from ablation.module_builder import register_module
 
+        register_module(source_path, modules_dir=_LOCAL_MODULES_DIR, force=force)
         return report
 
     @classmethod
     def load_local_modules(cls) -> list[str]:
         """
-        Import all .py files from ~/.ablation/local_modules/ into the current session.
-
-        Returns a list of successfully loaded module names.
-        Call once at session start after importing ablation.
+        Verify SHA-256 & AST security and import registered modules from ~/.ablation/local_modules/.
         """
-        if not _LOCAL_MODULES_DIR.exists():
-            return []
+        from ablation.module_builder import load_registered_modules
 
-        loaded: list[str] = []
-        for module_file in sorted(_LOCAL_MODULES_DIR.glob('*.py')):
-            if module_file.name.startswith('_'):
-                continue
-            module_name = f"ablation_local.{module_file.stem}"
-            try:
-                if module_name in sys.modules:
-                    loaded.append(module_file.stem)
-                    continue
-                spec = importlib.util.spec_from_file_location(module_name, module_file)
-                if spec is None or spec.loader is None:
-                    continue
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = mod
-                spec.loader.exec_module(mod)
-                loaded.append(module_file.stem)
-            except Exception as e:
-                print(f"FORGE: failed to load local module {module_file.name}: {e}",
-                      file=sys.stderr)
-
-        return loaded
+        return load_registered_modules(modules_dir=_LOCAL_MODULES_DIR)
 
     @classmethod
     def list_local_modules(cls) -> list[str]:
@@ -640,7 +604,7 @@ def _cli() -> None:
                 "  1. Open this file in your Claude Code session.\n"
                 "  2. Read it and perform the SAFE CODE 10-section audit inline.\n"
                 "  3. Call FORGE.record_result(path, findings, summary) to cache.\n"
-                "  4. Re-run this command — it will return instantly from cache.",
+                "  4. Re-run this command - it will return instantly from cache.",
                 file=sys.stderr,
             )
             sys.exit(2)

@@ -1,9 +1,9 @@
-"""Ablation x Zoe Cognitive Stem-Layering & BYO-Agent Engine.
+"""Ablation x Zoe Cognitive Stem-Layering, Safety Net & BYO-Agent Engine.
 
 Self-contained zero-cloud-token Zoe stem package (`gear1_eliza`, `local_qwen`,
-Kloster A_tau(p) metacognition, and Theorem 15 consensus arbitration) paired
-with unified Bring-Your-Own-Agent adapters (`anthropic`, `openai`, `gemini`,
-`cli`, `mcp`).
+Kloster A_tau(p) metacognition, Theorem 15 consensus arbitration, and Zoe
+Stability & Security Safety Net) paired with unified Bring-Your-Own-LLM/Agent
+adapters (`anthropic`, `openai`, `gemini`, `amazon-ergo`, `bedrock`, `cli`).
 """
 
 from __future__ import annotations
@@ -90,11 +90,22 @@ from .router import (
     probe_local_qwen,
     route_stem,
 )
+from .safety_net import (
+    BYO_RISK_NOTICE,
+    SAFETY_BACKGROUND,
+    SAFETY_NET_CONTRACT,
+    SAFETY_NET_OWNER,
+    SAFETY_PERSONA,
+    ZoeSafetyNet,
+    ZoeSafetyTelemetry,
+    describe_safety_net,
+)
 
 __all__ = [
     "ALLOWED_LOOPBACK_HOSTS",
     "AccessibleBreadth",
     "AgentProvider",
+    "BYO_RISK_NOTICE",
     "ConstraintIntegrity",
     "ConstraintVector",
     "DEFAULT_ELIZA_STUDIO_URL",
@@ -114,6 +125,10 @@ __all__ = [
     "Provenance",
     "ProviderConfig",
     "ProviderResult",
+    "SAFETY_BACKGROUND",
+    "SAFETY_NET_CONTRACT",
+    "SAFETY_NET_OWNER",
+    "SAFETY_PERSONA",
     "STEM_LAYERING_CONTRACT",
     "StemDecision",
     "TIER_ORDER",
@@ -121,11 +136,14 @@ __all__ = [
     "Threshold",
     "VALID_MODES",
     "WeightedOption",
+    "ZoeSafetyNet",
+    "ZoeSafetyTelemetry",
     "analyze_function_deterministic",
     "arbitrate_consensus",
     "build_sdk_descriptor",
     "build_teamwork_plan",
     "constitutional_flags",
+    "describe_safety_net",
     "directive_violation",
     "execute_provider",
     "k_phi_integral",

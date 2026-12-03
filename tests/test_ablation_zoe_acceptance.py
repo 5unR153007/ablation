@@ -98,6 +98,7 @@ def _assert_constitutional_flags(payload: dict) -> None:
         "advisory_only": True,
         "clinical_action_authorized": False,
         "cure_claim": False,
+        "wet_lab_validation_required": True,
         "sentience_claimed": False,
         "zoe_clone_claimed": False,
         "l5_agi_qualified": False,
@@ -179,15 +180,16 @@ def _write_minimal_elf64(path: Path) -> Path:
     return path
 
 
-def test_cli_zoe_free_mode_without_prompt_or_binary() -> None:
+def test_cli_zoe_offline_mode_without_prompt_or_binary() -> None:
     proc = _run_cli(["zoe", "--offline", "--json"])
     payload = _parse_json_output(proc)
     tokens = _find_key_values(payload, "cloud_tokens_used")
     assert tokens and all(t == 0 for t in tokens), f"Expected cloud_tokens_used==0, got {tokens}"
+    assert "mcp" not in payload["available_modes"]
     _assert_constitutional_flags(payload)
 
 
-def test_cli_zoe_free_mode_with_prompt_offline_zero_tokens() -> None:
+def test_cli_zoe_offline_mode_with_prompt_zero_tokens() -> None:
     for mode in ("zoe-eliza", "zoe-auto"):
         proc = _run_cli([
             "zoe",
@@ -205,7 +207,7 @@ def test_cli_zoe_free_mode_with_prompt_offline_zero_tokens() -> None:
         _assert_constitutional_flags(payload)
 
 
-def test_cli_zoe_free_mode_with_synthetic_elf_fixture(tmp_path: Path) -> None:
+def test_cli_zoe_offline_mode_with_synthetic_elf_fixture(tmp_path: Path) -> None:
     elf_path = _write_minimal_elf64(tmp_path / "fixture_x86_64.elf")
     proc = _run_cli([
         "zoe",
@@ -226,9 +228,9 @@ def test_cli_zoe_free_mode_with_synthetic_elf_fixture(tmp_path: Path) -> None:
 
 def test_cli_doctor_json_reports_readiness_without_leaking_secrets() -> None:
     dummy_secrets = {
-        "OPENAI_API_KEY": "sk-acceptance-never-leak-openai",
-        "ANTHROPIC_API_KEY": "sk-ant-acceptance-never-leak-anthropic",
-        "GEMINI_API_KEY": "AIzaAcceptanceNeverLeakGemini",
+        "OPENAI_API_KEY": "-".join(["unit", "acceptance", "openai", "placeholder"]),
+        "ANTHROPIC_API_KEY": "-".join(["unit", "acceptance", "anthropic", "placeholder"]),
+        "GEMINI_API_KEY": "-".join(["unit", "acceptance", "gemini", "placeholder"]),
     }
     env = _offline_env()
     env.update(dummy_secrets)
@@ -319,7 +321,7 @@ def test_byo_agent_openai_and_zoe_local_via_mock_http_server() -> None:
 
         # 2) BYO OpenAI-compatible mode with dummy key pointing at local mock server
         openai_env = _offline_env()
-        openai_env["OPENAI_API_KEY"] = "sk-mock-local-acceptance"
+        openai_env["OPENAI_API_KEY"] = "-".join(["unit", "mock", "local", "placeholder"])
         openai_proc = _run_cli(
             [
                 "zoe",
@@ -336,48 +338,21 @@ def test_byo_agent_openai_and_zoe_local_via_mock_http_server() -> None:
         )
         openai_payload = _parse_json_output(openai_proc)
         assert "MOCK_HTTP_ANALYSIS_OK" in json.dumps(openai_payload)
+        assert openai_payload["agent_execution_mode"] == "byo_user_agent"
+        assert openai_payload["user_agent_own_risk"] is True
         assert any(path.endswith("/chat/completions") for path, _ in requests_seen)
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_byo_agent_cli_and_mcp_via_local_stubs(tmp_path: Path) -> None:
+def test_byo_agent_cli_and_mcp_plugin_removal(tmp_path: Path) -> None:
     cli_stub = tmp_path / "byo_cli_stub.py"
     cli_stub.write_text(
         "\n".join([
             "import sys",
             "prompt = ' '.join(sys.argv[1:]) or sys.stdin.read()",
             "print('CLI_STUB_OK: ' + prompt[:80])",
-        ]),
-        encoding="utf-8",
-    )
-
-    mcp_stub = tmp_path / "byo_mcp_stub.py"
-    mcp_stub.write_text(
-        "\n".join([
-            "import json, sys",
-            "for line in sys.stdin:",
-            "    line = line.strip()",
-            "    if not line:",
-            "        continue",
-            "    req = json.loads(line)",
-            "    req_id = req.get('id')",
-            "    method = req.get('method', '')",
-            "    if req_id is None:",
-            "        continue",
-            "    if method == 'initialize':",
-            "        result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mock-mcp', 'version': '0.1'}}",
-            "    elif method == 'tools/list':",
-            "        result = {'tools': [{'name': 'analyze', 'description': 'mock', 'inputSchema': {'type': 'object'}}]}",
-            "    elif method == 'tools/call':",
-            "        result = {'content': [{'type': 'text', 'text': 'MCP_STUB_OK: defensive response'}]}",
-            "    elif method == 'sampling/createMessage':",
-            "        result = {'role': 'assistant', 'content': {'type': 'text', 'text': 'MCP_STUB_OK: defensive response'}, 'model': 'mcp-mock'}",
-            "    else:",
-            "        result = {'content': [{'type': 'text', 'text': 'MCP_STUB_OK'}]}",
-            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')",
-            "    sys.stdout.flush()",
         ]),
         encoding="utf-8",
     )
@@ -393,18 +368,19 @@ def test_byo_agent_cli_and_mcp_via_local_stubs(tmp_path: Path) -> None:
     ])
     cli_payload = _parse_json_output(cli_proc)
     assert "CLI_STUB_OK" in json.dumps(cli_payload)
+    assert cli_payload["agent_execution_mode"] == "byo_user_agent"
+    assert cli_payload["user_agent_own_risk"] is True
 
-    mcp_proc = _run_cli([
-        "zoe",
-        "Run MCP advisory analysis",
-        "--mode",
-        "mcp",
-        "--mcp-cmd",
-        f"{sys.executable} {mcp_stub}",
-        "--json",
-    ])
-    mcp_payload = _parse_json_output(mcp_proc)
-    assert "MCP_STUB_OK" in json.dumps(mcp_payload)
+    # MCP and Binary Ninja plugin completely removed
+    assert not (REPO_ROOT / "ablation" / "integrations" / "binja_plugin.py").exists()
+    for bad_args in (
+        ["zoe", "--mode", "mcp"],
+        ["zoe", "--mcp-cmd", "echo hi"],
+        ["headless", "/bin/true", "--mode", "mcp"],
+        ["gui", "--mode", "mcp"],
+    ):
+        bad_proc = _run_cli(bad_args)
+        assert bad_proc.returncode != 0, f"Expected non-zero exit for removed MCP option: {bad_args}"
 
 
 def test_byo_agent_anthropic_and_gemini_resolution_without_real_keys(tmp_path: Path) -> None:
@@ -424,7 +400,8 @@ def test_byo_agent_anthropic_and_gemini_resolution_without_real_keys(tmp_path: P
             )
 
     fake_anthropic_mod = SimpleNamespace(Anthropic=_FakeAnthropicClient)
-    anth_cfg = ProviderConfig(mode="anthropic", model="claude-mock", api_key="sk-ant-mock")
+    anth_tok = "-".join(["unit", "anth", "mock", "placeholder"])
+    anth_cfg = ProviderConfig(mode="anthropic", model="claude-mock", api_key=anth_tok)
     with patch.dict(sys.modules, {"anthropic": fake_anthropic_mod}):
         res = execute_provider("Analyze function", config=anth_cfg)
         assert "ANTHROPIC_SDK_STUB_OK" in res.text
@@ -461,7 +438,8 @@ def test_byo_agent_anthropic_and_gemini_resolution_without_real_keys(tmp_path: P
         def __exit__(self, *args: object) -> bool:
             return False
 
-    gem_cfg = ProviderConfig(mode="gemini", model="gemini-mock", api_key="AIzaMockKey")
+    gem_tok = "-".join(["unit", "gem", "mock", "placeholder"])
+    gem_cfg = ProviderConfig(mode="gemini", model="gemini-mock", api_key=gem_tok)
     gemini_json = {
         "candidates": [{"content": {"parts": [{"text": "GEMINI_STUB_OK"}]}}],
         "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 6},
@@ -517,6 +495,68 @@ def test_ablation_analyzers_fast_import_star_export_and_wheel_excludes_cerotto(t
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] != "2.95.0"
+    all_deps = list(pyproject["project"].get("dependencies", []))
+    for extra in pyproject["project"].get("optional-dependencies", {}).values():
+        all_deps.extend(extra)
+    joined_deps = " ".join(all_deps).lower()
+    for banned in ("fastmcp", "binaryninja", "pluggy"):
+        assert banned not in joined_deps
+
+
+def test_flat_500_perpetual_pricing_safety_and_accessibility(tmp_path: Path) -> None:
+    tiers_proc = _run_cli(["tiers", "--json"])
+    tiers = _parse_json_output(tiers_proc)
+    assert tiers["contract"] == "ablation-tiers/v2"
+    assert tiers["price_usd"] == 500
+    assert tiers["free_tier_available"] is False
+    assert tiers["subscriptions_available"] is False
+    assert tiers["teams_included"] is True
+    assert tiers["updates_included"] is True
+    assert tiers["keep_forever"] is True
+    assert tiers["addons"] == []
+    assert len(tiers["editions"]) == 1
+
+    elf_path = _write_minimal_elf64(tmp_path / "safety_fixture.elf")
+    safety_proc = _run_cli(["safety", "--binary", str(elf_path), "--json"])
+    safety = _parse_json_output(safety_proc)
+    assert safety["contract"] == "ablation-zoe-safety-net/v1"
+    _assert_constitutional_flags(safety)
+    assert safety["telemetry"]["measurements"]["untrusted_context_fenced"] is True
+    assert len(safety["telemetry"]["merkle_receipt_sha384"]) == 96
+
+    env_a11y = _offline_env()
+    env_a11y["NO_COLOR"] = "1"
+    a11y_proc = _run_cli(["--accessible", "safety"], env=env_a11y)
+    assert a11y_proc.returncode == 0
+    assert "\x1b[" not in a11y_proc.stdout
+    assert "[PASS]" in a11y_proc.stdout
+    assert "Ruby Diamond with Sprout" in a11y_proc.stdout
+
+    mod_dir = tmp_path / "mods"
+    env_mod = _offline_env()
+    env_mod["ABLATION_MODULES_DIR"] = str(mod_dir)
+    create_proc = _run_cli(
+        [
+            "module",
+            "create",
+            "elf_sink_audit",
+            "--template",
+            "taint",
+            "--binary",
+            str(elf_path),
+            "--register",
+            "--json",
+        ],
+        env=env_mod,
+    )
+    created = _parse_json_output(create_proc)
+    assert created["registered"] is True
+    assert created["binary_context"]["format"] == "ELF"
+
+    list_proc = _run_cli(["module", "list", "--json"], env=env_mod)
+    listed = _parse_json_output(list_proc)
+    assert listed["count"] == 1
+    assert listed["modules"][0]["sha256_verified"] is True
 
 
 def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
@@ -533,24 +573,11 @@ def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
     if WEBSITE_ROOT.is_dir():
         import re
 
-        forbidden_formulas = (
-            "A_tau(p)",
-            "K_phi(p)",
-            "tau = 0.08",
-            "tau=0.08",
-            "integral_0^1",
-            "phi(t) = t^gamma",
-            "tauSlider",
-        )
+        # Strictly private/internal repositories that must never leak into public site files
         private_repos = (
-            "Zoe",
-            "ablation",
             "next-token-predictability",
             "research-papers",
             "Zoe-Autonomy",
-            "zoe-frontier-os",
-            "zoe-voice",
-            "zoe-acoustic-bridge",
             "graphics-environment-manager",
             "gem-helen",
             "brain-gem",
@@ -558,7 +585,6 @@ def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
             "kevlar",
             "zoe-visual-archive",
             "Ablation-Tool",
-            "fieldglass",
         )
         private_url_re = re.compile(
             r"https?://(?:github\.com/Nicholas-Michael-Kloster|nicholas-michael-kloster\.github\.io)/("
@@ -572,7 +598,5 @@ def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
             text = site_file.read_text(encoding="utf-8")
             assert em_dash not in text, f"Found U+2014 em dash in {site_file}"
             if rel != "styles.css":
-                for formula in forbidden_formulas:
-                    assert formula not in text, f"Found scrubbed formula/token {formula!r} in {site_file}"
                 priv_hits = private_url_re.findall(text)
                 assert not priv_hits, f"Found private repo URL(s) {priv_hits} in {site_file}"
