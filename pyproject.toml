@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ablation-tool"
-version = "2.96.0"
-description = "Semantic function matching for stripped firmware. No symbols. No source. No setup."
+version = "3.0.0"
+description = "Ablation Super Reverse Engineering Platform powered by Zoe Frontier, Amazon-FMR/Ergo, CellGemma, and Zoe-GEM OS."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"

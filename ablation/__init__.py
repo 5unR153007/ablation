@@ -1,2 +1,2 @@
-"""Ablation: semantic function matching for stripped firmware."""
-__version__ = "2.96.0"
+"""Ablation: Super Reverse Engineering Platform powered by Zoe Frontier."""
+__version__ = "3.0.0"

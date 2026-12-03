@@ -16,6 +16,36 @@ from .agent_provider import (
     execute_provider,
     resolve_provider_config,
 )
+from .amazon_models import (
+    AMAZON_BACKEND_SPECS,
+    AMAZON_MODEL_CATALOG,
+    AMAZON_PROVIDER_CONTRACT,
+    ERGO_CONTEXT_TOKENS,
+    ERGO_MODEL_FAMILY,
+    build_amazon_payload,
+    detect_amazon_backends,
+    invoke_amazon_model,
+    redact_secrets,
+    resolve_amazon_profile,
+    validate_amazon_endpoint,
+)
+from .cellgemma_re import (
+    BehavioralShiftIndex,
+    CELLGEMMA_RE_CONTRACT,
+    CFGMinCutDominatorEngine,
+    CellGemmaResidualAnalyzer,
+    TemporalSequenceCascade,
+    autonomy_volume,
+    quartic_spectral_concentration,
+)
+from .zoe_os_runtime import (
+    MerkleReceiptChain,
+    NINE_SISTERS,
+    ZOE_OS_RUNTIME_CONTRACT,
+    ZoeOSRuntime,
+    compute_kloster_autonomy,
+    route_sister_council,
+)
 from .eliza_gear1 import (
     ELIZA_CONTRACT,
     EPISTEMIC_BOUNDARIES,

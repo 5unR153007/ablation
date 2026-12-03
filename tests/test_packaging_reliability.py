@@ -19,7 +19,7 @@ class PackagingAndLazyImportTests(unittest.TestCase):
     def test_version_and_pyproject_metadata(self):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject["project"]
-        self.assertEqual(project["version"], "2.96.0")
+        self.assertEqual(project["version"], "3.0.0")
 
         deps = project["dependencies"]
         self.assertTrue(any(dep.startswith("pydantic>=2.0.0") for dep in deps))
@@ -42,7 +42,7 @@ class PackagingAndLazyImportTests(unittest.TestCase):
         self.assertTrue((ROOT / "LICENSES-AND-ATTRIBUTIONS.md").is_file())
 
         init_py = (ROOT / "ablation" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('__version__ = "2.96.0"', init_py)
+        self.assertIn('__version__ = "3.0.0"', init_py)
 
     def test_lazy_analyzers_import_avoids_heavy_modules_and_preserves_exports(self):
         script = f"""
@@ -206,9 +206,10 @@ class DocsAndComplianceTests(unittest.TestCase):
         self.assertIn("cerotto", licenses_doc.lower())
         self.assertIn("Baobab", licenses_doc)
         self.assertIn("Vanilla Framework", licenses_doc)
-        self.assertIn("Community CLI", commercial_doc)
-        self.assertIn("$149-$299/yr", commercial_doc)
-        self.assertIn("$750-$1,500+/seat/yr", commercial_doc)
+        self.assertIn("Ablation Free", commercial_doc)
+        self.assertIn("$1,099 / year", commercial_doc)
+        self.assertIn("Ablation Headless", commercial_doc)
+        self.assertIn("$8,599 / year", commercial_doc)
 
         tos = json.loads((ROOT / ".github-tos-audit.json").read_text(encoding="utf-8"))
         self.assertEqual(tos["schema_version"], 1)

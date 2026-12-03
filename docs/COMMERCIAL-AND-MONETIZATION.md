@@ -1,56 +1,40 @@
-# Ablation x Zoe: Commercial Packaging, Licensing Tiers & Portfolio Moat
+# Ablation: Commercial Packaging, Licensing Tiers & Super Reverse Engineering Stack
 
-**Product:** `ablation-tool` `2.96.0` (CLI + `gem-lab` Workbench + Self-Contained `ablation.zoe_stem` Engine)  
-**Positioning:** Offline-capable, cryptographically auditable binary & firmware security platform combining 30+ ISA static/taint analysis with Kloster $A_\tau(p)$ zero-cloud-token metacognition and Bring-Your-Own-Agent (BYO-Agent) orchestration.
+**Product:** `ablation-tool` `3.0.0` (Super Reverse Engineering CLI + `gem-lab` Workbench + Default Right-Side **Zoe Frontier** AI Agent + Headless Engine)  
+**Website:** `https://nuclide-research.com/`  
+**Positioning:** Unified super reverse-engineering platform merging 37+ ISA static/taint/decompilation engines, **Zoe** as the default right-side Frontier AI agent, **Zoe-GEM OS** runtime (9 Canonical Sisters), **Amazon Frontier Models** (`Amazon-FMR/Ergo` 1.1T MoE / 1M context + Amazon Bedrock Nova & Titan), **CellGemma** bio-binary residual subtraction & CFG min-cut, 38-family cryptanalysis, and **Nicholas Michael Kloster**'s Autonomy Equation `A(S)` & Operational Metacognition.
 
 ---
 
-## 1. Harmonized Commercial Tiers
+## 1. Four Editions (Aligned with Hex-Rays IDA Tiers & Pricing)
 
-| Tier | Target User | Price / License | Included Capabilities |
+| Edition | Price / Billing | Hex-Rays Parity | Included Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Community CLI** | Individual researchers, students, air-gapped labs | **Free (`$0`)** (`GPL-3.0-or-later`) | Core Ablation CLI (`ablation`) + GEM Lab workbench (`gem-lab`), Zoe Free-Token Mode (`gear1_eliza` + loopback `local_qwen` + Kloster $A_\tau(p)$ stem routing, `0` cloud tokens), BYO-Agent adapters (Anthropic, OpenAI, Gemini, MCP/CLI), core ELF/PE/Mach-O/ARM/x86/MIPS/RISC-V analyzers, SARIF 2.1.0 & JSON exports. |
-| **Pro / Researcher** | Independent vulnerability researchers, security consultants | **`$149-$299/yr`** (or **`$199` perpetual + 1 yr updates**) Commercial Dual-License* | Commercial dual-license without GPL copyleft disclosure obligations on Nicholas Michael Kloster's original codebase; full 30+ ISA & esoteric target pack (HP-UX SOM PA-RISC, SunOS SPARC, IBM TIMi / z/OS S/390, Xilinx Versal PDI/CDO & ZynqMP, automotive TriCore/V850/RH850/C166, Android DEX/JNI cross-layer, BYOVD/IOCTL kernel drivers); MCP taint & Kevlar firewall policy profiles; pre-built cross-platform desktop bundles; priority updates. |
-| **Team / Commercial** | Security engineering teams, firmware vendors, DFIR & defense contractors | **`$750-$1,500+/seat/yr`** (+ Custom Enterprise / Air-Gapped IR) | Multi-seat commercial licensing, air-gapped offline distribution bundle + reproducible SHA-256 / PKCS #7 `PDF Signature Toolkit` provenance packs, optional proprietary `Cerotto` C11 forensic agent-incident & vault workbench add-on, TCL3 labeled-taint qualification & SSDF/SBOM attestation deliverables, custom ISA lifters, and advisory engineering retainer. |
+| **Ablation Free** | **`$0`** (Individual / Non-Commercial) | IDA Free | Interactive x86 / x86-64 disassembly & decompilation, default right-side **Zoe Frontier Agent** (Gear-1 & local models), native GEM Lab workbench with project saving, single-binary CLI triage (`ablation analyze`, `ablation zoe`), and Kloster Autonomy `A(S)` telemetry. |
+| **Ablation Essential** *(Mid-Tier)* | **`$1,099 / year`** (Named or Computer-bound) | IDA Pro Essential | Commercial license across 37+ CPU, ECU, firmware, and VM disassemblers; cloud & local decompilers across major families (x86, ARM, MIPS, PPC, RISC-V); Zoe Frontier + **Amazon-FMR/Ergo** & **Amazon Bedrock Nova** BYO bridge; **CellGemma** residual boilerplate subtraction & CFG dominator slicing; 38-family Cryptanalysis Observatory & SARIF 2.1.0 exports. |
+| **Ablation Headless** | **Custom / Contact** (Server Fleet & CI/CD) | IDA Pro Headless | GUI-free `ablation headless` CLI & `ablation.headless.HeadlessEngine` Python API with all 37+ local decompilers for CI/CD pipelines, automated firmware fleet sweeps, server farms, Zoe Frontier MCP / Amazon-FMR/Ergo 1M-context agent loops, and deterministic CNSA 2.0 SHA-384 Merkle receipts. |
+| **Ablation Pro** | **`$8,599 / year`** (Named / Computer; Floating **`+$3,300/yr`**) | IDA Pro Ultimate | Complete Super Reverse Engineering Suite: all 37+ local decompilers included (CPUs, ECUs, Android DEX/JNI, Erlang BEAM, HarmonyOS, mainframe), full **Zoe Frontier 9-Sister Council**, **Zoe-GEM OS** bare-metal workstation integration, **Amazon-FMR/Ergo 1.1T MoE** (Bedrock Zero-Data-Retention + self-hosted vLLM/SGLang), **CellGemma** Bio-Binary Min-Cut & Behavioral Shift Index, Private Knowledge Server, Teams Collaboration, and CNSA 2.0 Merkle Vault. |
 
-*\*Dual-License Scope Boundary: Commercial dual-licensing applies strictly to Nicholas Michael Kloster's original `ablation` codebase (`ablation/`, `ablation/zoe_stem/`, `modules/`, `sweeps/`). Third-party copyleft components inside `gem-lab/` (GNOME Baobab `GPL-2.0-or-later` chart views/palettes and Canonical Vanilla `LGPL-3.0` SVG icons) retain their upstream copyleft obligations unless replaced or excluded in proprietary distributions, and `unicorn` (`GPL-2.0-only` C/QEMU TCG core) remains strictly isolated in the optional `emulation` extra. `zoe/components/cerotto` remains strictly proprietary/separate (`Copyright (c) 2026 Nicholas Kloster. All Rights Reserved`). See `LICENSES-AND-ATTRIBUTIONS.md`.*
+### Commercial Add-Ons (Optional on Essential)
+- **Floating License Upgrade:** `+$3,300 / year` (shared seat pool across lab workstations)
+- **Malware & Firmware Pack:** `+$1,999 / year` (extended FortiOS/Junos/ECU extractors & sandbox rules)
+- **Teams Collaboration Add-On:** `+$999 / year` (multi-analyst diffing & shared session graph)
+- **Private Knowledge Server:** `+$299 / year` (on-premise behavioral shift & signature server)
 
----
-
-## 2. Portfolio Moat: Capabilities No Single Competitor Combines
-
-Grounded strictly in verified capabilities implemented across the `Nicholas-Michael-Kloster` repository ecosystem:
-
-1. **30+ Native, Automotive, Legacy Enterprise & FPGA Firmware ISAs + MCP Security**
-   - Commodity decompilers focus on x86/x64/ARM and standard ELF/PE. Ablation provides pure-Python and binary-backed lifters, decoders, and taint trackers spanning:
-     - **Legacy Enterprise & Mainframe:** HP-UX SOM / PA-RISC 1.0/1.1, SunOS SPARC OMAGIC `a.out`, IBM TIMi / z/OS S/390, DG/UX ELF + Motorola MC88100.
-     - **FPGA & Telecom Silicon:** Xilinx Versal PDI/CDO/RNPI/RCDO/WDB & ZynqMP, Juniper Octeon MIPS, Broadcom/SoC containers.
-     - **Automotive & Embedded ECUs:** Infineon TriCore, Renesas V850/RH850, Infineon/Siemens C166/C167, LoongArch64, ARC, NanoMIPS, PowerPC 32/64, RISC-V 32/64.
-     - **Mobile, Cross-Layer & Agentic Surfaces:** Android APK/XAPK/DEX/JNI/Binder cross-layer taint, HarmonyOS ArkTS (`abc_parser` / `abc_disasm`), C++ Itanium vtable reconstruction, BYOVD/IOCTL driver audits, and MCP tool taint / AI-agent binary auditors (`mcp_tool_taint_scanner.py`, `agent_authority_audit.py`, `ai_control_indicators.py`).
-
-2. **Kloster $A_\tau(p)$ Zero-Cloud-Token Metacognition + Dual AI Mode**
-   - **Zoe Free-Token Mode (`ablation zoe`, `gem --zoe-free`):** Runs completely offline at `$0` marginal cloud token cost (`cloud_tokens_used = 0`), combining deterministic Gear-1 Zoe-ELIZA (`<5 ms`) with strict loopback (`127.0.0.1` / `localhost` / `::1`) `local_qwen` / `ollama` routing and calibrated $A_\tau(p)$ / Theorem 15 consensus abstention guards.
-   - **BYO-Agent Mode (`--mode anthropic|openai|gemini|cli|mcp`):** Lets paying teams and researchers attach their own frontier LLM keys or local CLI/MCP agents (`kimi`, `claude`, `codex`) without vendor lock-in or telemetry harvesting.
-
-3. **End-to-End Auditable Ecosystem**
-   - **Ablation** (static, semantic, taint, and symbolic analysis) integrates cleanly with:
-     - **GEM Lab** (`gem-lab`): Deterministic Spatial IR / VDI replay, compare-and-commit `gem begin` investigation protocol, and native GTK/Tkinter workbench.
-     - **Kevlar** (`MIT`): MCP Content Disarm & Reconstruct (CDR) and secret-egress firewall.
-     - **Cerotto** (Proprietary enterprise add-on): C11 forensic agent-incident ledger and encrypted vault workbench.
-     - **PDF Signature Toolkit**: PKCS #7 / X.509 signed evidence and compliance attestation packs.
+*Dual-License Scope Boundary: Commercial dual-licensing applies strictly to Nicholas Michael Kloster's original `ablation` codebase (`ablation/`, `ablation/zoe_stem/`, `modules/`, `sweeps/`). Third-party copyleft components inside `gem-lab/` (GNOME Baobab `GPL-2.0-or-later` chart views/palettes and Canonical Vanilla `LGPL-3.0` SVG icons) retain their upstream copyleft obligations unless replaced or excluded in proprietary distributions, and `unicorn` (`GPL-2.0-only` C/QEMU TCG core) remains isolated in the optional `emulation` extra. `zoe/components/cerotto` remains strictly proprietary/separate. See `LICENSES-AND-ATTRIBUTIONS.md`.*
 
 ---
 
-## 3. Sustainable Services & Distribution Channels
+## 2. Unified Super Reverse Engineering Architecture
 
-- **Perpetual / Annual Commercial Licenses (`Pro` & `Team`):** Unlocks non-GPL commercial embedding, full esoteric/automotive ISA packs, and signed offline wheel/installer bundles.
-- **Air-Gapped & Regulated Industry Bundles (`Team / Commercial`):** Offline installer distributions with SHA-256 verification (`CHECKSUMS.txt`), SSDF/SBOM artifacts, and TCL3 labeled-taint qualification documentation (`pyproject.toml` `[tool.coverage.run]` scope).
-- **Custom ISA Lifter & Advisory Retainers:** Fixed-scope engineering engagements for proprietary silicon decoders, firmware container parsers, and deterministic verification harnesses.
-- **Open-Research Sponsorship:** Community patronage via `https://github.com/sponsors/Nicholas-Michael-Kloster` supporting open verification tooling and reproducible research.
+1. **Zoe Frontier as Default Right-Side Working AI Agent:** Launching `ablation gui` or `gem launch` automatically docks Ablation's analysis tree on the left and **Zoe Frontier** on the right (`Zoe ^v^ >`), backed by zero-cloud Gear-1 + local loopback models, 9-Sister Hexagonal Council routing, and one-command BYO escalation.
+2. **Amazon Frontier Models (`ablation.zoe_stem.amazon_models`):** Built-in Kevlar secret-redacted, zero-data-retention support for `Amazon-FMR/Ergo` (1.1T MoE / 55B active / 1M context), `Amazon-FMR/Ergo-dspark` (self-hosted vLLM/SGLang), Amazon Bedrock Converse (`amazon.ergo-1.0`, `amazon.nova-premier-v1:0`, `amazon.nova-pro-v1:0`, `amazon.nova-lite-v1:0`, `amazon.nova-micro-v1:0`, `amazon.titan-text-premier-v1:0`), and OpenRouter.
+3. **CellGemma Bio-Binary Engine (`ablation.zoe_stem.cellgemma_re`):** Theorem 18 Stage-0 libc/CRT/RTOS boilerplate mean-shift subtraction emitting signed residual vulnerability tokens (`+UNAUTH_MMIO_SINK`, `-HMAC_TAG_CHECK`), iterative Cooper-Harvey-Kennedy CFG dominators + Edmonds-Karp min-cut, Theorems 19-20 temporal sequence cascade memory, and zero-keyword behavioral shift indexing.
+4. **Zoe-GEM OS & Formal Foundations (`ablation.zoe_stem.zoe_os_runtime`):** 55-unit Zoe-GEM OS runtime integration, 38-family Cryptanalysis Observatory, CNSA 2.0 SHA-384 Merkle receipt chains, and Nicholas Michael Kloster's Autonomy Equation `A(S)` (March 2026).
 
 ---
 
-## 4. Constitutional & Governance Guardrails
+## 3. Constitutional & Governance Guardrails
 
-- Strictly defensive and authorized reverse engineering / security auditing only.
-- All outputs uphold non-clinical computational research framing: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
+- Strictly defensive and authorized reverse engineering / security research only.
+- Preserves `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.

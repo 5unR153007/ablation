@@ -2,7 +2,23 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey) [![NIST SP 800-218](https://img.shields.io/badge/NIST%20SP%20800--218-SSDF-grey)](docs/standards-ablation.md) [![CISA Secure by Design](https://img.shields.io/badge/CISA-Secure%20by%20Design-grey)](docs/standards-ablation.md) [![MIL-HDBK-115C](https://img.shields.io/badge/MIL--HDBK--115C-Compliant-grey)](docs/standards-ablation.md)
 
-ABL∀TION is an AI-assisted reverse engineering (AIARE) framework.
+ABL∀TION v3.0 is a Super Reverse Engineering platform with **Zoe** as its default right-side Frontier AI agent, unifying 37+ ISA decompilers, **Zoe-GEM OS**, **Amazon Frontier Models** (`Amazon-FMR/Ergo` 1.1T MoE / 1M context & Bedrock Nova/Titan), **CellGemma** residual boilerplate subtraction & CFG min-cut, 38-family cryptanalysis, and **Ablation Headless** CI/CD automation.
+
+| Edition | Price | Highlights |
+| :--- | :--- | :--- |
+| **Ablation Free** | **$0** | x86/x86-64 disassembly & decompilation + default right-side Zoe Frontier Agent (Gear-1 & local models) |
+| **Ablation Essential** | **$1,099 / year** | 37+ ISAs, CellGemma boilerplate subtraction, Amazon-FMR/Ergo & Bedrock Nova BYO bridge, 38-family Cryptanalysis |
+| **Ablation Headless** | **Custom** | GUI-free `ablation headless` CLI & Python engine for CI/CD pipelines, server fleets & automated Zoe agent loops |
+| **Ablation Pro** | **$8,599 / year** | Complete Super-RE Suite: all 37+ local decompilers, Zoe-GEM OS, 9-Sister Council, Amazon-FMR/Ergo 1.1T MoE, Teams & CNSA 2.0 Vault (Floating +$3,300/yr) |
+
+Quick commands:
+```bash
+ablation gui <binary>                 # Left: Ablation Lab | Right: Zoe Frontier Agent (default)
+ablation zoe --repl                   # Interactive Zoe Frontier REPL (/sisters /os /amazon /cellgemma /autonomy /tiers)
+ablation super-re <binary> --json     # CellGemma residual subtraction + 9-Sister Council + Zoe OS runtime
+ablation headless <bin...> --sarif out.sarif   # GUI-free CI/CD batch engine with SHA-384 Merkle receipts
+ablation tiers                        # View Free, Essential, Headless, and Pro editions
+```
 
 ---
 

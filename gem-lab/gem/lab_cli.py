@@ -16,13 +16,9 @@ def session_path(value):
 def command_launch(args):
     try:
         args.workspace = str(default_workspace())
-        if not args.no_agent and not args.agent_command and not args.agent and not getattr(args, "zoe_free", False):
-            detected = default_agent()
-            if detected:
-                args.agent = detected
-            else:
-                args.agent = None
-                args.zoe_free = True
+        if not args.no_agent and not args.agent_command and not args.agent:
+            args.agent = None
+            args.zoe_free = True
         target = command_desktop(args)
         if not isinstance(target, Path):
             return target
@@ -35,13 +31,15 @@ def command_launch(args):
 
 
 def command_desktop(args):
-    if getattr(args, "zoe_free", False):
+    if getattr(args, "no_agent", False):
+        command = None
+    elif getattr(args, "zoe_free", False):
         command = zoe_free_command()
     elif args.agent_command or args.agent:
         raw_command = args.agent_command or args.agent
         command = list(raw_command) if isinstance(raw_command, (list, tuple)) else parse_agent_command(raw_command)
     else:
-        command = None
+        command = zoe_free_command()
     workspace = session_path(args.workspace) if getattr(args, "workspace", None) else default_workspace()
     target = session_path(args.target) if getattr(args, "target", None) else None
     session = session_path(args.session) if target is not None else None

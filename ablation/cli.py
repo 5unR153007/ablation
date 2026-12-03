@@ -1576,16 +1576,19 @@ def cmd_zoe(args):
             llama_up = probes['llama_server']['available']
             ollama_up = probes['ollama']['available']
             print(
-                f"Ablation x Zoe Stem Interactive REPL "
+                f"Ablation x Zoe Frontier Interactive REPL "
                 f"(mode={cfg.mode}, cloud_tokens_used=0, advisory_only=True)",
                 flush=True,
             )
             print(
                 f"  Gear 1 ELIZA: ready | llama-server: {'online' if llama_up else 'offline'} "
-                f"| Ollama: {'online' if ollama_up else 'offline'}",
+                f"| Ollama: {'online' if ollama_up else 'offline'} | Amazon/CellGemma/OS: merged",
                 flush=True,
             )
-            print("  Type a reverse-engineering question, or /exit to quit.", flush=True)
+            print(
+                "  Type any RE question, or /sisters /os /amazon /cellgemma /autonomy /tiers /headless /exit.",
+                flush=True,
+            )
 
         while True:
             try:
@@ -1601,8 +1604,45 @@ def cmd_zoe(args):
             user_line = " ".join(line.split()).strip()
             if not user_line:
                 continue
-            if user_line.lower() in {"/exit", "/quit", "exit", "quit"}:
+            low_cmd = user_line.lower()
+            if low_cmd in {"/exit", "/quit", "exit", "quit"}:
                 break
+            if low_cmd == "/sisters":
+                from ablation.zoe_stem.zoe_os_runtime import NINE_SISTERS
+                for s in NINE_SISTERS:
+                    print(f"  [{s.slot}] {s.name:<6} ({s.coords[0]:>2},{s.coords[1]:>2}) {s.os_name:<10} - {s.re_role}", flush=True)
+                continue
+            if low_cmd == "/os":
+                from ablation.zoe_stem.zoe_os_runtime import ZoeOSRuntime
+                print(json.dumps(ZoeOSRuntime().descriptor(), indent=2), flush=True)
+                continue
+            if low_cmd == "/amazon":
+                from ablation.zoe_stem.amazon_models import resolve_amazon_profile
+                print(json.dumps(resolve_amazon_profile(allow_network=False), indent=2), flush=True)
+                continue
+            if low_cmd == "/cellgemma":
+                from ablation.zoe_stem.cellgemma_re import CellGemmaResidualAnalyzer
+                sample = CellGemmaResidualAnalyzer().analyze_binary_context(
+                    callees=context.get("callees", ()) if context else ("strcpy", "ioremap"),
+                    imports=context.get("imports", ()) if context else (),
+                    strings=context.get("strings", ()) if context else (),
+                )
+                print(json.dumps(sample, indent=2), flush=True)
+                continue
+            if low_cmd == "/autonomy":
+                from ablation.zoe_stem.zoe_os_runtime import compute_kloster_autonomy
+                print(json.dumps(compute_kloster_autonomy([0.28, 0.19, 0.11, 0.09, 0.06, 0.02, 0.01], tau=0.05), indent=2), flush=True)
+                continue
+            if low_cmd == "/tiers":
+                from ablation.tiers import get_tiers_manifest
+                print(json.dumps(get_tiers_manifest(), indent=2), flush=True)
+                continue
+            if low_cmd == "/headless":
+                print("Usage: ablation headless <binary...> [--json] [--sarif out.sarif] [--mode zoe-auto|amazon-ergo|bedrock]", flush=True)
+                continue
+            if low_cmd == "/help":
+                print("Commands: /sisters, /os, /amazon, /cellgemma, /autonomy, /tiers, /headless, /exit", flush=True)
+                continue
             turn_prompt = (
                 f"{user_line}\n\n[BINARY CONTEXT]\n{synth_prompt}"
                 if binary_arg
@@ -1702,13 +1742,22 @@ def _collect_doctor_report() -> dict:
             'OPENAI_API_KEY',
             'GEMINI_API_KEY',
             'GOOGLE_API_KEY',
+            'AWS_BEARER_TOKEN_BEDROCK',
+            'AWS_BEDROCK_API_KEY',
+            'OPENROUTER_API_KEY',
+            'ERGO_BASE_URL',
             'ABLATION_AGENT_MODE',
             'ABLATION_LOCAL_URL',
         )
     }
 
+    from ablation.zoe_stem.amazon_models import resolve_amazon_profile
+    from ablation.zoe_stem.zoe_os_runtime import ZoeOSRuntime
+
     return {
         'contract': 'ablation-doctor/v1',
+        'product': 'Ablation Super Reverse Engineering + Zoe Frontier',
+        'default_right_side_agent': 'zoe',
         'python': {
             'version': sys.version.split()[0],
             'executable': sys.executable,
@@ -1725,6 +1774,9 @@ def _collect_doctor_report() -> dict:
             'ready': bool(gtk_ok or tkinter_ok),
         },
         'local_endpoints': local_endpoints,
+        'amazon_models': resolve_amazon_profile(allow_network=False),
+        'zoe_os_runtime': ZoeOSRuntime().descriptor(),
+        'cellgemma_re_ready': True,
         'byo_agent_clis': byo_clis,
         'env_keys_present': env_keys,
         'zoe_free_token_ready': True,
@@ -1804,6 +1856,78 @@ def cmd_gui(args):
     rc = lab_cli.main(cmd)
     if isinstance(rc, int) and rc != 0:
         raise SystemExit(rc)
+
+
+def cmd_headless(args):
+    from ablation.headless import HeadlessEngine
+
+    engine = HeadlessEngine(
+        zoe_mode=getattr(args, 'mode', None) or 'zoe-auto',
+        offline_only=not bool(getattr(args, 'allow_cloud', False)),
+        model=getattr(args, 'model', None),
+        base_url=getattr(args, 'base_url', None),
+    )
+    report = engine.analyze_batch(args.targets, prompt=getattr(args, 'prompt', None))
+    sarif_path = getattr(args, 'sarif', None)
+    if sarif_path:
+        Path(sarif_path).write_text(json.dumps(engine.to_sarif(report), indent=2), encoding='utf-8')
+    if getattr(args, 'json', False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Ablation Headless Batch Complete ({report['count']} targets)")
+        print(f"  Merkle SHA-384 Head: {report['merkle_head_sha384'][:32]}...")
+        for item in report['results']:
+            toks = ", ".join(t['token'] for t in item['cellgemma_residual']['signed_residual_tokens'][:4]) or "clean"
+            print(
+                f"  - {item['filename']} ({item['format']}/{item['arch']}): "
+                f"Phi_4={item['cellgemma_residual']['phi4_residual_signal']} | "
+                f"Council={item['council']['lead']['name']} | Tokens={toks}"
+            )
+
+
+def cmd_super_re(args):
+    from ablation.zoe_stem.amazon_models import resolve_amazon_profile
+    from ablation.zoe_stem.cellgemma_re import CellGemmaResidualAnalyzer
+    from ablation.zoe_stem.zoe_os_runtime import ZoeOSRuntime, route_sister_council
+
+    synth, ctx = _synthesize_binary_triage_context(args.binary, va_arg=getattr(args, 'va', None))
+    cg = CellGemmaResidualAnalyzer().analyze_binary_context(
+        callees=ctx.get('callees', ()),
+        imports=ctx.get('imports', ()),
+        strings=ctx.get('strings', ()),
+        disasm=synth,
+    )
+    council = route_sister_council(f"super-re {args.binary} " + " ".join(ctx.get('callees', ())))
+    payload = {
+        'contract': 'ablation-super-re/v1',
+        'binary': str(Path(args.binary).expanduser().resolve()),
+        'va': getattr(args, 'va', None),
+        'cellgemma_residual': cg,
+        'council': council,
+        'amazon_profile': resolve_amazon_profile(allow_network=False),
+        'zoe_os': ZoeOSRuntime().descriptor(),
+    }
+    if getattr(args, 'json', False):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Ablation Super-RE Analysis: {Path(args.binary).name}")
+        print(f"  Lead Sister : {council['lead']['name']} ({council['lead']['os']})")
+        print(f"  CellGemma   : Phi_4(raw)={cg['phi4_raw_firmware']} -> Phi_4(residual)={cg['phi4_residual_signal']}")
+        for tok in cg['signed_residual_tokens'][:6]:
+            print(f"    {tok['token']} (delta={tok['delta']:+.3f})")
+
+
+def cmd_tiers(args):
+    from ablation.tiers import get_tiers_manifest
+
+    manifest = get_tiers_manifest()
+    if getattr(args, 'json', False):
+        print(json.dumps(manifest, indent=2))
+        return
+    print("Ablation Editions (Powered by Zoe Frontier)")
+    for ed in manifest['editions']:
+        print(f"  - {ed['name']:<20} {ed['price']:<10} ({ed['billing']})")
+        print(f"      {ed['summary']}")
 
 
 def main():
@@ -2185,11 +2309,11 @@ def main():
     p_sigs.set_defaults(func=cmd_sigs)
 
     # zoe
-    p_zoe = sub.add_parser('zoe', help='Zoe free-token stem-layering & BYO-agent RE companion')
+    p_zoe = sub.add_parser('zoe', help='Zoe Frontier right-side AI agent, stem-layering, Amazon models, CellGemma & Zoe OS')
     p_zoe.add_argument('prompt', nargs='?', default=None, help='question or triage request (optional)')
     p_zoe.add_argument(
         '--mode',
-        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
         default=None,
         help='execution mode (default: ABLATION_AGENT_MODE or zoe-auto)',
     )
@@ -2204,23 +2328,52 @@ def main():
     p_zoe.add_argument('--json', action='store_true', help='emit structured JSON output')
     p_zoe.set_defaults(func=cmd_zoe)
 
+    # headless
+    p_headless = sub.add_parser('headless', help='GUI-free batch reverse engineering & CI/CD pipeline engine')
+    p_headless.add_argument('targets', nargs='+', help='one or more binary files to analyze headlessly')
+    p_headless.add_argument(
+        '--mode',
+        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+        default='zoe-auto',
+        help='Zoe agent backend mode (default: zoe-auto)',
+    )
+    p_headless.add_argument('--allow-cloud', action='store_true', help='allow configured BYO cloud/Amazon backends')
+    p_headless.add_argument('--model', default=None, help='explicit model override')
+    p_headless.add_argument('--base-url', default=None, help='endpoint override')
+    p_headless.add_argument('--prompt', default=None, help='custom batch triage prompt')
+    p_headless.add_argument('--sarif', metavar='FILE', default=None, help='write SARIF 2.1.0 report to FILE')
+    p_headless.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_headless.set_defaults(func=cmd_headless)
+
+    # super-re
+    p_super = sub.add_parser('super-re', help='unified CellGemma residual subtraction, 9-Sister Council, Amazon & Zoe-GEM OS analysis')
+    p_super.add_argument('binary', help='target binary file')
+    p_super.add_argument('--va', default=None, help='optional function virtual address (hex)')
+    p_super.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_super.set_defaults(func=cmd_super_re)
+
+    # tiers
+    p_tiers = sub.add_parser('tiers', help='show Ablation Free, Essential, Headless, and Pro editions')
+    p_tiers.add_argument('--json', action='store_true', help='emit structured JSON manifest')
+    p_tiers.set_defaults(func=cmd_tiers)
+
     # doctor
-    p_doctor = sub.add_parser('doctor', help='check Python, deps, GUI readiness, local Zoe endpoints, and BYO agents')
+    p_doctor = sub.add_parser('doctor', help='check Python, deps, GUI readiness, Zoe Frontier, Amazon models, and BYO agents')
     p_doctor.add_argument('--json', action='store_true', help='emit structured JSON diagnostic report')
     p_doctor.set_defaults(func=cmd_doctor)
 
     # gui / workbench
     for gui_name in ('gui', 'workbench'):
-        p_gui = sub.add_parser(gui_name, help='launch the Ablation GEM Lab graphical workbench')
+        p_gui = sub.add_parser(gui_name, help='launch the Ablation GEM Lab graphical workbench (Zoe right-side agent default)')
         p_gui.add_argument('target', nargs='?', default=None, help='optional binary file or workspace directory')
         p_gui.add_argument(
             '--mode',
-            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
+            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli', 'mcp'],
             default='zoe-auto',
             help='embedded Zoe or BYO-agent mode (default: zoe-auto)',
         )
-        p_gui.add_argument('--agent', default=None, help='interactive CLI executable name (e.g. kimi, claude, codex)')
-        p_gui.add_argument('--no-agent', action='store_true', help='launch GUI without embedded AI companion')
+        p_gui.add_argument('--agent', default=None, help='optional alternate interactive CLI executable (e.g. kimi, claude, codex)')
+        p_gui.add_argument('--no-agent', action='store_true', help='launch GUI without embedded AI agent')
         p_gui.add_argument('--toolkit', choices=['auto', 'gtk', 'tk'], default='auto', help='native UI toolkit')
         p_gui.add_argument('--session', default=None, help='optional GEM session directory')
         p_gui.set_defaults(func=cmd_gui)

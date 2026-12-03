@@ -28,6 +28,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from urllib import error as urlerror, request as urlrequest
 from urllib.parse import urlparse
 
+from .amazon_models import (
+    DEFAULT_BEDROCK_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+    invoke_amazon_model,
+)
 from .eliza_gear1 import Gear1ElizaEngine, analyze_function_deterministic
 from .router import (
     ALLOWED_LOOPBACK_HOSTS,
@@ -46,6 +51,8 @@ VALID_MODES = (
     "zoe-auto",
     "zoe-eliza",
     "zoe-local",
+    "amazon-ergo",
+    "bedrock",
     "anthropic",
     "openai",
     "gemini",
@@ -154,6 +161,8 @@ def resolve_provider_config(
     if not resolved_base:
         if resolved_mode in {"zoe-auto", "zoe-local"}:
             resolved_base = os.environ.get("ABLATION_LOCAL_URL", "").strip() or DEFAULT_LOCAL_QWEN_URL
+        elif resolved_mode == "amazon-ergo":
+            resolved_base = os.environ.get("ERGO_BASE_URL", "").strip() or None
         elif resolved_mode == "openai":
             resolved_base = os.environ.get("OPENAI_BASE_URL", "").strip() or None
 
@@ -165,6 +174,19 @@ def resolve_provider_config(
             resolved_key = os.environ.get("ANTHROPIC_API_KEY") or None
         elif resolved_mode == "gemini":
             resolved_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or None
+        elif resolved_mode == "bedrock":
+            resolved_key = (
+                os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+                or os.environ.get("AWS_BEDROCK_API_KEY")
+                or None
+            )
+        elif resolved_mode == "amazon-ergo":
+            resolved_key = (
+                os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+                or os.environ.get("AWS_BEDROCK_API_KEY")
+                or os.environ.get("OPENROUTER_API_KEY")
+                or None
+            )
 
     return ProviderConfig(
         mode=resolved_mode,
@@ -208,6 +230,10 @@ class AgentProvider:
             return self._run_zoe_local(cleaned or "triage", system=system, context=context)
         if mode == "zoe-auto":
             return self._run_zoe_auto(cleaned or "triage", system=system, context=context)
+        if mode == "amazon-ergo":
+            return self._run_amazon(cleaned or "triage", system=system, context=context, preferred_backend=None)
+        if mode == "bedrock":
+            return self._run_amazon(cleaned or "triage", system=system, context=context, preferred_backend="bedrock")
         if mode == "openai":
             return self._run_openai(cleaned, system=system)
         if mode == "anthropic":
@@ -734,6 +760,36 @@ class AgentProvider:
             output_tokens=0,
             cloud_tokens_used=0,
             constitutional=constitutional_flags(cloud_tokens_used=0),
+        )
+
+    def _run_amazon(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        context: Optional[Mapping[str, Any]] = None,
+        preferred_backend: Optional[str] = None,
+    ) -> ProviderResult:
+        ctx_text = json.dumps(dict(context), ensure_ascii=True, default=str) if context else ""
+        res = invoke_amazon_model(
+            prompt,
+            backend=preferred_backend,
+            system=system,
+            context_text=ctx_text,
+            model_id=self.config.model,
+            base_url=self.config.base_url,
+            api_key=self.config.api_key,
+            timeout_sec=self.config.timeout_sec,
+        )
+        return ProviderResult(
+            text=res["text"],
+            provider=f"amazon-{res['backend']}",
+            model=str(res["model_id"]),
+            tier="amazon_frontier",
+            input_tokens=int(res["input_tokens"]),
+            output_tokens=int(res["output_tokens"]),
+            cloud_tokens_used=int(res["cloud_tokens_used"]),
+            constitutional=dict(res["constitutional"]),
         )
 
 
