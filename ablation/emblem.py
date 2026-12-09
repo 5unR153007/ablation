@@ -1,4 +1,4 @@
-"""Ablation x Zoe Ruby-Diamond-With-Sprout Terminal Emblem Renderer.
+"""ABL∀TION by Nuclide Research - Obsidian + Caustic Quantifier Terminal Emblem Renderer.
 
 Pure Python stdlib pixel-art renderer using Unicode half-blocks (`\u2580` / `\u2584`)
 and ANSI 24-bit color escapes in color TTY mode, degrading cleanly to a
@@ -12,39 +12,35 @@ import os
 import sys
 from typing import Mapping, Tuple
 
-EMBLEM_ALT_LINE: str = "[Ablation x Zoe | Ruby-Sprout Emblem]"
-EMBLEM_ACCESSIBLE_ALT: str = "[Ablation x Zoe Emblem: Ruby Diamond with Sprout - Stability & Security]"
+EMBLEM_ALT_LINE: str = "[ABL∀TION | Obsidian + Caustic Quantifier Emblem]"
+EMBLEM_ACCESSIBLE_ALT: str = "[ABL∀TION by Nuclide Research: Parametric Stratified Quantifier Emblem - Stability & Security]"
 
-# 16x16 pixel-art grid depicting the faceted crimson-ruby diamond with
-# happy arc eyes and two-leaf mint-green sprout rising from the base.
+# 16x16 Obsidian + Caustic stratified Universal Quantifier (∀) tile:
+# Mineral Teal (#2E6E86) outer strata -> Luminous Cyan (#53A4C2) -> Archival Bone (#E9E3D3) inner delta.
 _PIXEL_GRID: Tuple[str, ...] = (
-    "...BBBBBBBBBB...",
-    "..BMMLLLLLLMMB..",
-    ".BMPPPPPPPPPPMB.",
-    "BRMPEEPPPPEEPPRB",
-    "BRMPPPPEEPPPPMRB",
-    "BBRMMMPPPPMMMRRB",
-    ".BRRMMMMMMMMRRB.",
-    ".BRRRMMMMMMRRRB.",
-    "..BRRGGMMGGRRB..",
-    "..BRGGGGGGGGRB..",
-    "...BRRGSSGRRB...",
-    "...BRRRSSRRRB...",
-    "....BRRSSRRB....",
-    ".....BRSSRB.....",
-    "......BRRB......",
-    ".......BB.......",
+    "..OOOOOOOOOOOO..",
+    ".OOOOOOOOOOOOOO.",
+    "OOOTCB....BCTOOO",
+    "OOOTCB....BCTOOO",
+    "OOOOTCB..BCTOOOO",
+    "OOOOTCCCCCCCTOOO",
+    "OOOOOTBBBBBBTOOO",
+    "OOOOOTCB..BCTOOO",
+    "OOOOOOTCB.BCTOOO",
+    "OOOOOOTCB.BCTOOO",
+    "OOOOOOOTCBCTOOOO",
+    "OOOOOOOTCBCTOOOO",
+    "OOOOOOOOTCTOOOOO",
+    "OOOOOOOOOTOOOOOO",
+    ".OOOOOOOOOOOOOO.",
+    "..OOOOOOOOOOOO..",
 )
 
 _PALETTE: dict[str, Tuple[int, int, int]] = {
-    "B": (168, 12, 44),    # Dark ruby outer bezel
-    "R": (218, 30, 68),    # Deep crimson facet
-    "M": (238, 72, 108),   # Medium rose facet
-    "P": (248, 148, 172),  # Soft pink crown facet
-    "L": (253, 198, 210),  # Highlight pink
-    "E": (44, 34, 38),     # Charcoal happy eyes / smile
-    "G": (126, 232, 168),  # Mint-green sprout leaves
-    "S": (88, 208, 140),   # Mint-green sprout stem
+    "O": (14, 16, 18),     # Obsidian Ink tile (#0E1012)
+    "T": (46, 110, 134),   # Mineral Teal outer stratum (#2E6E86)
+    "C": (83, 164, 194),   # Mid-Cyan caustic stratum (#53A4C2)
+    "B": (233, 227, 211),  # Archival Bone core stratum (#E9E3D3)
 }
 
 
@@ -120,8 +116,8 @@ def render_terminal_emblem(
     art_lines = _render_pixel_rows(width=width)
     info_lines = [
         "",
-        f"\x1b[1;38;2;240;72;108m{title}\x1b[0m",
-        f"\x1b[38;2;126;232;168m{subtitle}\x1b[0m",
+        f"\x1b[1;38;2;233;227;211m{title}\x1b[0m",
+        f"\x1b[38;2;83;164;194m{subtitle}\x1b[0m",
         f"\x1b[2m{detail}\x1b[0m" if detail else "",
         "\x1b[2madvisory_only=True | external_actions=0\x1b[0m",
         "",

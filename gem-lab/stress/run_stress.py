@@ -1084,14 +1084,14 @@ class VolumeBridgeCase(unittest.TestCase):
 class BrandingCase(unittest.TestCase):
     def test_packaged_assets_match_the_master_set(self):
         root = Path(__file__).resolve().parents[2]
-        master = root / "assets" / "branding" / "woven-diamond"
+        master = root / "assets" / "branding" / "ablation-brand"
         packaged = root / "gem-lab" / "gem" / "icons"
         pairs = {
-            "png/gem-woven-diamond-512x512.png": "gem-woven-diamond.png",
-            "png/gem-woven-diamond-32x32.png": "gem-woven-diamond-32.png",
-            "windows/gem-woven-diamond.ico": "gem-woven-diamond.ico",
-            "macos/gem-woven-diamond.icns": "gem-woven-diamond.icns",
-            "source/gem-woven-diamond.svg": "gem-woven-diamond.svg",
+            "png/ablation-icon-512x512.png": "ablation-icon.png",
+            "png/ablation-icon-32x32.png": "ablation-icon-32.png",
+            "windows/ablation-icon.ico": "ablation-icon.ico",
+            "macos/ablation-icon.icns": "ablation-icon.icns",
+            "source/ablation-icon.svg": "ablation-icon.svg",
         }
         for source, destination in pairs.items():
             with self.subTest(destination=destination):
@@ -1103,19 +1103,29 @@ class BrandingCase(unittest.TestCase):
     def test_icon_containers_and_desktop_entry(self):
         root = Path(__file__).resolve().parents[2]
         packaged = root / "gem-lab" / "gem" / "icons"
-        self.assertEqual(int.from_bytes((packaged / "gem-woven-diamond.ico").read_bytes()[4:6], "little"), 7)
-        self.assertTrue((packaged / "gem-woven-diamond.icns").read_bytes().startswith(b"icns"))
-        svg_text = (packaged / "gem-woven-diamond.svg").read_text(encoding="utf-8")
-        self.assertIn("Zoe GEM official emblem", svg_text)
+        self.assertEqual(int.from_bytes((packaged / "ablation-icon.ico").read_bytes()[4:6], "little"), 7)
+        self.assertTrue((packaged / "ablation-icon.icns").read_bytes().startswith(b"icns"))
+        svg_text = (packaged / "ablation-icon.svg").read_text(encoding="utf-8")
+        self.assertIn("ABLATION Official Desktop Icon", svg_text)
         self.assertNotIn("<image", svg_text)
         desktop = root / "gem-lab" / "packaging" / "re.gem.workbench.desktop.in"
         desktop_text = desktop.read_text(encoding="utf-8")
-        self.assertIn("Icon=gem-woven-diamond", desktop_text)
-        self.assertIn("Name=Ablation GEM", desktop_text)
+        self.assertIn("Icon=ablation-icon", desktop_text)
+        self.assertIn("Name=ABL\u2200TION", desktop_text)
         linux_installer = (root / "gem-lab" / "packaging" / "install_linux.sh").read_text()
-        self.assertIn('install -m 0644 "$SOURCE/gem-woven-diamond.png"', linux_installer)
-        self.assertNotIn("gem-woven-diamond-logo.png", linux_installer)
-        for obsolete in ("ablation-gem-logo.png", "ablation-gem-logo-32.png", "ablation-gem.ico", "ablation-gem.icns"):
+        self.assertIn('install -m 0644 "$SOURCE/ablation-icon.png"', linux_installer)
+        self.assertNotIn("gem-woven-diamond", linux_installer)
+        for obsolete in (
+            "ablation-gem-logo.png",
+            "ablation-gem-logo-32.png",
+            "ablation-gem.ico",
+            "ablation-gem.icns",
+            "gem-woven-diamond.png",
+            "gem-woven-diamond-32.png",
+            "gem-woven-diamond.ico",
+            "gem-woven-diamond.icns",
+            "gem-woven-diamond.svg",
+        ):
             self.assertFalse((packaged / obsolete).exists(), obsolete)
 
 

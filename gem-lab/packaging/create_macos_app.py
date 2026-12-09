@@ -29,7 +29,7 @@ def repair_launchers(environment):
 def create_app(source):
     source = Path(source).resolve()
     environment = source / ".venv"
-    icon = source / "vendor" / "gem-woven-diamond.icns"
+    icon = source / "vendor" / "ablation-icon.icns"
     if not (environment / "bin" / "python").is_file() or not icon.is_file():
         raise RuntimeError("The offline Python environment or branding asset is missing.")
     destination = source / "GEM.app"

@@ -165,7 +165,7 @@ class WindowsNativeCase(unittest.TestCase):
             self.assertEqual(application.brand_header_image.width(), 32)
             self.assertTrue(application.brand_header_image.transparency_get(0, 0))
             self.assertFalse(application.brand_header_image.transparency_get(16, 16))
-            self.assertTrue(any(str(path).endswith("gem-woven-diamond.ico") for path in bitmap_calls), bitmap_calls)
+            self.assertTrue(any(str(path).endswith("ablation-icon.ico") for path in bitmap_calls), bitmap_calls)
             application.toggle_settings()
             self.assertEqual(application.settings_bar.winfo_manager(), "pack")
             application.run_safety_check()

@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Ablation GEM
+Name=ABL∀TION
 Comment=Ablation reverse-engineering workbench with Zoe Stability and Security
 Exec=@GEM_EXECUTABLE@ launch
-Icon=gem-woven-diamond
+Icon=ablation-icon
 Terminal=false
 StartupNotify=true
 StartupWMClass=re.gem.workbench
