@@ -1106,7 +1106,8 @@ class BrandingCase(unittest.TestCase):
         self.assertEqual(int.from_bytes((packaged / "ablation-icon.ico").read_bytes()[4:6], "little"), 7)
         self.assertTrue((packaged / "ablation-icon.icns").read_bytes().startswith(b"icns"))
         svg_text = (packaged / "ablation-icon.svg").read_text(encoding="utf-8")
-        self.assertIn("ABLATION Official Desktop Icon", svg_text)
+        self.assertIn("Obsidian + Caustic 16-Ellipse", svg_text)
+        self.assertEqual(svg_text.count("<ellipse "), 16)
         self.assertNotIn("<image", svg_text)
         desktop = root / "gem-lab" / "packaging" / "re.gem.workbench.desktop.in"
         desktop_text = desktop.read_text(encoding="utf-8")

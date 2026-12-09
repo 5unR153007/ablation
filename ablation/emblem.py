@@ -1,4 +1,4 @@
-"""ABL∀TION by Nuclide Research - Obsidian + Caustic Quantifier Terminal Emblem Renderer.
+"""ABL∀TION by Nuclide Research - Obsidian + Caustic Astroidal Ellipse Terminal Emblem Renderer.
 
 Pure Python stdlib pixel-art renderer using Unicode half-blocks (`\u2580` / `\u2584`)
 and ANSI 24-bit color escapes in color TTY mode, degrading cleanly to a
@@ -12,35 +12,35 @@ import os
 import sys
 from typing import Mapping, Tuple
 
-EMBLEM_ALT_LINE: str = "[ABL∀TION | Obsidian + Caustic Quantifier Emblem]"
-EMBLEM_ACCESSIBLE_ALT: str = "[ABL∀TION by Nuclide Research: Parametric Stratified Quantifier Emblem - Stability & Security]"
+EMBLEM_ALT_LINE: str = "[ABL∀TION | Obsidian + Caustic Elliptical Emblem]"
+EMBLEM_ACCESSIBLE_ALT: str = "[ABL∀TION by Nuclide Research: Parametric 16-Ellipse Astroidal Caustic Emblem - Stability & Security]"
 
-# 16x16 Obsidian + Caustic stratified Universal Quantifier (∀) tile:
-# Mineral Teal (#2E6E86) outer strata -> Luminous Cyan (#53A4C2) -> Archival Bone (#E9E3D3) inner delta.
+# 16x16 Obsidian + Caustic 16-Ellipse Astroidal Caustic tile:
+# Mineral Teal (#2E6E86) outer caustic wings -> Mid-Cyan (#53A4C2) -> Archival Bone (#E9E3D3) vertical elliptical caustic.
 _PIXEL_GRID: Tuple[str, ...] = (
     "..OOOOOOOOOOOO..",
-    ".OOOOOOOOOOOOOO.",
-    "OOOTCB....BCTOOO",
-    "OOOTCB....BCTOOO",
-    "OOOOTCB..BCTOOOO",
-    "OOOOTCCCCCCCTOOO",
-    "OOOOOTBBBBBBTOOO",
-    "OOOOOTCB..BCTOOO",
-    "OOOOOOTCB.BCTOOO",
-    "OOOOOOTCB.BCTOOO",
-    "OOOOOOOTCBCTOOOO",
-    "OOOOOOOTCBCTOOOO",
-    "OOOOOOOOTCTOOOOO",
-    "OOOOOOOOOTOOOOOO",
-    ".OOOOOOOOOOOOOO.",
+    ".OOOOOOBBOOOOOO.",
+    "OOOOOOBCCBBOOOOO",
+    "OOOOOBCTTTCBOOOO",
+    "OOOOBCTTTTCCBOOO",
+    "OOOBCTOOOOOCBOOO",
+    "OOTCBTOOOOBCTTOO",
+    "OTCCBOOOOOOBCCTO",
+    "OTCCBOOOOOOBCCTO",
+    "OOTCBTOOOOBCTTOO",
+    "OOOBCTOOOOOCBOOO",
+    "OOOOBCTTTTCCBOOO",
+    "OOOOOBCTTTCBOOOO",
+    "OOOOOOBCCBBOOOOO",
+    ".OOOOOOBBOOOOOO.",
     "..OOOOOOOOOOOO..",
 )
 
 _PALETTE: dict[str, Tuple[int, int, int]] = {
     "O": (14, 16, 18),     # Obsidian Ink tile (#0E1012)
-    "T": (46, 110, 134),   # Mineral Teal outer stratum (#2E6E86)
-    "C": (83, 164, 194),   # Mid-Cyan caustic stratum (#53A4C2)
-    "B": (233, 227, 211),  # Archival Bone core stratum (#E9E3D3)
+    "T": (46, 110, 134),   # Mineral Teal horizontal caustic (#2E6E86)
+    "C": (83, 164, 194),   # Mid-Cyan caustic curve (#53A4C2)
+    "B": (233, 227, 211),  # Archival Bone vertical ellipse (#E9E3D3)
 }
 
 
@@ -91,7 +91,7 @@ def render_terminal_emblem(
     env: Mapping[str, str] | None = None,
     is_tty: bool | None = None,
 ) -> str:
-    """Render the Ablation x Zoe ruby-diamond-with-sprout terminal header emblem."""
+    """Render the ABL∀TION Obsidian + Caustic 16-ellipse astroidal caustic terminal header emblem."""
     env_map = os.environ if env is None else env
     env_accessible = str(env_map.get("ABLATION_ACCESSIBLE", "")).strip().lower() in {
         "1",

@@ -1,10 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="64" height="64" fill="none" role="img" aria-label="ABLATION Official Favicon (Obsidian + Caustic)">
-  <title>ABLATION Official Favicon (Obsidian + Caustic)</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="64" height="64" fill="none" role="img" aria-label="Nuclide Research">
+  <title>Nuclide Research</title>
   <rect width="1000" height="1000" rx="220" fill="#0E1012"/>
-  <g transform="translate(95.0, 112.0) scale(0.810)">
-    <path d="M 135.00 155.00 L 500.00 865.00 L 865.00 155.00 M 246.56 372.00 L 753.44 372.00" stroke="#2E6E86" stroke-width="31.00" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 188.33 155.00 L 500.00 806.67 L 811.67 155.00 M 307.42 404.00 L 692.58 404.00" stroke="#4996B2" stroke-width="31.00" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 241.67 155.00 L 500.00 748.33 L 758.33 155.00 M 364.01 436.00 L 635.99 436.00" stroke="#8EBDC9" stroke-width="31.00" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 295.00 155.00 L 500.00 690.00 L 705.00 155.00 M 414.93 468.00 L 585.07 468.00" stroke="#E9E3D3" stroke-width="31.00" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(100, 100) scale(0.80)" stroke-width="32">
+    <ellipse cx="500" cy="500" rx="456.00" ry="176.00" stroke="#2E6E86"/>
+    <ellipse cx="500" cy="500" rx="386.00" ry="246.00" stroke="#438DA8"/>
+    <ellipse cx="500" cy="500" rx="316.00" ry="316.00" stroke="#60ACC7"/>
+    <ellipse cx="500" cy="500" rx="246.00" ry="386.00" stroke="#AECBCE"/>
+    <ellipse cx="500" cy="500" rx="176.00" ry="456.00" stroke="#E9E3D3"/>
   </g>
 </svg>
