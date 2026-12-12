@@ -1,47 +1,38 @@
 <img src="assets/branding/ablation-brand/repo/ablation-banner-dark.png" width="680" alt="ABLATION by Nuclide Research">
 
-![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey) [![NIST SP 800-218](https://img.shields.io/badge/NIST%20SP%20800--218-SSDF-grey)](docs/standards-ablation.md) [![CISA Secure by Design](https://img.shields.io/badge/CISA-Secure%20by%20Design-grey)](docs/standards-ablation.md) [![MIL-HDBK-115C](https://img.shields.io/badge/MIL--HDBK--115C-Compliant-grey)](docs/standards-ablation.md)
+![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
 
-ABL∀TION v3.0 is a Super Reverse Engineering platform optimized with **Zoe** as the personification of stability and security, unifying 37+ ISA decompilers, live custom module building while reverse engineering, bring-any-LLM and own-agent support under the **Zoe Safety Net**, **Zoe-GEM OS**, **Amazon Frontier Models**, **CellGemma** residual boilerplate subtraction and CFG min-cut, 38-family cryptanalysis, full UI/CLI accessibility, and **Ablation Headless** CI/CD automation.
+**ABL∀TION** is an open-source (`GPL-3.0-or-later`) binary reverse-engineering, decompilation, and formal verification workbench built by [Nuclide Research](https://www.nuclide-research.com/). It unifies deterministic static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** agentic safety net.
 
-| Edition | Price | Highlights |
-| :--- | :--- | :--- |
-| **Ablation Perpetual** | **$500 one-time** | Single flat license for everyone including teams. Keep forever with updates included when released. Zero free tier and zero monthly or annual subscriptions. Includes all 37+ ISA engines, live custom module builder, BYO any-LLM and own-agent safety net, GEM Lab workbench, Headless CLI with SARIF 2.1.0, and Zoe Stability & Security telemetry. |
+| Layer | Architecture & Verified Scope |
+| :--- | :--- |
+| **37+ ISA Decompilers & Lifters** | 21 CPU families (x86/x64, ARM/AArch64, MIPS/nanoMIPS, PowerPC/VLE/PPC476, RISC-V, LoongArch64, PA-RISC, Alpha AXP, ARC, S/390 & z/OS, IBM i TIMI, AIX XCOFF, SunOS SPARC, MC88100, 8051), 6 automotive/industrial ECUs (TriCore TC1.6x, C166/C167 + CAN, M68K/CPU32, SH-2A, TI C28x, V850/RH850), Xilinx Versal CDO/WDB silicon traces, ArkTS, BEAM, Android DEX-to-JNI, and MicroPython `.mpy`. |
+| **Deterministic Pre-Filtering (`$0` Tokens)** | `BinaryContext` SHA-256 caching reloads 50 MB ARM64 targets in `< 200 ms`; `CellGemma` subtracts 20 `libc`/RTOS primitives and isolates vulnerability slices via Edmonds-Karp CFG min-cut before an LLM runs; `GoFuncTable` (`pclntab`) lifts stripped Go search from `0.20` to `0.70+`; `DTWMatcher` + STOMP matrix profiles match cross-compiler patches (`0.91` vs `0.65` 4-gram Jaccard). |
+| **GEM Native Workbench** | Embeds your own CLI agent (Claude, Codex, Gemini, Kimi, or local models) beside a live spatial investigation tree with verifiable Cairo/SVG/VDI geometry (`1e-8 px` SVD Procrustes landmark precision), live custom module synthesis (`Alt+M` via `FORGE` AST gating), and WCAG AA/AAA keyboard accessibility. |
+| **Zoe Stability & Security Net** | Wraps every local or bring-your-own-agent session in `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`): NFKD homoglyph normalization, untrusted binary-string fencing against indirect prompt injection, `shell=False` execution, loopback SSRF checks, outbound DLP redaction, Kloster `A_tau(p)` / `K_phi(p)` uncertainty checks, and CNSA 2.0 SHA-384 Merkle receipts. |
+| **License & Field Adoption** | Free and open-source under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)). Adopted internally by the **Cisco Product Security Incident Response Team (PSIRT)** following coordinated vulnerability disclosures across 6 published CVEs (up to **CVSS 9.0 Critical**). |
 
-### Zoe Stability & Security Safety Net
+### Quick Start & CLI Entry Points
 
-Zoe is optimized specifically for Ablation as the personification of stability and security (`ablation safety`). Every local or BYO-agent session passes through `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`) with NFKD Unicode homoglyph normalization, untrusted binary data fencing, `shell=False` execution, loopback SSRF validation, outbound secret DLP redaction, CNSA 2.0 SHA-384 Merkle receipt chaining, and objective Kloster `A(S)` / `A_tau(p)` / `K_phi(p)` measurements. Users who bring their own LLM or AI agent do so at their own risk while Ablation supplies the reverse-engineering utility and Zoe agentic safety net.
+Constitutional runtime invariants enforced across CLI and UI: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
 
-Constitutional invariants enforced across CLI and UI: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
-
-Quick commands:
 ```bash
-ablation gui <binary>                 # Left: Ablation Lab | Right: Zoe Stability & Security (default)
-ablation zoe --repl                   # Interactive Zoe REPL (/module /safety /tiers /sisters /os /autonomy)
-ablation module create <name> --binary <bin> --register   # Build & register custom RE module while analyzing
-ablation safety --prompt "..." --json # Objective Zoe safety measurements, DLP, and 7 constitutional flags
-ablation super-re <binary> --json     # CellGemma residual subtraction + 9-Sister Council + Zoe OS runtime
-ablation headless <bin...> --sarif out.sarif   # GUI-free CI/CD batch engine with SHA-384 Merkle receipts
-ablation tiers                        # View the $500 one-time perpetual license
-ablation --accessible --no-color tiers # Screen-reader and NO_COLOR accessible output
+ablation gui <binary>                          # Launch GEM Lab (left) + Zoe Stability & Security terminal (right)
+ablation headless <bin...> --sarif out.sarif   # Headless CI/CD batch triage with SARIF 2.1.0 & SHA-384 Merkle receipts
+ablation zoe --repl                            # Interactive Zoe session (/module /safety /sisters /os /autonomy)
+ablation module create <name> --binary <bin> --register   # Synthesize, AST-verify & register a custom RE module live
+ablation safety --prompt "..." --json          # Run ZoeSafetyNet DLP, prompt-fencing & uncertainty audit
+ablation --accessible --no-color --help        # Screen-reader and NO_COLOR accessible CLI output
 ```
 
----
-
 ![GEM native workbench demo](assets/demos/gem-workbench-demo.gif)
-
-
-
-
 
 ## ZOE · allgems
 
 <img src="assets/branding/ablation-ruby-sprout.svg" width="180" alt="Ablation Ruby Diamond with Sprout desktop icon and Zoe CLI emblem">
 <img src="zoe/assets/branding/zoe-gem.png" width="180" alt="ZOE official red-and-white GEM emblem">
 
-**ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and the other GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
-
-Install ZOE's native hub alongside Ablation and GEM:
+**ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and companion GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
 
 ```bash
 python -m pip install ./zoe/guiai-lab
@@ -391,6 +382,7 @@ Following coordinated disclosure, the **Cisco Product Security Incident Response
 | CVE | Product | Title | CVSS |
 |---|---|---|---|
 | [CVE‑2026‑76420](https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-fmc2-multivulns-HXgcqRG) | Secure Firewall Management Center (FMC) | Peer Impersonation | **9.0 Critical** |
+| [CVE‑2025‑4364](https://www.cisa.gov/news-events/ics-advisories/icsa-25-140-11) | Industrial Control Systems ([ICSA-25-140-11](https://www.cisa.gov/news-events/ics-advisories/icsa-25-140-11)) | CISA ICS Coordinated Disclosure | **8.7 High** |
 | [CVE‑2026‑76412](https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-fmc2-multivulns-HXgcqRG) | Secure Firewall Management Center (FMC) | Privilege Escalation to root | **8.5 High** |
 | [CVE‑2026‑76413](https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-fmc2-multivulns-HXgcqRG) | Secure Firewall Management Center (FMC) | Single Sign-On Token Forgery | **8.5 High** |
 | [CVE‑2026‑76447](https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-ise-multiauth-bypass-sgD2HbL4) | Identity Services Engine (ISE) | OCSP Responder Authentication Bypass | **5.3 Medium** |
