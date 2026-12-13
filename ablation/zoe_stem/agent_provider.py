@@ -88,6 +88,73 @@ def _normalize_cmd(cmd: Sequence[str] | str | None) -> Optional[List[str]]:
     return parts if parts else None
 
 
+def extract_whitebox_logprob_metrics(choices: Sequence[Any], *, tau: float = 0.16, max_steps: int = 48) -> Optional[Dict[str, Any]]:
+    """Compute exact token-level A_tau(p), Phi_4(p), and Shannon entropy H(p) from OpenAI/llama.cpp top_logprobs."""
+    import math
+    if not choices or not isinstance(choices[0], Mapping):
+        return None
+    lp_root = choices[0].get("logprobs")
+    if not isinstance(lp_root, Mapping):
+        return None
+    content = lp_root.get("content")
+    if not isinstance(content, Sequence) or not content:
+        return None
+
+    step_a_tau: List[int] = []
+    step_phi4: List[float] = []
+    step_entropy: List[float] = []
+
+    for item in list(content)[:max_steps]:
+        if not isinstance(item, Mapping):
+            continue
+        top_list = item.get("top_logprobs")
+        raw_lps: List[float] = []
+        if isinstance(top_list, Sequence) and top_list:
+            for cand in top_list:
+                if isinstance(cand, Mapping) and isinstance(cand.get("logprob"), (int, float)):
+                    raw_lps.append(float(cand["logprob"]))
+        elif isinstance(item.get("logprob"), (int, float)):
+            raw_lps.append(float(item["logprob"]))
+        if not raw_lps:
+            continue
+
+        # Convert logprobs (<= 0) to exact probability simplex with residual tail mass
+        probs = [math.exp(max(-60.0, min(0.0, lp))) for lp in raw_lps]
+        mass = sum(probs)
+        if mass <= 0.0:
+            continue
+        if mass < 1.0:
+            probs.append(1.0 - mass)
+        else:
+            probs = [p / mass for p in probs]
+
+        a_t = sum(1 for p in probs if p >= tau)
+        phi4_t = sum(p ** 4 for p in probs) ** 0.25
+        h_t = -sum(p * math.log(p) for p in probs if p > 1e-15)
+
+        step_a_tau.append(max(1, a_t))
+        step_phi4.append(phi4_t)
+        step_entropy.append(h_t)
+
+    if not step_a_tau:
+        return None
+
+    n = len(step_a_tau)
+    sorted_a = sorted(step_a_tau)
+    p90_idx = min(n - 1, int(0.9 * n))
+    return {
+        "source": "whitebox_llama_top_logprobs",
+        "steps_measured": n,
+        "tau": tau,
+        "mean_a_tau": round(sum(step_a_tau) / n, 4),
+        "max_a_tau": max(step_a_tau),
+        "p90_a_tau": sorted_a[p90_idx],
+        "mean_phi4": round(sum(step_phi4) / n, 4),
+        "min_phi4": round(min(step_phi4), 4),
+        "mean_shannon_entropy_nats": round(sum(step_entropy) / n, 4),
+    }
+
+
 @dataclass
 class ProviderConfig:
     mode: str = "zoe-auto"
@@ -456,23 +523,41 @@ class AgentProvider:
             else:
                 v1_base = chosen_url if chosen_url.endswith("/v1") else f"{chosen_url}/v1"
                 endpoint = f"{v1_base}/chat/completions"
-                body = json.dumps(
-                    {
-                        "model": chosen_model,
-                        "messages": messages,
-                        "temperature": 0.2,
-                    }
-                ).encode("utf-8")
-                req = urlrequest.Request(
-                    endpoint,
-                    data=body,
-                    method="POST",
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
-                )
-                with urlrequest.urlopen(req, timeout=self.config.timeout_sec) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
+                req_obj: Dict[str, Any] = {
+                    "model": chosen_model,
+                    "messages": messages,
+                    "temperature": 0.2,
+                    "logprobs": True,
+                    "top_logprobs": 16,
+                }
+                try:
+                    req = urlrequest.Request(
+                        endpoint,
+                        data=json.dumps(req_obj).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    )
+                    with urlrequest.urlopen(req, timeout=self.config.timeout_sec) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                except urlerror.HTTPError as http_err:
+                    if http_err.code != 400:
+                        raise
+                    req_obj.pop("logprobs", None)
+                    req_obj.pop("top_logprobs", None)
+                    req = urlrequest.Request(
+                        endpoint,
+                        data=json.dumps(req_obj).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    )
+                    with urlrequest.urlopen(req, timeout=self.config.timeout_sec) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
                 choices = payload.get("choices") or []
                 text = str((((choices[0] or {}).get("message") or {}).get("content")) if choices else "").strip()
+                wb_metrics = extract_whitebox_logprob_metrics(choices)
+                if wb_metrics is not None:
+                    stem_decision = dict(stem_decision or {})
+                    stem_decision["whitebox_logprobs"] = wb_metrics
 
             if not text:
                 raise RuntimeError("Local LLM returned empty response")
@@ -822,6 +907,7 @@ def execute_provider(
 __all__ = [
     "AgentProvider",
     "ProviderConfig",
+    "extract_whitebox_logprob_metrics",
     "ProviderResult",
     "VALID_MODES",
     "execute_provider",

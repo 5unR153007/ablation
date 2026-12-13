@@ -210,3 +210,73 @@ def test_gem_partition_presets_and_benchmark_manifest(tmp_path: Path) -> None:
         check=True,
     )
     assert "[VERIFY PASS]" in proc.stdout
+
+
+def test_whitebox_top_logprobs_and_8088_stem_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify :8088 priority in route_stem and exact token-level A_tau / Phi_4 extraction from top_logprobs."""
+    import math
+    from ablation.zoe_stem import extract_whitebox_logprob_metrics, route_stem
+    import ablation.zoe_stem.router as zr
+
+    # 1. Exact 3-way bifurcated logprobs -> A_tau(p) == 3, low Phi_4
+    lp_3way = math.log(0.34)
+    choices_bifurcated = [
+        {
+            "message": {"content": '{"role":"UNKNOWN","confidence":0.42}'},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "UNKNOWN",
+                        "logprob": lp_3way,
+                        "top_logprobs": [
+                            {"token": "CMD_EXEC", "logprob": lp_3way},
+                            {"token": "STACK_COPY", "logprob": lp_3way},
+                            {"token": "SAFE_GUARD", "logprob": math.log(0.32)},
+                        ],
+                    }
+                ]
+            },
+        }
+    ]
+    wb = extract_whitebox_logprob_metrics(choices_bifurcated, tau=0.16)
+    assert wb is not None
+    assert wb["max_a_tau"] == 3
+    assert wb["mean_phi4"] < 0.60
+    assert wb["mean_shannon_entropy_nats"] > 1.0
+
+    # 2. route_stem prioritizes :8088 when :8080 is offline
+    def _fake_probe(url: str, timeout_sec: float = 0.6):
+        if "8088" in url:
+            return {"available": True, "endpoint": url, "models": ["Qwen/Qwen4-35B-A3B"], "loopback_only": True}
+        return {"available": False, "endpoint": url, "models": [], "loopback_only": True}
+
+    monkeypatch.setattr(zr, "probe_local_qwen", _fake_probe)
+    dec = route_stem(
+        "Analyze multi-function cross-procedural indirect vtable dispatch and reconstruct struct layout",
+        offline_only=True,
+        probe_local=True,
+    )
+    assert dec.selected_tier == "local_qwen"
+    assert dec.fallback_applied is False
+
+
+def test_partition_decision_ergonomic_properties(tmp_path: Path) -> None:
+    """Verify PartitionDecision exposes .reason, .phi4, .slice_tokens, and .token_savings_ratio."""
+    from ablation.zoe_stem import PartitionConfig, PartitionedAgentWrapper
+
+    w = PartitionedAgentWrapper(
+        PartitionConfig(
+            escalate_to="handoff",
+            probe_local=False,
+            cache_path=tmp_path / "c.jsonl",
+            ledger_path=str(tmp_path / "l.db"),
+        )
+    )
+    _res, dec = w.run(
+        "Two possibilities on indirect vtable dispatch: unknown_sink across multi-block CFG",
+        context={"func_addr": "0x401120", "imports": ["recv", "strcpy", "system"]},
+    )
+    assert dec.reason.startswith(dec.action)
+    assert dec.phi4 == dec.phi4_sharpness
+    assert dec.slice_tokens == dec.escalated_slice_tokens
+    assert dec.token_savings_ratio == dec.savings_ratio

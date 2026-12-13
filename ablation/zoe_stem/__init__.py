@@ -9,6 +9,7 @@ adapters (`anthropic`, `openai`, `gemini`, `amazon-ergo`, `bedrock`, `cli`).
 from __future__ import annotations
 
 from .agent_provider import (
+    extract_whitebox_logprob_metrics,
     VALID_MODES,
     AgentProvider,
     ProviderConfig,
@@ -119,6 +120,7 @@ __all__ = [
     "PartitionDecision",
     "PartitionLedger",
     "PartitionedAgentWrapper",
+    "extract_whitebox_logprob_metrics",
     "VALID_ESCALATION_TARGETS",
     "build_residual_slice_packet",
     "normalize_escalation_target",

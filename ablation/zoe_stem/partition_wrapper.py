@@ -169,6 +169,26 @@ class PartitionDecision:
     rationale: str
     handoff_packet: Optional[str] = None
 
+    @property
+    def reason(self) -> str:
+        """Ergonomic shorthand returning `<action>: <rationale>`."""
+        return f"{self.action}: {self.rationale}"
+
+    @property
+    def phi4(self) -> float:
+        """Ergonomic shorthand for `phi4_sharpness`."""
+        return self.phi4_sharpness
+
+    @property
+    def slice_tokens(self) -> int:
+        """Ergonomic shorthand for `escalated_slice_tokens`."""
+        return self.escalated_slice_tokens
+
+    @property
+    def token_savings_ratio(self) -> float:
+        """Ergonomic shorthand for `savings_ratio`."""
+        return self.savings_ratio
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -642,6 +662,18 @@ class PartitionedAgentWrapper:
         a_tau = autonomy_volume(probs, tau=self.config.tau)
         phi4 = quartic_spectral_concentration(probs)
         k_phi = k_phi_integral(probs)
+
+        # Incorporate true white-box token-level top_logprobs from live Qwen4-35B-A3B (:8088) when present
+        wb_lp = None
+        if isinstance(getattr(local_res, "stem_decision", None), Mapping):
+            cand_wb = local_res.stem_decision.get("whitebox_logprobs")
+            if isinstance(cand_wb, Mapping) and int(cand_wb.get("steps_measured", 0)) >= 1:
+                wb_lp = dict(cand_wb)
+                wb_p90_a = int(wb_lp.get("p90_a_tau", 1))
+                wb_mean_phi4 = float(wb_lp.get("mean_phi4", 1.0))
+                if wb_p90_a >= 2 and wb_mean_phi4 < self.config.phi4_min:
+                    a_tau = max(a_tau, wb_p90_a)
+                    phi4 = min(phi4, wb_mean_phi4)
 
         needs_escalation = bool(
             a_tau >= 2

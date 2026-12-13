@@ -819,7 +819,14 @@ def route_stem(
 
     local_probe_doc: Dict[str, Any] | None = None
     if local_qwen_available is None and probe_local:
-        local_probe_doc = probe_local_qwen(clean_local_qwen_url)
+        # qwen4_probe_first: prioritize Qwen4-35B-A3B 1M MTP on :8088 when default local URL is used
+        qwen4_cand = _assert_loopback_url(os.environ.get("ZOE_QWEN4_URL", DEFAULT_QWEN4_URL))
+        if local_qwen_url == DEFAULT_LOCAL_QWEN_URL:
+            qwen4_doc = probe_local_qwen(qwen4_cand, timeout_sec=0.45)
+            if qwen4_doc["available"]:
+                local_probe_doc = qwen4_doc
+        if local_probe_doc is None:
+            local_probe_doc = probe_local_qwen(clean_local_qwen_url)
         if not local_probe_doc["available"]:
             ollama_raw = _probe_json_endpoint(clean_ollama_url, "/api/tags", timeout_sec=0.6)
             if ollama_raw["available"]:
