@@ -175,3 +175,38 @@ class TestEquationPartitionedWrapper:
         cfg = resolve_provider_config(None, escalate_to="claude")
         assert cfg.mode == "zoe-partition"
         assert cfg.escalate_to == "claude"
+
+
+def test_gem_partition_presets_and_benchmark_manifest(tmp_path: Path) -> None:
+    """Verify GEM Lab partition mode presets, live ledger meter reader, and 30-task SHA-384 benchmark proof."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    gem_root = repo_root / "gem-lab"
+    if str(gem_root) not in sys.path:
+        sys.path.insert(0, str(gem_root))
+
+    from gem.launcher import AGENT_MODE_PRESETS, command_for_agent_preset, preset_key_for_command
+    from gem.safety import evaluate_zoe_safety_net, read_partition_ledger_totals
+
+    cmd = command_for_agent_preset("zoe-partition:agy")
+    assert "--mode" in cmd and "zoe-partition" in cmd and "agy" in cmd
+    assert preset_key_for_command(cmd) == "zoe-partition:agy"
+    assert "zoe-partition:claude" in AGENT_MODE_PRESETS
+
+    snap = evaluate_zoe_safety_net(cmd)
+    assert snap["partition_preset"] == "zoe-partition:agy"
+    assert "Partition Meter" in snap["partition_meter_text"]
+    totals = read_partition_ledger_totals(tmp_path / "nonexistent.db")
+    assert totals["benchmark_verified_savings_pct"] == 91.26
+
+    # Verify committed 30-task SHA-384 Merkle benchmark manifest reproduces deterministically
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "tools" / "run_partition_benchmark.py"), "--verify"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[VERIFY PASS]" in proc.stdout

@@ -1,0 +1,26 @@
+{
+  "contract": "nuclide-zoe-equation-partition-benchmark/v1",
+  "corpus_size": 30,
+  "breakdown": {
+    "local_zero_cost_commits": 20,
+    "sha256_slice_cache_hits": 4,
+    "escalated_mincut_cruxes": 6,
+    "zero_paid_call_rate": 0.8
+  },
+  "tokens": {
+    "full_context_online_llm_baseline_tokens": 16255,
+    "equation_partitioned_paid_tokens": 1217,
+    "net_paid_tokens_saved": 14834,
+    "overall_token_savings_ratio": 0.9126,
+    "overall_token_savings_percent": 91.26,
+    "escalated_crux_baseline_tokens": 4472,
+    "escalated_crux_mincut_slice_tokens": 1217,
+    "crux_mincut_compression_percent": 72.79
+  },
+  "thresholds": {
+    "tau": 0.16,
+    "phi4_min": 0.6,
+    "divergence_max": 0.24
+  },
+  "merkle_sha384_root": "4b174fa33735b8eb37e5ee3b76145102f26e5d12a4be2243b8fc403113fca671fe17dee3438881d6fc643ef89362230d"
+}

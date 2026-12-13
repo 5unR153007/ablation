@@ -31,7 +31,8 @@ from .agent_bridge import prepare_agent_command
 from .environment import configure_environment
 from .events import STATUSES, Session
 from .layout import LAYOUTS, load_layout, save_layout
-from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, safety_colors
+from .launcher import AGENT_MODE_PRESETS, command_for_agent_preset, preset_key_for_command
+from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, format_partition_meter_text, read_partition_ledger_totals, safety_colors
 
 
 UBUNTU = {
@@ -128,6 +129,24 @@ class InvestigationApp:
         self.zoe_safety_net_var = tk.StringVar()
         self.zoe_safety_net_label = ttk.Label(self.safety_panel, textvariable=self.zoe_safety_net_var, wraplength=1400)
         self.zoe_safety_net_label.pack(fill="x")
+        part_bar = ttk.Frame(self.safety_panel)
+        part_bar.pack(fill="x", pady=(2, 2))
+        ttk.Label(part_bar, text="Zoe Partition Mode:").pack(side="left")
+        self._partition_preset_keys = list(AGENT_MODE_PRESETS.keys())
+        self._partition_preset_labels = list(AGENT_MODE_PRESETS.values())
+        init_pkey = preset_key_for_command(self.command)
+        self.partition_mode_var = tk.StringVar(value=AGENT_MODE_PRESETS.get(init_pkey, self._partition_preset_labels[0]))
+        self.partition_mode_combo = ttk.Combobox(
+            part_bar,
+            textvariable=self.partition_mode_var,
+            values=self._partition_preset_labels,
+            state="readonly",
+            width=34,
+        )
+        self.partition_mode_combo.pack(side="left", padx=(6, 10))
+        self.partition_mode_combo.bind("<<ComboboxSelected>>", self.on_partition_mode_changed)
+        self.partition_meter_var = tk.StringVar()
+        ttk.Label(part_bar, textvariable=self.partition_meter_var, wraplength=980).pack(side="left", fill="x", expand=True)
         self._refresh_zoe_safety_net_status()
         self.safety_summary = tk.StringVar()
         self.safety_summary_label = ttk.Label(self.safety_panel, textvariable=self.safety_summary, wraplength=1400)
@@ -326,6 +345,17 @@ class InvestigationApp:
         except tk.TclError:
             pass
 
+    def on_partition_mode_changed(self, _event=None):
+        selected_label = self.partition_mode_var.get()
+        chosen_key = "zoe-auto"
+        for k, v in AGENT_MODE_PRESETS.items():
+            if v == selected_label:
+                chosen_key = k
+                break
+        self.command, self.agent_startup_prompt = prepare_agent_command(command_for_agent_preset(chosen_key), self.session)
+        self.agent_variable.set(AGENT_MODE_PRESETS.get(chosen_key, chosen_key))
+        self._refresh_zoe_safety_net_status()
+
     def _refresh_zoe_safety_net_status(self, snapshot=None):
         net = snapshot if isinstance(snapshot, dict) else evaluate_zoe_safety_net(self.command)
         flags = net.get("constitutional", {})
@@ -336,6 +366,11 @@ class InvestigationApp:
             f"mode={mode} ({risk}) | advisory_only={flags.get('advisory_only', True)} | "
             f"external_actions={flags.get('external_actions', 0)}"
         )
+        if hasattr(self, "partition_meter_var"):
+            meter = net.get("partition_meter_text") or format_partition_meter_text(
+                read_partition_ledger_totals(), preset_key_for_command(self.command)
+            )
+            self.partition_meter_var.set(meter)
 
     def build_custom_module(self, module_name=None, template="scanner", description=None, register=True):
         if getattr(self, "module_build_running", False):

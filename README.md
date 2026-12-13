@@ -20,6 +20,7 @@ Constitutional runtime invariants enforced across CLI and UI: `advisory_only=Tru
 ablation gui <binary>                          # Launch GEM Lab (left) + Zoe Stability & Security terminal (right)
 ablation headless <bin...> --sarif out.sarif   # Headless CI/CD batch triage with SARIF 2.1.0 & SHA-384 Merkle receipts
 ablation zoe --repl                            # Interactive Zoe session (/module /safety /sisters /os /autonomy)
+ablation zoe --mode zoe-partition --escalate-to agy "..." # Zoe $0 local pass + Edmonds-Karp min-cut slice escalation (91.3% token savings)
 ablation module create <name> --binary <bin> --register   # Synthesize, AST-verify & register a custom RE module live
 ablation safety --prompt "..." --json          # Run ZoeSafetyNet DLP, prompt-fencing & uncertainty audit
 ablation --accessible --no-color --help        # Screen-reader and NO_COLOR accessible CLI output

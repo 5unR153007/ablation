@@ -43,6 +43,7 @@ Native workspaces for agent-guided reverse engineering, with real agent terminal
 
 | Document | Description |
 |---|---|
+| [Zoe Offline Default & Equation Partitioning](reference-modules/zoe-equation-partitioning.md) | Settles repetitive RE functions locally in Zoe at $0.00 and escalates only Edmonds-Karp CFG min-cut slices (91.26% verified token reduction). |
 | [Operational Metacognition](reference-modules/accessible-volume.md) | Measures next-token forecast breadth and stores separate evidence without scoring correctness or safety. |
 | [AI Agent Bridge](reference-modules/gem-agent-bridge.md) | Runs your interactive AI agent inside the GUI. No credentials included. |
 | [Lab & Navigation](reference-modules/gem-investigation-lab.md) | Organizes, searches, and visualizes discoveries, with directory inventory and METRIX tools. |

@@ -417,11 +417,11 @@ _ROLE_PATTERNS: Tuple[Tuple[str, str, Tuple[str, ...], float], ...] = (
     ("DTLS_HANDLER", "handle_dtls_record", ("dtls", "dtls1", "cookie_verify"), 0.66),
     ("CSTP_HANDLER", "handle_cstp_stream", ("cstp", "x-cstp", "anyconnect"), 0.66),
     ("SAML_HANDLER", "process_saml_assertion", ("saml", "assertion", "authnrequest", "idp"), 0.66),
-    ("TIMER", "manage_timer_event", ("timer", "timeout", "setitimer", "timerfd", "ev_timer"), 0.62),
+    ("TIMER", "manage_timer_event", ("timer", "timeout", "setitimer", "timerfd", "ev_timer", "clock_gettime", "gettimeofday", "sys_tick", "nanosleep"), 0.62),
     ("FILE_IO", "handle_file_io", ("fopen", "fread", "fwrite", "fclose", "open", "read", "write", "stat", "unlink", "fgets"), 0.60),
     ("STRUCT_INIT", "init_struct_fields", ("memset", "bzero", "calloc", "init_ctx"), 0.56),
     ("STRUCT_ACCESSOR", "get_struct_field", ("getter", "accessor"), 0.54),
-    ("PLT_LIBC", "call_libc_wrapper", ("strlen", "strcmp", "strncmp", "strchr", "atoi", "strtol", "malloc", "free"), 0.52),
+    ("PLT_LIBC", "call_libc_wrapper", ("strlen", "strcmp", "strncmp", "strchr", "atoi", "strtol", "malloc", "free", "__libc_start_main", "__cxa_atexit", "__stack_chk_fail", "memcmp", "ntohl", "htonl", "ntohs", "htons", "getopt", "getopt_long", "strerror", "puts", "pthread_mutex_lock", "pthread_mutex_unlock"), 0.54),
 )
 
 _SINK_RISKS: Tuple[Tuple[str, str], ...] = (
@@ -496,14 +496,18 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
             signals.extend(f"kw:{h}" for h in hits[:3])
             break
 
-    # Disassembly structural hints for struct accessor / init when still unknown
+    # Disassembly structural hints for struct accessor / pure leaf helper when still unknown
     if chosen_role == "UNKNOWN" and disasm:
-        offset_accesses = re.findall(r"\[(?:r[a-z0-9]+|sp|fp|x\d+|w\d+)\s*[+-]\s*(?:0x[0-9a-f]+|\d+)\]", corpus_low)
-        if len(offset_accesses) >= 3:
+        offset_accesses = re.findall(
+            r"\[(?:r[a-z0-9]+|e[a-z]{2}|sp|fp|rip|x\d+|w\d+)\s*(?:[+*+-]\s*(?:r[a-z0-9]+\*\d+|0x[0-9a-f]+|\d+))?\]",
+            corpus_low,
+        )
+        has_calls = bool(re.search(r"\b(?:call|bl|blr|jal|jalr)\b", corpus_low))
+        if len(offset_accesses) >= 3 or (len(offset_accesses) >= 1 and not imports and not has_calls):
             chosen_role = "STRUCT_ACCESSOR"
             chosen_name = "access_struct_fields"
-            confidence = 0.52
-            signals.append(f"mem_offsets={len(offset_accesses)}")
+            confidence = 0.56
+            signals.append(f"leaf_mem_offsets={len(offset_accesses)}")
 
     vuln_items: List[str] = []
     imp_set = {imp.lower() for imp in imports}

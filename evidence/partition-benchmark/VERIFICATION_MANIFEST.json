@@ -1,0 +1,16 @@
+{
+  "contract": "nuclide-zoe-equation-partition-benchmark/v1",
+  "merkle_sha384_root": "4b174fa33735b8eb37e5ee3b76145102f26e5d12a4be2243b8fc403113fca671fe17dee3438881d6fc643ef89362230d",
+  "reproduce_command": "python3 tools/run_partition_benchmark.py --verify",
+  "artifacts": [
+    {
+      "file": "partition_corpus_results.csv",
+      "sha256": "6ca5a8264df625d6ce27e1a389a48b18d59ef8bf646cd973f55750ca4e50ccb2",
+      "rows": 30
+    },
+    {
+      "file": "partition_corpus_summary.json",
+      "sha256": "781104b08ac833de706f50997fb9f7e1de64131fe6dc95f585a125abdd16b2ac"
+    }
+  ]
+}

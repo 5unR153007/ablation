@@ -7,6 +7,64 @@ import sys
 
 AGENT_NAMES = ("kimi", "claude", "codex")
 
+PARTITION_TARGETS = ("handoff", "agy", "codex", "claude", "openai", "gemini", "bedrock")
+
+AGENT_MODE_PRESETS = {
+    "zoe-auto": "Zoe Offline ($0.00 Default)",
+    "zoe-partition:handoff": "Zoe Partition -> Handoff ($0.00 Slice)",
+    "zoe-partition:agy": "Zoe Partition -> Antigravity",
+    "zoe-partition:codex": "Zoe Partition -> Codex",
+    "zoe-partition:claude": "Zoe Partition -> Claude",
+    "zoe-partition:openai": "Zoe Partition -> OpenAI",
+    "zoe-partition:gemini": "Zoe Partition -> Gemini",
+    "zoe-partition:bedrock": "Zoe Partition -> Bedrock",
+}
+
+
+def zoe_partition_command(escalate_to="handoff"):
+    target = str(escalate_to or "handoff").strip().lower()
+    if target not in PARTITION_TARGETS:
+        target = "handoff"
+    return [
+        sys.executable,
+        "-m",
+        "ablation.cli",
+        "zoe",
+        "--mode",
+        "zoe-partition",
+        "--escalate-to",
+        target,
+        "--repl",
+    ]
+
+
+def command_for_agent_preset(preset_key):
+    key = str(preset_key or "zoe-auto").strip()
+    if key.startswith("zoe-partition:"):
+        _, target = key.split(":", 1)
+        return zoe_partition_command(target)
+    return zoe_offline_command()
+
+
+def preset_key_for_command(command):
+    if not command:
+        return "zoe-auto"
+    args = [str(x) for x in command]
+    if "--mode" in args:
+        idx = args.index("--mode")
+        if idx + 1 < len(args) and args[idx + 1] == "zoe-partition":
+            target = "handoff"
+            if "--escalate-to" in args:
+                t_idx = args.index("--escalate-to")
+                if t_idx + 1 < len(args):
+                    cand = args[t_idx + 1].strip().lower()
+                    if cand == "antigravity":
+                        cand = "agy"
+                    if cand in PARTITION_TARGETS:
+                        target = cand
+            return f"zoe-partition:{target}"
+    return "zoe-auto"
+
 
 def prepare_agent_path():
     candidates = [Path.home() / ".local" / "bin"]

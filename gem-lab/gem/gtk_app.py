@@ -42,7 +42,8 @@ from .view import GemView
 from .map_view import InvestigationMap
 from .layout import LAYOUTS
 from .rings_view import InvestigationRings
-from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, safety_colors
+from .launcher import AGENT_MODE_PRESETS, command_for_agent_preset, preset_key_for_command
+from .safety import agent_request, evaluate_safety, evaluate_zoe_safety_net, format_partition_meter_text, read_partition_ledger_totals, safety_colors
 from .preferences import (
     SCHEME_LABELS, SCHEMES,
     WorkbenchPreferences, color_hex, parse_color,
@@ -559,8 +560,26 @@ class AblationWindow(Gtk.Window):
         self.zoe_safety_net_status = Gtk.Label(xalign=0)
         self.zoe_safety_net_status.set_line_wrap(True)
         self.zoe_safety_net_status.get_accessible().set_role(Atk.Role.STATUSBAR)
-        self._refresh_zoe_safety_net_status()
         self.safety_panel.pack_start(self.zoe_safety_net_status, False, False, 0)
+        partition_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        partition_box.pack_start(Gtk.Label(label="Zoe Partition Mode:", xalign=0), False, False, 0)
+        self.partition_mode_combo = Gtk.ComboBoxText()
+        for p_key, p_label in AGENT_MODE_PRESETS.items():
+            self.partition_mode_combo.append(p_key, p_label)
+        self.partition_mode_combo.set_active_id(preset_key_for_command(self.command))
+        apply_atk_metadata(
+            self.partition_mode_combo,
+            name="Zoe Equation Partition Mode",
+            description="Select Zoe $0 offline default or equation-partitioned slice escalation target",
+        )
+        self.partition_mode_combo.connect("changed", self.on_partition_mode_changed)
+        partition_box.pack_start(self.partition_mode_combo, False, False, 0)
+        self.partition_meter_status = Gtk.Label(xalign=0)
+        self.partition_meter_status.set_line_wrap(True)
+        self.partition_meter_status.get_accessible().set_role(Atk.Role.STATUSBAR)
+        partition_box.pack_start(self.partition_meter_status, True, True, 0)
+        self.safety_panel.pack_start(partition_box, False, False, 0)
+        self._refresh_zoe_safety_net_status()
         self.safety_summary = Gtk.Label(xalign=0)
         self.safety_summary.set_line_wrap(True)
         self.safety_summary.get_accessible().set_role(Atk.Role.STATUSBAR)
@@ -1021,6 +1040,11 @@ class AblationWindow(Gtk.Window):
             return False
         return True
 
+    def on_partition_mode_changed(self, combo):
+        chosen_key = combo.get_active_id() or "zoe-auto"
+        self.command, _prompt = prepare_agent_command(command_for_agent_preset(chosen_key), self.session)
+        self._refresh_zoe_safety_net_status()
+
     def _refresh_zoe_safety_net_status(self, snapshot=None):
         net = snapshot if isinstance(snapshot, dict) else evaluate_zoe_safety_net(self.command)
         flags = net.get("constitutional", {})
@@ -1033,6 +1057,12 @@ class AblationWindow(Gtk.Window):
         )
         self.zoe_safety_net_status.set_text(text)
         apply_atk_metadata(self.zoe_safety_net_status, name="Zoe Safety Net", description=text)
+        if hasattr(self, "partition_meter_status"):
+            meter = net.get("partition_meter_text") or format_partition_meter_text(
+                read_partition_ledger_totals(), preset_key_for_command(self.command)
+            )
+            self.partition_meter_status.set_text(meter)
+            apply_atk_metadata(self.partition_meter_status, name="Zoe Partition Token Savings Meter", description=meter)
 
     def build_custom_module(self, module_name=None, template="scanner", description=None, register=True):
         if getattr(self, "module_build_running", False):
