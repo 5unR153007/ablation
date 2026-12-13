@@ -1,0 +1,8 @@
+{
+  "contract": "nuclide-live-re-qwen4-sweep/v1",
+  "cnsa2_merkle_sha384_root": "bdad501495bbbca3a2e4ae12f44c08a84113f5685c81bf7951bd30a498fc0c7c483380cb78dbb800316427bd159d5995",
+  "files": {
+    "live_re_sweep_results.csv": "9d6fc982224095d93c5637e56228f6c19fdb86f34a89fa71f9534eaf68e0ea45bce9bfb3e8e98b0e40464b20d2b08909",
+    "live_re_sweep_summary.json": "652b3484eab008b2e7ce11862b3b0c46143757e65ee5e7b9ecdfbaa1b5ad1bb7d4896b6c405e8e2619fb514e3fe97784"
+  }
+}

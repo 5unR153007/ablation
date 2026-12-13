@@ -1,20 +1,20 @@
-# Ablation: Commercial Packaging, Licensing & Super Reverse Engineering Stack
+# Ablation: Commercial Packaging, Licensing & Reverse Engineering Stack
 
-**Product:** `ablation-tool` `3.0.0` for Super Reverse Engineering CLI, `gem-lab` Workbench, **Zoe Stability & Security** Safety Net, and Headless Engine.  
+**Product:** `ablation-tool` `3.0.0` for Reverse Engineering CLI, `gem-lab` Workbench, **Zoe Stability & Security** Safety Net, and Headless Engine.  
 **Website:** `https://nuclide-research.com/`  
-**Positioning:** Unified super reverse-engineering platform merging 37+ ISA static/taint/decompilation engines, **Zoe** as the personification of stability and security, live custom module building during reverse engineering, bring-any-LLM and own-agent support under the **Zoe Safety Net**, **Zoe-GEM OS** runtime across the 9 Canonical Sisters, **Amazon Frontier Models**, **CellGemma** bio-binary residual subtraction and CFG min-cut, 38-family cryptanalysis, full UI/CLI accessibility, and **Nicholas Michael Kloster**'s Autonomy Equation `A(S)` and Operational Metacognition.
+**Positioning:** Unified reverse-engineering platform merging 37+ ISA static/taint/decompilation engines, **Zoe** as the personification of stability and security, live custom module building during reverse engineering, bring-any-LLM and own-agent support under the **Zoe Safety Net**, **Zoe-GEM OS** runtime across the 9 Canonical Sisters, **Amazon Frontier Models**, **CellGemma** bio-binary residual subtraction and CFG min-cut, 38-family cryptanalysis, full UI/CLI accessibility, and **Nicholas Michael Kloster**'s Autonomy Equation `A(S)` and Operational Metacognition.
 
 ---
 
-## 1. Single Flat Perpetual License: $500 One-Time Purchase
+## 1. Single Flat Perpetual License: $200 One-Time Purchase
 
 Ablation uses one simple license for everyone, including teams. There is zero free tier, zero monthly or annual subscription, and zero paid add-ons.
 
 | Edition | Price / Billing | Scope | Included Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Ablation Perpetual** | **`$500` one-time purchase** | Everyone including teams. Keep forever. Updates included when released. | Full platform: all 37+ CPU, ECU, firmware, and VM disassemblers and local decompilers; live **Custom Module Builder** via `ablation module create` and GEM Lab `Build Custom Module`; **BYO any-LLM & own-agent** support under the **Zoe Safety Net**; **Zoe Offline / 0-Cloud-Token** mode via `--zoe-offline`; native **GEM Lab** desktop workbench via `ablation gui` or `gem launch` with WCAG AA/AAA accessibility; GUI-free `ablation headless` CLI & `HeadlessEngine` Python API with SARIF 2.1.0 and CNSA 2.0 SHA-384 Merkle receipts; **CellGemma** residual boilerplate subtraction & CFG min-cut; 38-family Cryptanalysis Observatory; and **Zoe Stability & Security** telemetry. |
+| **Ablation Perpetual** | **`$200` one-time purchase** | Everyone including teams. Keep forever. Updates included when released. | Full platform: all 37+ CPU, ECU, firmware, and VM disassemblers and local decompilers; live **Custom Module Builder** via `ablation module create` and GEM Lab `Build Custom Module`; **BYO any-LLM & own-agent** support under the **Zoe Safety Net**; **Zoe Offline / 0-Cloud-Token** mode via `--zoe-offline`; native **GEM Lab** desktop workbench via `ablation gui` or `gem launch` with WCAG AA/AAA accessibility; GUI-free `ablation headless` CLI & `HeadlessEngine` Python API with SARIF 2.1.0 and CNSA 2.0 SHA-384 Merkle receipts; **CellGemma** residual boilerplate subtraction & CFG min-cut; 38-family Cryptanalysis Observatory; and **Zoe Stability & Security** telemetry. |
 
-- **One-time purchase:** `$500` flat price.
+- **One-time purchase:** `$200` flat price.
 - **Teams included:** No per-seat surcharge or floating-seat add-on.
 - **Keep forever:** Perpetual license with no recurring renewal.
 - **Updates included:** Future Ablation updates included when released.
@@ -24,7 +24,7 @@ Ablation uses one simple license for everyone, including teams. There is zero fr
 
 ---
 
-## 2. Unified Super Reverse Engineering Architecture
+## 2. Unified Reverse Engineering Architecture
 
 1. **Zoe Stability & Security Safety Net (`ablation.zoe_stem.safety_net`):** Launching `ablation gui` or `gem launch` docks Ablation's analysis tree on the left and **Zoe** in `Zoe Offline / 0-Cloud-Token` mode by default on the right, enforcing NFKD homoglyph filtering, untrusted binary data fencing, `shell=False` execution, loopback SSRF checks, outbound DLP secret redaction, SHA-384 Merkle receipts, and objective Kloster `A(S)` / `A_tau(p)` / `K_phi(p)` measurements.
 2. **BYO Any-LLM & Own-Agent-At-Your-Own-Risk:** Bring any model ID, OpenAI-compatible endpoint, local loopback server, or external AI agent CLI via `--mode openai --base-url ... --model ...`, `--mode zoe-local`, or `--mode cli --agent-cmd ...` with zero closed allowlists. External agents execute under user-supplied credentials and agent policy at the user's own risk while Ablation supplies the reverse-engineering utility and Zoe agentic safety net. Ablation runs directly with standalone CLI and Python APIs with zero external server bridges or disassembler extensions.

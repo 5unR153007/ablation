@@ -85,9 +85,9 @@ def render_terminal_emblem(
     no_color: bool = False,
     width: int = 16,
     *,
-    title: str = "Ablation v3.0.0",
+    title: str = "ABL∀TION + GEM",
     subtitle: str = "Zoe (Stability & Security)",
-    detail: str = "Perpetual $500 | 0-Cloud-Token Ready",
+    detail: str = "Perpetual $200 | 0-Cloud-Token Ready",
     env: Mapping[str, str] | None = None,
     is_tty: bool | None = None,
 ) -> str:

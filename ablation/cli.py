@@ -1991,13 +1991,13 @@ def cmd_tiers(args):
     if getattr(args, 'json', False):
         print(json.dumps(manifest, indent=2))
         return
-    print(format_heading("Ablation Perpetual License ($500 One-Time Purchase)", a11y))
+    print(format_heading("Ablation Perpetual License ($200 One-Time Purchase - nuclide-research.com)", a11y))
     for ed in manifest['editions']:
         print(format_status_line('info', f"{ed['name']} ({ed['price']})", ed['billing'], a11y))
         print(f"  {ed['summary']}")
         for feat in ed.get('features', ()):
             print(f"    - {feat}")
-    print(format_status_line('info', 'Free tier', 'None ($500 flat perpetual license only)', a11y))
+    print(format_status_line('info', 'Free tier', 'None ($200 flat perpetual license only)', a11y))
     print(format_status_line('info', 'Subscriptions', 'None (keep forever, teams & updates included)', a11y))
 
 
@@ -2550,7 +2550,7 @@ def main():
     p_super.set_defaults(func=cmd_super_re)
 
     # tiers
-    p_tiers = sub.add_parser('tiers', parents=[a11y_sub], help='show Ablation $500 flat perpetual one-time purchase license')
+    p_tiers = sub.add_parser('tiers', parents=[a11y_sub], help='show Ablation $200 flat perpetual one-time purchase license')
     p_tiers.add_argument('--json', action='store_true', help='emit structured JSON manifest')
     p_tiers.set_defaults(func=cmd_tiers)
 

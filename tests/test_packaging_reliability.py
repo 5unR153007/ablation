@@ -312,7 +312,7 @@ class DocsAndComplianceTests(unittest.TestCase):
         self.assertIn("Baobab", licenses_doc)
         self.assertIn("Vanilla Framework", licenses_doc)
 
-        self.assertIn("$500", commercial_doc)
+        self.assertIn("$200", commercial_doc)
         self.assertIn("One-time purchase", commercial_doc)
         self.assertIn("Teams", commercial_doc)
         self.assertNotIn("Ablation Free", commercial_doc)
@@ -321,7 +321,7 @@ class DocsAndComplianceTests(unittest.TestCase):
         self.assertNotIn("+$3,300", commercial_doc)
         self.assertNotIn("MCP", commercial_doc)
 
-        self.assertIn("$500", readme_doc)
+        self.assertIn("$200", readme_doc)
         self.assertNotIn("Ablation Free", readme_doc)
         self.assertNotIn("$1,099", readme_doc)
         self.assertNotIn("$8,599", readme_doc)

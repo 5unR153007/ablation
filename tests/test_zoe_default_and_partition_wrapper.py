@@ -280,3 +280,38 @@ def test_partition_decision_ergonomic_properties(tmp_path: Path) -> None:
     assert dec.phi4 == dec.phi4_sharpness
     assert dec.slice_tokens == dec.escalated_slice_tokens
     assert dec.token_savings_ratio == dec.savings_ratio
+
+
+def test_live_re_qwen4_sweep_privacy_and_sha384(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_live_re_qwen4_sweep discovers real ELF targets, leaks zero filenames, and seals SHA-384."""
+    import importlib.util
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fake_re = tmp_path / "secret_nda_customer_dir" / "re"
+    fake_re.mkdir(parents=True)
+    # Copy /bin/ls or synthesize a >4 KiB minimal ELF64 x86-64 binary with symbol strings
+    elf_hdr = (
+        b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8
+        + (2).to_bytes(2, "little") + (62).to_bytes(2, "little") + (1).to_bytes(4, "little")
+        + (0x401000).to_bytes(8, "little") + b"\x00" * 32
+    )
+    sym_blob = b"\x00recv\x00strcpy\x00system\x00strlen\x00memcpy\x00" + (b"\x90" * 4500)
+    secret_bin = fake_re / "CONFIDENTIAL_VENDOR_ECU_FIRMWARE.elf"
+    secret_bin.write_bytes(elf_hdr + sym_blob)
+
+    spec = importlib.util.spec_from_file_location("re_sweep", Path(__file__).resolve().parents[1] / "tools" / "run_live_re_qwen4_sweep.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "out_evidence"
+    summary = mod.run_live_sweep(out_dir, re_dir=fake_re, max_targets=1, qwen4_url="http://127.0.0.1:59999")
+    assert summary["binaries_swept"] == 1
+    assert summary["functions_evaluated"] == 2
+    assert mod.verify_sweep_manifest(out_dir) == 0
+
+    # Zero NDA path or filename leakage in public artifacts!
+    for pub_f in ("live_re_sweep_results.csv", "live_re_sweep_summary.json", "VERIFICATION_MANIFEST.json"):
+        pub_txt = (out_dir / pub_f).read_text(encoding="utf-8")
+        assert "CONFIDENTIAL_VENDOR_ECU_FIRMWARE" not in pub_txt
+        assert "secret_nda_customer_dir" not in pub_txt

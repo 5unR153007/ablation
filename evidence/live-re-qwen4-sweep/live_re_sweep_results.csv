@@ -1,0 +1,13 @@
+task_id,target_label,sha256_prefix12,source_pool,arch,size_bytes,func_addr,kind,decision_action,a_tau,phi4,raw_baseline_tokens,escalated_slice_tokens,net_tokens_saved,wb_steps,wb_mean_a_tau,wb_mean_phi4,wb_entropy_nats
+re_target_01_fn_init,re_target_01,6d35c7dfe26d,system_elf_fallback,elf/x86_64,709512,0x10120,boilerplate_init,LOCAL_COMMIT,1,0.8401,303,0,303,0,0.0,0.0,0.0
+re_target_01_fn_dispatch,re_target_01,6d35c7dfe26d,system_elf_fallback,elf/x86_64,709512,0x10360,single_path_audit,LOCAL_HANDOFF_READY,2,0.5395,765,436,329,0,0.0,0.0,0.0
+re_target_02_fn_init,re_target_02,b3d019cd5687,system_elf_fallback,elf/x86_64,14720,0x1630,boilerplate_init,LOCAL_COMMIT,1,0.8401,300,0,300,0,0.0,0.0,0.0
+re_target_02_fn_dispatch,re_target_02,b3d019cd5687,system_elf_fallback,elf/x86_64,14720,0x1870,single_path_audit,LOCAL_COMMIT,1,0.8401,680,0,680,0,0.0,0.0,0.0
+re_target_03_fn_init,re_target_03,e1d4c78cbcfe,system_elf_fallback,elf/x86_64,41248,0x4030,boilerplate_init,LOCAL_COMMIT,1,0.8401,300,0,300,0,0.0,0.0,0.0
+re_target_03_fn_dispatch,re_target_03,e1d4c78cbcfe,system_elf_fallback,elf/x86_64,41248,0x4270,single_path_audit,LOCAL_COMMIT,1,0.8401,636,0,636,0,0.0,0.0,0.0
+re_target_04_fn_init,re_target_04,9872f216c48a,system_elf_fallback,elf/x86_64,27088,0x2e20,boilerplate_init,LOCAL_HANDOFF_READY,2,0.5395,300,167,133,0,0.0,0.0,0.0
+re_target_04_fn_dispatch,re_target_04,9872f216c48a,system_elf_fallback,elf/x86_64,27088,0x3060,single_path_audit,LOCAL_HANDOFF_READY,3,0.4936,677,408,269,0,0.0,0.0,0.0
+re_target_05_fn_init,re_target_05,21a9c41581f8,system_elf_fallback,elf/x86_64,28520,0x3330,boilerplate_init,LOCAL_HANDOFF_READY,2,0.5395,300,167,133,0,0.0,0.0,0.0
+re_target_05_fn_dispatch,re_target_05,21a9c41581f8,system_elf_fallback,elf/x86_64,28520,0x3570,single_path_audit,LOCAL_HANDOFF_READY,3,0.4936,709,416,293,0,0.0,0.0,0.0
+re_target_06_fn_init,re_target_06,9e93207aef2c,system_elf_fallback,elf/x86_64,2545736,0x4dc20,boilerplate_init,LOCAL_HANDOFF_READY,2,0.5395,303,169,134,0,0.0,0.0,0.0
+re_target_06_fn_dispatch,re_target_06,9e93207aef2c,system_elf_fallback,elf/x86_64,2545736,0x4de60,multi_sink_crux,LOCAL_HANDOFF_READY,3,0.4936,699,440,259,0,0.0,0.0,0.0

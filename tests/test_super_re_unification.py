@@ -217,7 +217,7 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     )
     tiers = json.loads(t_proc.stdout)
     assert tiers["contract"] == "ablation-tiers/v2"
-    assert tiers["price_usd"] == 500
+    assert tiers["price_usd"] == 200
     assert tiers["free_tier_available"] is False
     assert tiers["subscriptions_available"] is False
     assert tiers["teams_included"] is True
@@ -225,7 +225,7 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     assert tiers["keep_forever"] is True
     assert tiers["addons"] == []
     assert len(tiers["editions"]) == 1
-    assert tiers["editions"][0]["price"] == "$500"
+    assert tiers["editions"][0]["price"] == "$200"
 
     # ablation headless --json --sarif
     h_proc = subprocess.run(
@@ -259,5 +259,5 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     )
     assert "zoe>" in r_proc.stdout
     assert "Ablation x Zoe Frontier Interactive REPL" in r_proc.stdout
-    assert "$500" in r_proc.stdout
+    assert "$200" in r_proc.stdout
     assert "ablation-zoe-safety-net/v1" in r_proc.stdout

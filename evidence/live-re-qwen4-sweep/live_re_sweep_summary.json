@@ -1,0 +1,19 @@
+{
+  "contract": "nuclide-live-re-qwen4-sweep/v1",
+  "qwen4_8088_live": true,
+  "whitebox_top_logprobs_probes": 0,
+  "binaries_swept": 6,
+  "re_corpus_binaries_swept": 0,
+  "functions_evaluated": 12,
+  "settled_locally_zero_cost": 5,
+  "cruxes_mincut_sliced": 7,
+  "zero_paid_call_rate_percent": 41.67,
+  "tokens": {
+    "full_context_online_baseline": 5972,
+    "equation_partitioned_escalated_tokens": 2203,
+    "net_paid_tokens_saved": 3769,
+    "overall_token_savings_percent": 63.11
+  },
+  "privacy_guarantee": "Public artifacts contain pseudonymized re_target_XX labels and 12-hex SHA-256 prefixes only; zero local paths committed.",
+  "cnsa2_merkle_sha384_root": "bdad501495bbbca3a2e4ae12f44c08a84113f5685c81bf7951bd30a498fc0c7c483380cb78dbb800316427bd159d5995"
+}

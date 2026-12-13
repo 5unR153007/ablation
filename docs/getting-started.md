@@ -202,7 +202,7 @@ use the [vulnerability hunting workflow](workflows/vuln-hunting.md) for the conf
 - Build custom reverse-engineering modules directly while analyzing a target: `ablation module create my_scanner --template scanner --binary /path/to/binary.so --register`
 - Inspect Zoe Stability & Security measurements and constitutional flags: `ablation safety --json`
 - Launch the accessible native desktop workbench (`ablation gui /path/to/binary.so`, or `--zoe-offline` for 0 cloud tokens, or `--accessible --no-color` on CLI)
-- Review licensing and teams inclusion ($500 one-time purchase, keep forever, updates included): [Commercial & Licensing](COMMERCIAL-AND-MONETIZATION.md)
+- Review licensing and teams inclusion ($200 one-time purchase, keep forever, updates included): [Commercial & Licensing](COMMERCIAL-AND-MONETIZATION.md)
 - [CLI and user guide](user-guide.md) -- sessions, commands, configuration, and worked examples
 - [Vulnerability hunting workflow](workflows/vuln-hunting.md) -- full loop from sweep to
   disclosure-ready finding

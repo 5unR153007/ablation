@@ -925,7 +925,7 @@ class WindowAnalyzer:
                 if start <= va < start + section.header.sh_size:
                     return section.header.sh_offset + va - start
             return va if getattr(self, '_is_pie', False) else va - self.base_va
-        if not _LIEF_OK or not self.base_va:
+        if not self.base_va and not self._sections:
             return va
         for s_va, s_off, s_sz in self._sections:
             if s_va <= va < s_va + s_sz:

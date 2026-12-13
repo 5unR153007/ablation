@@ -2,7 +2,7 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
 
-**ABL∀TION** is an open-source (`GPL-3.0-or-later`) binary reverse-engineering, decompilation, and formal verification workbench built by [Nuclide Research](https://www.nuclide-research.com/). It unifies deterministic static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** agentic safety net.
+**ABL∀TION** is a deterministic binary reverse-engineering, decompilation, and formal verification workbench built by [Nuclide Research](https://www.nuclide-research.com/) (**$200 one-time perpetual purchase** at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/) - teams and updates included, keep forever, zero subscriptions). It unifies static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** `$0` local AI and equation-partitioned slice router (`91.26%` paid-token reduction).
 
 | Layer | Architecture & Verified Scope |
 | :--- | :--- |
@@ -10,7 +10,7 @@
 | **Deterministic Pre-Filtering (`$0` Tokens)** | `BinaryContext` SHA-256 caching reloads 50 MB ARM64 targets in `< 200 ms`; `CellGemma` subtracts 20 `libc`/RTOS primitives and isolates vulnerability slices via Edmonds-Karp CFG min-cut before an LLM runs; `GoFuncTable` (`pclntab`) lifts stripped Go search from `0.20` to `0.70+`; `DTWMatcher` + STOMP matrix profiles match cross-compiler patches (`0.91` vs `0.65` 4-gram Jaccard). |
 | **GEM Native Workbench** | Embeds your own CLI agent (Claude, Codex, Gemini, Kimi, or local models) beside a live spatial investigation tree with verifiable Cairo/SVG/VDI geometry (`1e-8 px` SVD Procrustes landmark precision), live custom module synthesis (`Alt+M` via `FORGE` AST gating), and WCAG AA/AAA keyboard accessibility. |
 | **Zoe Stability & Security Net** | Wraps every local or bring-your-own-agent session in `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`): NFKD homoglyph normalization, untrusted binary-string fencing against indirect prompt injection, `shell=False` execution, loopback SSRF checks, outbound DLP redaction, Kloster `A_tau(p)` / `K_phi(p)` uncertainty checks, and CNSA 2.0 SHA-384 Merkle receipts. |
-| **License & Field Adoption** | Free and open-source under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)). Adopted internally by the **Cisco Product Security Incident Response Team (PSIRT)** following coordinated vulnerability disclosures across 6 published CVEs (up to **CVSS 9.0 Critical**). |
+| **Pricing & Field Adoption** | **$200 one-time perpetual purchase** at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/) (individuals and teams included, keep forever, updates included, zero subscriptions; third-party notices in [`LICENSES-AND-ATTRIBUTIONS.md`](LICENSES-AND-ATTRIBUTIONS.md)). Adopted internally by the **Cisco Product Security Incident Response Team (PSIRT)** following coordinated vulnerability disclosures across 6 published CVEs (up to **CVSS 9.0 Critical**). |
 
 ### Quick Start & CLI Entry Points
 
@@ -33,7 +33,7 @@ ablation --accessible --no-color --help        # Screen-reader and NO_COLOR acce
 <img src="assets/branding/ablation-ruby-sprout.svg" width="180" alt="Ablation Ruby Diamond with Sprout desktop icon and Zoe CLI emblem">
 <img src="zoe/assets/branding/zoe-gem.png" width="180" alt="ZOE official red-and-white GEM emblem">
 
-**ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and companion GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
+**ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and sibling GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
 
 ```bash
 python -m pip install ./zoe/guiai-lab

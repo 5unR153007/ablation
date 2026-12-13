@@ -187,7 +187,7 @@ def test_tiers_reports_flat_500_perpetual_only(capsys):
         cli.main()
     data = json.loads(capsys.readouterr().out)
     assert data['contract'] == 'ablation-tiers/v2'
-    assert data['price_usd'] == 500
+    assert data['price_usd'] == 200
     assert data['free_tier_available'] is False
     assert data['subscriptions_available'] is False
     assert data['teams_included'] is True
@@ -195,7 +195,7 @@ def test_tiers_reports_flat_500_perpetual_only(capsys):
     assert data['keep_forever'] is True
     assert data['addons'] == []
     assert len(data['editions']) == 1
-    assert data['editions'][0]['price'] == '$500'
+    assert data['editions'][0]['price'] == '$200'
 
 
 def test_safety_subcommand_json_and_accessible(capsys):
@@ -216,7 +216,7 @@ def test_safety_subcommand_json_and_accessible(capsys):
     out = capsys.readouterr().out
     assert '\x1b[' not in out
     assert '[PASS]' in out
-    assert 'Ruby Diamond with Sprout' in out
+    assert 'Astroidal Caustic Emblem' in out
 
 
 def test_mcp_mode_rejected_by_cli():
