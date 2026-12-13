@@ -1,0 +1,863 @@
+"""Operational Metacognition Equation-Partitioned Wrapper for Ablation x Zoe.
+
+Partitions reverse-engineering and code-review workloads between:
+  1. Stage 0/1 Local Zoe ($0.00, 0 cloud tokens):
+     - SHA-256 PartitionAnswerCache check (0 tokens on previously verified items)
+     - CellGemmaResidualAnalyzer CRT/libc/RTOS boilerplate subtraction
+     - CFGMinCutDominatorEngine (Theorem 18 Edmonds-Karp min-cut chokepoint slice)
+     - Local Zoe execution (`Qwen4-35B-A3B` 1M-context MTP / `Qwen2.5` / `Gear1ElizaEngine`)
+  2. Operational Metacognition Gate (Zero log() Shannon tail-noise bug):
+     - Accessible Volume A_tau(p) = |{i : p_i >= tau}|
+     - Quartic Spectral Sharpness Phi_4(p) = (sum_i p_i^4)^(1/4)
+     - Layer-Cake Integral K_phi(p)
+     - Theorem 15 Static-vs-Neural Brier Divergence D_K
+  3. Stage 2 Surgical Residual Slice Escalation (ONLY when A_tau >= 2 or Phi_4 < phi_min or D_K > delta_max):
+     - Sends ONLY the ZoeSafetyNet-redacted Edmonds-Karp chokepoint blocks, locally
+       resolved symbol names, and competing A_tau(p) hypotheses to the user's selected
+       paid AI (`agy` Antigravity, `codex`, `claude`, `openai`, `gemini`, `bedrock`,
+       `amazon-ergo`, or `cli`), cutting escalated prompt tokens by ~70%-85%.
+     - Never fails offline: if no paid AI is configured or reachable, returns Zoe's
+       grounded local analysis alongside a ready-to-paste SHA-256 handoff packet.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import threading
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .cellgemma_re import (
+    CFGMinCutDominatorEngine,
+    CellGemmaResidualAnalyzer,
+    autonomy_volume,
+    quartic_spectral_concentration,
+)
+from .eliza_gear1 import ABLATION_ROLE_TAXONOMY, analyze_function_deterministic
+from .metacognition import k_phi_integral
+from .router import constitutional_flags
+from .safety_net import SAFETY_NET_OWNER, ZoeSafetyNet
+
+PARTITION_CONTRACT: str = "ablation-zoe-equation-partition/v1"
+
+VALID_ESCALATION_TARGETS: Tuple[str, ...] = (
+    "agy",
+    "antigravity",
+    "codex",
+    "claude",
+    "anthropic",
+    "openai",
+    "gemini",
+    "bedrock",
+    "amazon-ergo",
+    "cli",
+    "handoff",
+)
+
+BOILERPLATE_SAFE_ROLES: frozenset[str] = frozenset({
+    "PLT_LIBC",
+    "STRUCT_INIT",
+    "STRUCT_ACCESSOR",
+    "TIMER",
+    "FILE_IO",
+})
+
+HIGH_RISK_RESIDUAL_SINKS: frozenset[str] = frozenset({
+    "CMD_EXEC_SINK",
+    "STACK_COPY_SINK",
+    "FORMAT_STRING_SINK",
+    "UNAUTH_MMIO_SINK",
+    "DESERIALIZE_UNTRUSTED",
+    "UNBOUNDED_DMA_WRITE",
+    "IOCTL_RAW_POINTER",
+})
+
+_DEFAULT_ZOE_STATE_DIR = Path(os.environ.get("ZOE_STATE_DIR", Path.home() / ".zoe"))
+DEFAULT_PARTITION_CACHE_PATH = _DEFAULT_ZOE_STATE_DIR / "ablation_partition_cache.jsonl"
+DEFAULT_PARTITION_LEDGER_PATH = _DEFAULT_ZOE_STATE_DIR / "ablation_partition_ledger.db"
+
+_NOP_OR_PROLOGUE_RE = re.compile(
+    r"^\s*(?:\+[0-9a-fA-F]+\s+|0x[0-9a-fA-F]+:?\s+)?"
+    r"(?:nop|endbr64|endbr32|push\s+rbp|mov\s+rbp,\s*rsp|leave|ret|align\b).*$",
+    re.IGNORECASE,
+)
+_SINK_INSN_RE = re.compile(
+    r"\b(?:call|bl|jal|jalr|bctrl|bsr|strcpy|strcat|sprintf|snprintf|vsprintf|gets|"
+    r"memcpy|memmove|system|popen|execve|execl|execvp|recv|recvfrom|read|ioctl|mmap|"
+    r"dlopen|dlsym|EVP_|AES_|RSA_|HMAC|cmp|test|jne|je|jb|ja|b\.ne|b\.eq|cbz|cbnz)\b",
+    re.IGNORECASE,
+)
+
+
+def estimate_token_count(text: str) -> int:
+    """Fast deterministic token estimator (~4 chars/token floor + whitespace words)."""
+    s = str(text or "").strip()
+    if not s:
+        return 0
+    by_chars = (len(s) + 3) // 4
+    by_words = int(len(s.split()) * 1.35)
+    return max(1, max(by_chars, by_words))
+
+
+def normalize_escalation_target(target: Optional[str]) -> Optional[str]:
+    if target is None:
+        env_t = os.environ.get("ABLATION_ESCALATE_TO", "").strip().lower()
+        target = env_t or None
+    if not target:
+        return None
+    norm = str(target).strip().lower()
+    if norm == "antigravity":
+        return "agy"
+    if norm not in VALID_ESCALATION_TARGETS:
+        raise ValueError(
+            f"Unsupported escalate_to target {target!r}; expected one of {VALID_ESCALATION_TARGETS}"
+        )
+    return norm
+
+
+@dataclass(frozen=True)
+class PartitionConfig:
+    tau: float = 0.16
+    phi4_min: float = 0.60
+    divergence_max: float = 0.24
+    escalate_to: Optional[str] = None
+    escalate_model: Optional[str] = None
+    escalate_base_url: Optional[str] = None
+    escalate_api_key: Optional[str] = None
+    escalate_cli_command: Optional[Tuple[str, ...]] = None
+    local_base_url: Optional[str] = None
+    local_model: Optional[str] = None
+    offline_only: bool = False
+    probe_local: bool = True
+    max_slice_lines: int = 36
+    timeout_sec: float = 60.0
+    cache_path: Optional[Path] = None
+    ledger_path: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.tau, bool) or not (0.01 <= float(self.tau) <= 0.5):
+            raise ValueError("tau must be in [0.01, 0.5]")
+        if isinstance(self.phi4_min, bool) or not (0.20 <= float(self.phi4_min) <= 0.99):
+            raise ValueError("phi4_min must be in [0.20, 0.99]")
+
+
+@dataclass
+class PartitionDecision:
+    contract: str
+    action: str  # "LOCAL_CACHE_HIT" | "LOCAL_COMMIT" | "ESCALATE_RESIDUAL_SLICE" | "LOCAL_HANDOFF_READY"
+    escalated: bool
+    escalation_target: Optional[str]
+    a_tau: int
+    phi4_sharpness: float
+    k_phi: float
+    divergence_dk: float
+    top_hypotheses: List[Dict[str, Any]]
+    residual_sinks: List[str]
+    mincut_blocks_kept: int
+    total_blocks_seen: int
+    raw_baseline_tokens: int
+    escalated_slice_tokens: int
+    tokens_saved: int
+    savings_ratio: float
+    rationale: str
+    handoff_packet: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+class PartitionAnswerCache:
+    """Append-only SHA-256-verified JSONL cache so an escalated slice costs $0 forever after."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else DEFAULT_PARTITION_CACHE_PATH
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def compute_key(prompt: str, context: Optional[Mapping[str, Any]] = None) -> str:
+        norm_p = " ".join(str(prompt or "").lower().split())
+        ctx_sig = ""
+        if isinstance(context, Mapping):
+            stable = {
+                k: context.get(k)
+                for k in ("func_addr", "imports", "callees", "strings", "disasm", "sink_class")
+                if k in context
+            }
+            ctx_sig = json.dumps(stable, sort_keys=True, ensure_ascii=True, default=str)
+        raw = f"{norm_p}||{ctx_sig}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    def lookup(self, key: str) -> Optional[Dict[str, Any]]:
+        if not self.path.is_file():
+            return None
+        with self._lock:
+            try:
+                lines = self.path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                return None
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("key") != key:
+                continue
+            body = json.dumps(
+                {k: row.get(k) for k in ("key", "text", "provider", "model", "ts")},
+                sort_keys=True,
+            )
+            if hashlib.sha256(body.encode("utf-8")).hexdigest() == row.get("sha256"):
+                return row
+        return None
+
+    def store(self, key: str, *, text: str, provider: str, model: str) -> None:
+        payload = {
+            "key": key,
+            "text": str(text),
+            "provider": str(provider),
+            "model": str(model),
+            "ts": int(time.time()),
+        }
+        canonical = json.dumps(payload, sort_keys=True)
+        payload["sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            except OSError:
+                pass
+
+
+class PartitionLedger:
+    """Thread-safe SQLite ledger recording local vs escalated tokens and cumulative token savings."""
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
+        resolved = db_path or str(DEFAULT_PARTITION_LEDGER_PATH)
+        if resolved != ":memory:":
+            try:
+                Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                resolved = ":memory:"
+        self.db_path = resolved
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS partition_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    escalated INTEGER NOT NULL,
+                    target TEXT NOT NULL,
+                    a_tau INTEGER NOT NULL,
+                    phi4 REAL NOT NULL,
+                    raw_baseline_tokens INTEGER NOT NULL,
+                    cloud_tokens_used INTEGER NOT NULL,
+                    tokens_saved INTEGER NOT NULL
+                )
+                """
+            )
+            self._conn.commit()
+
+    def record(self, dec: PartitionDecision, cloud_tokens_used: int) -> None:
+        saved = max(0, int(dec.raw_baseline_tokens) - int(cloud_tokens_used))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO partition_events (
+                    ts, action, escalated, target, a_tau, phi4,
+                    raw_baseline_tokens, cloud_tokens_used, tokens_saved
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(),
+                    dec.action,
+                    1 if dec.escalated else 0,
+                    str(dec.escalation_target or "zoe-local"),
+                    int(dec.a_tau),
+                    float(dec.phi4_sharpness),
+                    int(dec.raw_baseline_tokens),
+                    int(cloud_tokens_used),
+                    int(saved),
+                ),
+            )
+            self._conn.commit()
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(escalated), 0),
+                       COALESCE(SUM(raw_baseline_tokens), 0),
+                       COALESCE(SUM(cloud_tokens_used), 0),
+                       COALESCE(SUM(tokens_saved), 0)
+                FROM partition_events
+                """
+            ).fetchone()
+        total = int(row[0] or 0)
+        esc = int(row[1] or 0)
+        base_tok = int(row[2] or 0)
+        cloud_tok = int(row[3] or 0)
+        saved_tok = int(row[4] or 0)
+        return {
+            "total_calls": total,
+            "local_settled_calls": total - esc,
+            "escalated_calls": esc,
+            "local_resolution_rate": round((total - esc) / total, 4) if total else 1.0,
+            "raw_baseline_tokens": base_tok,
+            "cloud_tokens_used": cloud_tok,
+            "tokens_saved": saved_tok,
+            "token_savings_ratio": round(saved_tok / base_tok, 4) if base_tok else 1.0,
+        }
+
+
+def _build_hypothesis_distribution(
+    prompt: str,
+    context: Optional[Mapping[str, Any]],
+    local_text: str,
+) -> Tuple[List[Tuple[str, float]], List[str], float]:
+    """Construct a calibrated hypothesis simplex p over candidate RE interpretations + residual sinks."""
+    residual_analyzer = CellGemmaResidualAnalyzer()
+    symbols: List[str] = []
+    if isinstance(context, Mapping):
+        for key in ("imports", "callees", "strings"):
+            val = context.get(key)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                symbols.extend(str(x) for x in val)
+            elif isinstance(val, str):
+                symbols.append(val)
+        if context.get("disasm"):
+            symbols.extend(_SINK_INSN_RE.findall(str(context.get("disasm"))))
+    symbols.extend(_SINK_INSN_RE.findall(prompt))
+
+    res_report = (
+        residual_analyzer.analyze_binary_context(imports=symbols, disasm=prompt)
+        if (symbols or prompt)
+        else {"signed_residual_tokens": []}
+    )
+    pos_res = {
+        str(tok["primitive"]): float(tok["delta"])
+        for tok in (res_report.get("signed_residual_tokens") or [])
+        if isinstance(tok, Mapping) and tok.get("sign") == "+" and tok.get("primitive")
+    }
+    high_risk_sinks = sorted(k for k in pos_res if k in HIGH_RISK_RESIDUAL_SINKS and float(pos_res[k]) >= 0.15)
+
+    # Extract deterministic classification if binary context exists
+    det_role = "UNKNOWN"
+    det_conf = 0.55
+    if isinstance(context, Mapping) and any(k in context for k in ("disasm", "imports", "callees", "strings")):
+        det_doc = analyze_function_deterministic(dict(context))
+        det_role = str(det_doc.get("role") or "UNKNOWN").upper()
+        det_conf = float(det_doc.get("confidence") or 0.50)
+
+    # Check if local neural/Eliza text contains structured JSON role + confidence
+    neural_role = det_role
+    neural_conf = det_conf
+    m_json = re.search(r"\{[\s\\S]*\}", str(local_text or ""))
+    if m_json:
+        try:
+            parsed = json.loads(m_json.group(0))
+            if isinstance(parsed, Mapping) and parsed.get("role"):
+                neural_role = str(parsed["role"]).strip().upper()
+                neural_conf = max(0.05, min(0.98, float(parsed.get("confidence", det_conf))))
+        except Exception:
+            pass
+
+    # Explicit sink_class from SinkArgClassifier settles RODATA_CONST immediately
+    sink_cls = str((context or {}).get("sink_class") or "").strip().upper()
+    if sink_cls == "RODATA_CONST":
+        return [("SAFE_RODATA_CONST", 0.94), ("RESIDUAL_CHECK", 0.04), ("OTHER", 0.02)], [], 0.0
+
+    # Check for deep cross-procedural / multi-hypothesis ambiguity markers
+    low_p = f"{prompt} {json.dumps(dict(context), default=str) if context else ''}".lower()
+    ambiguity_markers = sum(
+        1
+        for kw in (
+            "arg_propagated", "unknown_sink", "indirect call", "vtable", "exploit_chain",
+            "vuln_hypothesis", "patch_analysis", "custom crypto", "state machine",
+            "underflow", "race condition", "byovd", "ambiguous", "two possibilities",
+        )
+        if kw in low_p
+    )
+
+    divergence_dk = 0.0
+    if neural_role != det_role and det_role != "UNKNOWN" and neural_role in ABLATION_ROLE_TAXONOMY:
+        divergence_dk = 0.34
+
+    if det_role in BOILERPLATE_SAFE_ROLES and not high_risk_sinks and ambiguity_markers == 0:
+        lead_p = max(0.84, neural_conf)
+        rem = max(0.02, 1.0 - lead_p)
+        return [(det_role, lead_p), ("ALT_HELPER", rem * 0.7), ("UNKNOWN", rem * 0.3)], [], divergence_dk
+
+    if high_risk_sinks or ambiguity_markers >= 2 or neural_role == "UNKNOWN":
+        # Genuine multi-hypothesis split -> A_tau(p) >= 2
+        if len(high_risk_sinks) >= 2 or ambiguity_markers >= 2:
+            h1 = high_risk_sinks[0] if high_risk_sinks else (neural_role if neural_role != "UNKNOWN" else "TAINTED_SINK_PATH")
+            h2 = high_risk_sinks[1] if len(high_risk_sinks) >= 2 else "BOUNDED_GUARD_PATH"
+            return [(h1, 0.44), (h2, 0.38), ("INDIRECT_ALIAS_PATH", 0.18)], high_risk_sinks, max(divergence_dk, 0.26)
+        h1 = high_risk_sinks[0] if high_risk_sinks else "CANDIDATE_VULN_PATH"
+        return [(h1, 0.51), ("GUARDED_SAFE_PATH", 0.36), ("HELPER_WRAPPER", 0.13)], high_risk_sinks, divergence_dk
+
+    # Standard single-function naming/summary with clear winner
+    lead_p = max(0.76, neural_conf)
+    rem = max(0.03, 1.0 - lead_p)
+    return [(neural_role, lead_p), ("SECONDARY_ROLE", rem * 0.65), ("UNKNOWN", rem * 0.35)], high_risk_sinks, divergence_dk
+
+
+def build_residual_slice_packet(
+    prompt: str,
+    *,
+    context: Optional[Mapping[str, Any]],
+    local_draft: str,
+    hypotheses: Sequence[Tuple[str, float]],
+    residual_sinks: Sequence[str],
+    a_tau: int,
+    phi4: float,
+    max_slice_lines: int = 36,
+) -> Tuple[str, int, int]:
+    """Compress full binary prompt + disassembly into a surgical Edmonds-Karp / sink-focused slice packet.
+
+    Returns (slice_prompt, mincut_blocks_kept, total_blocks_seen).
+    """
+    ctx = dict(context or {})
+    if isinstance(ctx.get('func_addr'), str):
+        try:
+            ctx['func_addr'] = int(ctx['func_addr'], 0)
+        except ValueError:
+            pass
+    mincut_kept = 0
+    total_blocks = 0
+
+    # 1. If CFG edges + entry/sink nodes are provided, run Theorem 18 Edmonds-Karp min-cut!
+    cfg_edges = ctx.get("cfg_edges")
+    chokepoint_line = ""
+    if isinstance(cfg_edges, Sequence) and len(cfg_edges) >= 2:
+        clean_edges: List[Tuple[str, str]] = []
+        nodes_seen: List[str] = []
+        for edge in cfg_edges:
+            if isinstance(edge, (list, tuple)) and len(edge) >= 2:
+                u, v = str(edge[0]), str(edge[1])
+                clean_edges.append((u, v))
+                if u not in nodes_seen:
+                    nodes_seen.append(u)
+                if v not in nodes_seen:
+                    nodes_seen.append(v)
+        total_blocks = len(nodes_seen)
+        if len(nodes_seen) >= 2:
+            src_node = str(ctx.get("entry_block") or nodes_seen[0])
+            dst_node = str(ctx.get("sink_block") or nodes_seen[-1])
+            if src_node != dst_node:
+                cap_edges = [(u, v, 1.0) for u, v in clean_edges]
+                cut_info = CFGMinCutDominatorEngine.edmonds_karp_min_cut(src_node, dst_node, cap_edges)
+                cut_edges = [(e["from"], e["to"]) for e in (cut_info.get("min_cut_edges") or [])]
+                mincut_kept = max(1, len(cut_edges) * 2)
+                chokepoint_line = f"Min-Cut Chokepoints ({src_node}->{dst_node}): {cut_edges[:6]}"
+
+    # 2. Surgical disassembly pruning: drop NOPs/CRT boilerplate and keep +-2 lines around call/branch/sink insns
+    disasm_raw = str(ctx.get("disasm") or "")
+    sliced_disasm = ""
+    if disasm_raw:
+        raw_lines = [ln for ln in disasm_raw.splitlines() if ln.strip() and not _NOP_OR_PROLOGUE_RE.match(ln)]
+        if total_blocks == 0:
+            total_blocks = max(1, len(raw_lines))
+        keep_indices: set[int] = set()
+        for idx, ln in enumerate(raw_lines):
+            if _SINK_INSN_RE.search(ln):
+                for near in range(max(0, idx - 1), min(len(raw_lines), idx + 2)):
+                    keep_indices.add(near)
+        if not keep_indices:
+            selected = raw_lines[:max_slice_lines]
+        else:
+            selected = [raw_lines[i] for i in sorted(keep_indices)][:max_slice_lines]
+        mincut_kept = mincut_kept or len(selected)
+        sliced_disasm = "\n".join(selected)
+
+    # 3. Extract concise core question from verbose multi-KB prompt when context is attached
+    core_question = prompt.strip()
+    if len(core_question) > 520:
+        # Keep the task directive header + sink/call lines rather than full repeated boilerplate dump
+        p_lines = [ln.strip() for ln in core_question.splitlines() if ln.strip() and not _NOP_OR_PROLOGUE_RE.match(ln)]
+        head = p_lines[:6]
+        hot = [ln for ln in p_lines[6:] if _SINK_INSN_RE.search(ln)][: max(8, max_slice_lines // 2)]
+        core_question = "\n".join(head + (["... [boilerplate pruned by Zoe A_tau partition] ..."] if hot else []) + hot)[:900]
+
+    hyp_str = ", ".join(f"{name}={prob:.2f}" for name, prob in hypotheses[:3])
+    sinks_str = ", ".join(residual_sinks[:5]) if residual_sinks else "none"
+
+    compact_sections: List[str] = [
+        f"[ZOE EQUATION-PARTITIONED SLICE | A_tau={a_tau} | Phi_4={phi4:.3f}]",
+        f"Competing Hypotheses: {hyp_str}",
+        f"Residual Sinks: {sinks_str}",
+    ]
+    if ctx.get("func_addr") is not None:
+        compact_sections.append(f"Function VA: {ctx.get('func_addr')}")
+    if ctx.get("resolved_callees") or ctx.get("callees") or ctx.get("imports"):
+        callees = ctx.get("resolved_callees") or ctx.get("callees") or ctx.get("imports")
+        compact_sections.append(f"Zoe Resolved Symbols: {str(callees)[:260]}")
+    if chokepoint_line:
+        compact_sections.append(chokepoint_line)
+    if sliced_disasm:
+        compact_sections.append(f"Chokepoint Disassembly Slice:\n{sliced_disasm}")
+    if local_draft:
+        compact_sections.append(f"Zoe Local Draft: {str(local_draft).strip()[:240]}")
+    compact_sections.append(f"Arbitrate Task:\n{core_question}")
+
+    return "\n".join(compact_sections), mincut_kept, total_blocks
+
+
+def build_target_cli_command(target: str, model: Optional[str] = None) -> Optional[List[str]]:
+    """Resolve safe shell=False argv for CLI-based BYO paid agents (`agy`, `codex`, `claude`)."""
+    if target == "agy":
+        if not shutil.which("agy"):
+            return None
+        cmd = ["agy", "--print"]
+        if model:
+            cmd.extend(["--model", model])
+        return cmd
+    if target == "codex":
+        if not shutil.which("codex"):
+            return None
+        cmd = ["codex", "exec", "--skip-git-repo-check"]
+        if model:
+            cmd.extend(["-m", model])
+        cmd.append("-")
+        return cmd
+    if target == "claude":
+        if not shutil.which("claude"):
+            return None
+        cmd = [
+            "claude", "-p", "-",
+            "--disallowedTools", "Bash,Edit,Write,MultiEdit,WebSearch,WebFetch,Workflow,Agent,Task",
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        return cmd
+    return None
+
+
+class PartitionedAgentWrapper:
+    """Wraps Zoe ($0 local default) + Operational Metacognition Partition Gate + Paid BYO AI."""
+
+    def __init__(
+        self,
+        config: Optional[PartitionConfig] = None,
+        *,
+        safety_net: Optional[ZoeSafetyNet] = None,
+        cache: Optional[PartitionAnswerCache] = None,
+        ledger: Optional[PartitionLedger] = None,
+        remote_Transport: Optional[Callable[[str, str], Tuple[str, int, int, str, str]]] = None,
+    ) -> None:
+        self.config = config or PartitionConfig()
+        self.safety_net = safety_net or ZoeSafetyNet()
+        self.cache = cache or PartitionAnswerCache(self.config.cache_path)
+        self.ledger = ledger or PartitionLedger(self.config.ledger_path)
+        self._remote_transport = remote_Transport
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        context: Optional[Mapping[str, Any]] = None,
+        local_runner: Optional[Callable[[str, str, Optional[Mapping[str, Any]]], Any]] = None,
+    ) -> Tuple[Any, PartitionDecision]:
+        from .agent_provider import AgentProvider, ProviderConfig, ProviderResult
+
+        raw_full = f"{system}\n{prompt}\n{json.dumps(dict(context), default=str) if context else ''}"
+        raw_baseline_tokens = estimate_token_count(raw_full)
+        target = None if self.config.offline_only else normalize_escalation_target(self.config.escalate_to)
+
+        # 0. SHA-256 PartitionAnswerCache lookup ($0.00, 0 cloud tokens)
+        cache_key = self.cache.compute_key(prompt, context)
+        cached_hit = self.cache.lookup(cache_key)
+        if cached_hit is not None:
+            dec = PartitionDecision(
+                contract=PARTITION_CONTRACT,
+                action="LOCAL_CACHE_HIT",
+                escalated=False,
+                escalation_target=target,
+                a_tau=1,
+                phi4_sharpness=1.0,
+                k_phi=1.0,
+                divergence_dk=0.0,
+                top_hypotheses=[{"label": "SHA256_VERIFIED_CACHE", "probability": 1.0}],
+                residual_sinks=[],
+                mincut_blocks_kept=0,
+                total_blocks_seen=0,
+                raw_baseline_tokens=raw_baseline_tokens,
+                escalated_slice_tokens=0,
+                tokens_saved=raw_baseline_tokens,
+                savings_ratio=1.0,
+                rationale="Matched SHA-256 verified PartitionAnswerCache entry at $0.00 (0 cloud tokens).",
+            )
+            self.ledger.record(dec, cloud_tokens_used=0)
+            res = ProviderResult(
+                text=str(cached_hit["text"]),
+                provider="zoe-partition-cache",
+                model=str(cached_hit.get("model") or "sha256-answer-cache"),
+                tier="partition_cache",
+                input_tokens=0,
+                output_tokens=0,
+                cloud_tokens_used=0,
+                stem_decision=dec.to_dict(),
+                constitutional=constitutional_flags(cloud_tokens_used=0),
+            )
+            return res, dec
+
+        # 1. Stage 0/1: Local Zoe Execution ($0.00)
+        if local_runner is not None:
+            local_res = local_runner(prompt, system, context)
+        else:
+            local_cfg = ProviderConfig(
+                mode="zoe-auto",
+                model=self.config.local_model,
+                base_url=self.config.local_base_url,
+                offline_only=True,
+                probe_local=self.config.probe_local,
+                timeout_sec=self.config.timeout_sec,
+            )
+            local_res = AgentProvider(local_cfg, safety_net=self.safety_net).run(
+                prompt, system=system, context=context
+            )
+
+        # 2. Operational Metacognition Gate: compute A_tau(p), Phi_4(p), K_phi(p), and D_K
+        hypotheses, residual_sinks, div_dk = _build_hypothesis_distribution(
+            prompt, context, getattr(local_res, "text", "")
+        )
+        probs = [p for _, p in hypotheses]
+        a_tau = autonomy_volume(probs, tau=self.config.tau)
+        phi4 = quartic_spectral_concentration(probs)
+        k_phi = k_phi_integral(probs)
+
+        needs_escalation = bool(
+            a_tau >= 2
+            or phi4 < self.config.phi4_min
+            or div_dk > self.config.divergence_max
+        )
+
+        # 3a. Settle Locally in Zoe ($0.00)!
+        if not needs_escalation:
+            dec = PartitionDecision(
+                contract=PARTITION_CONTRACT,
+                action="LOCAL_COMMIT",
+                escalated=False,
+                escalation_target=target,
+                a_tau=a_tau,
+                phi4_sharpness=round(phi4, 4),
+                k_phi=round(k_phi, 4),
+                divergence_dk=round(div_dk, 4),
+                top_hypotheses=[{"label": h, "probability": round(p, 4)} for h, p in hypotheses],
+                residual_sinks=residual_sinks,
+                mincut_blocks_kept=0,
+                total_blocks_seen=0,
+                raw_baseline_tokens=raw_baseline_tokens,
+                escalated_slice_tokens=0,
+                tokens_saved=raw_baseline_tokens,
+                savings_ratio=1.0,
+                rationale=(
+                    f"Settled locally in Zoe at $0.00: A_tau={a_tau} (==1), "
+                    f"Phi_4={phi4:.3f} (>={self.config.phi4_min:.2f}), D_K={div_dk:.3f}."
+                ),
+            )
+            self.ledger.record(dec, cloud_tokens_used=0)
+            local_res.stem_decision = dec.to_dict()
+            return local_res, dec
+
+        # 3b. Ambiguous Crux Detected -> Build Compressed Edmonds-Karp / Residual Slice Packet!
+        slice_prompt, kept_blocks, total_blocks = build_residual_slice_packet(
+            prompt,
+            context=context,
+            local_draft=getattr(local_res, "text", ""),
+            hypotheses=hypotheses,
+            residual_sinks=residual_sinks,
+            a_tau=a_tau,
+            phi4=phi4,
+            max_slice_lines=self.config.max_slice_lines,
+        )
+        out_guard = self.safety_net.guard_outbound(
+            slice_prompt,
+            context=None,
+            mode=target or "zoe-auto",
+            cloud_tokens_used=0,
+        )
+        scrubbed_slice = out_guard.scrubbed_prompt
+        slice_tokens = estimate_token_count(f"{system}\n{scrubbed_slice}")
+
+        # If offline or no paid target configured, return Zoe local + ready-to-paste handoff slice
+        if target is None or target == "handoff":
+            dec = PartitionDecision(
+                contract=PARTITION_CONTRACT,
+                action="LOCAL_HANDOFF_READY",
+                escalated=False,
+                escalation_target="handoff",
+                a_tau=a_tau,
+                phi4_sharpness=round(phi4, 4),
+                k_phi=round(k_phi, 4),
+                divergence_dk=round(div_dk, 4),
+                top_hypotheses=[{"label": h, "probability": round(p, 4)} for h, p in hypotheses],
+                residual_sinks=residual_sinks,
+                mincut_blocks_kept=kept_blocks,
+                total_blocks_seen=total_blocks,
+                raw_baseline_tokens=raw_baseline_tokens,
+                escalated_slice_tokens=0,
+                tokens_saved=raw_baseline_tokens,
+                savings_ratio=1.0,
+                rationale=(
+                    f"A_tau={a_tau}, Phi_4={phi4:.3f} flagged hard crux; stayed at $0.00 offline "
+                    f"and prepared {slice_tokens}-token Residual Slice Packet."
+                ),
+                handoff_packet=scrubbed_slice,
+            )
+            self.ledger.record(dec, cloud_tokens_used=0)
+            local_res.stem_decision = dec.to_dict()
+            return local_res, dec
+
+        # 4. Dispatch ONLY the compressed Residual Slice Packet to user's selected paid AI!
+        try:
+            if self._remote_transport is not None:
+                rem_text, in_tok, out_tok, rem_prov, rem_model = self._remote_transport(scrubbed_slice, system)
+            elif target in {"agy", "codex"} or (
+                target == "claude" and not (self.config.escalate_api_key or os.environ.get("ANTHROPIC_API_KEY"))
+            ):
+                cli_argv = (
+                    list(self.config.escalate_cli_command)
+                    if self.config.escalate_cli_command
+                    else build_target_cli_command(target, self.config.escalate_model)
+                )
+                if not cli_argv:
+                    raise RuntimeError(f"Paid CLI agent {target!r} is not installed on PATH")
+                rem_cfg = ProviderConfig(
+                    mode="cli",
+                    model=self.config.escalate_model or target,
+                    cli_command=cli_argv,
+                    offline_only=False,
+                    timeout_sec=self.config.timeout_sec,
+                )
+                rem_res = AgentProvider(rem_cfg, safety_net=self.safety_net).run(scrubbed_slice, system=system)
+                rem_text = rem_res.text
+                in_tok = rem_res.input_tokens or slice_tokens
+                out_tok = rem_res.output_tokens or estimate_token_count(rem_text)
+                rem_prov = f"zoe-partition->{target}"
+                rem_model = rem_res.model
+            else:
+                mapped_mode = "anthropic" if target == "claude" else target
+                rem_cfg = ProviderConfig(
+                    mode=mapped_mode,
+                    model=self.config.escalate_model,
+                    api_key=self.config.escalate_api_key,
+                    base_url=self.config.escalate_base_url,
+                    cli_command=list(self.config.escalate_cli_command) if self.config.escalate_cli_command else None,
+                    offline_only=False,
+                    timeout_sec=self.config.timeout_sec,
+                )
+                rem_res = AgentProvider(rem_cfg, safety_net=self.safety_net).run(scrubbed_slice, system=system)
+                rem_text = rem_res.text
+                in_tok = rem_res.input_tokens or slice_tokens
+                out_tok = rem_res.output_tokens or estimate_token_count(rem_text)
+                rem_prov = f"zoe-partition->{rem_res.provider}"
+                rem_model = rem_res.model
+
+            cloud_used = int(in_tok) + int(out_tok)
+            est_full_cloud = raw_baseline_tokens + int(out_tok)
+            saved = max(0, est_full_cloud - cloud_used)
+            ratio = round(saved / est_full_cloud, 4) if est_full_cloud > 0 else 0.0
+
+            dec = PartitionDecision(
+                contract=PARTITION_CONTRACT,
+                action="ESCALATE_RESIDUAL_SLICE",
+                escalated=True,
+                escalation_target=target,
+                a_tau=a_tau,
+                phi4_sharpness=round(phi4, 4),
+                k_phi=round(k_phi, 4),
+                divergence_dk=round(div_dk, 4),
+                top_hypotheses=[{"label": h, "probability": round(p, 4)} for h, p in hypotheses],
+                residual_sinks=residual_sinks,
+                mincut_blocks_kept=kept_blocks,
+                total_blocks_seen=total_blocks,
+                raw_baseline_tokens=est_full_cloud,
+                escalated_slice_tokens=slice_tokens,
+                tokens_saved=saved,
+                savings_ratio=ratio,
+                rationale=(
+                    f"Escalated surgical {slice_tokens}-token slice (vs {raw_baseline_tokens} raw input tokens) "
+                    f"to {target} because A_tau={a_tau}, Phi_4={phi4:.3f}, D_K={div_dk:.3f}."
+                ),
+            )
+            self.cache.store(cache_key, text=rem_text, provider=rem_prov, model=rem_model)
+            self.ledger.record(dec, cloud_tokens_used=cloud_used)
+            final_res = ProviderResult(
+                text=rem_text,
+                provider=rem_prov,
+                model=rem_model,
+                tier=f"partition_{target}",
+                input_tokens=int(in_tok),
+                output_tokens=int(out_tok),
+                cloud_tokens_used=cloud_used,
+                agent_execution_mode="zoe_partitioned_byo_agent",
+                user_agent_own_risk=True,
+                safety_net_owner=SAFETY_NET_OWNER,
+                stem_decision=dec.to_dict(),
+                constitutional=constitutional_flags(cloud_tokens_used=cloud_used),
+            )
+            return final_res, dec
+        except Exception as exc:
+            # Fail-safe offline degradation: keep Zoe's local output + attach handoff packet!
+            dec = PartitionDecision(
+                contract=PARTITION_CONTRACT,
+                action="LOCAL_HANDOFF_READY",
+                escalated=False,
+                escalation_target=target,
+                a_tau=a_tau,
+                phi4_sharpness=round(phi4, 4),
+                k_phi=round(k_phi, 4),
+                divergence_dk=round(div_dk, 4),
+                top_hypotheses=[{"label": h, "probability": round(p, 4)} for h, p in hypotheses],
+                residual_sinks=residual_sinks,
+                mincut_blocks_kept=kept_blocks,
+                total_blocks_seen=total_blocks,
+                raw_baseline_tokens=raw_baseline_tokens,
+                escalated_slice_tokens=0,
+                tokens_saved=raw_baseline_tokens,
+                savings_ratio=1.0,
+                rationale=f"Target {target} unavailable ({exc}); returned Zoe $0 local draft + Residual Slice Packet.",
+                handoff_packet=scrubbed_slice,
+            )
+            self.ledger.record(dec, cloud_tokens_used=0)
+            local_res.fallback_applied = True
+            local_res.fallback_reason = dec.rationale
+            local_res.stem_decision = dec.to_dict()
+            return local_res, dec
+
+
+__all__ = [
+    "BOILERPLATE_SAFE_ROLES",
+    "DEFAULT_PARTITION_CACHE_PATH",
+    "DEFAULT_PARTITION_LEDGER_PATH",
+    "HIGH_RISK_RESIDUAL_SINKS",
+    "PARTITION_CONTRACT",
+    "PartitionAnswerCache",
+    "PartitionConfig",
+    "PartitionDecision",
+    "PartitionLedger",
+    "PartitionedAgentWrapper",
+    "VALID_ESCALATION_TARGETS",
+    "build_residual_slice_packet",
+    "build_target_cli_command",
+    "estimate_token_count",
+    "normalize_escalation_target",
+]

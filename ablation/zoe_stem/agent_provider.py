@@ -55,6 +55,7 @@ from .safety_net import (
 
 VALID_MODES = (
     "zoe-auto",
+    "zoe-partition",
     "zoe-eliza",
     "zoe-local",
     "amazon-ergo",
@@ -98,6 +99,7 @@ class ProviderConfig:
     probe_local: bool = True
     strict_local: bool = False
     timeout_sec: float = 60.0
+    escalate_to: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.mode = str(self.mode or "zoe-auto").strip().lower()
@@ -166,10 +168,16 @@ def resolve_provider_config(
     probe_local: bool = True,
     strict_local: bool = False,
     timeout_sec: float = 60.0,
+    escalate_to: Optional[str] = None,
 ) -> ProviderConfig:
+    from .partition_wrapper import normalize_escalation_target
+
+    resolved_escalate = None if offline_only else normalize_escalation_target(escalate_to)
     env_mode = os.environ.get("ABLATION_AGENT_MODE", "").strip().lower() or None
-    resolved_mode = (mode or env_mode or "zoe-auto").strip().lower()
-    if offline_only and resolved_mode not in {"zoe-auto", "zoe-eliza", "zoe-local"}:
+    resolved_mode = (mode or env_mode or ("zoe-partition" if resolved_escalate else "zoe-auto")).strip().lower()
+    if resolved_mode == "zoe-auto" and resolved_escalate and not offline_only:
+        resolved_mode = "zoe-partition"
+    if offline_only and resolved_mode not in {"zoe-auto", "zoe-partition", "zoe-eliza", "zoe-local"}:
         resolved_mode = "zoe-auto"
 
     # Precedence: explicit model (--model) > ABLATION_LLM_MODEL > provider default
@@ -219,6 +227,7 @@ def resolve_provider_config(
         probe_local=bool(probe_local),
         strict_local=bool(strict_local),
         timeout_sec=float(timeout_sec),
+        escalate_to=resolved_escalate,
     )
 
 
@@ -277,6 +286,31 @@ class AgentProvider:
             result = self._run_zoe_local(safe_prompt, system=system, context=safe_context)
         elif mode == "zoe-auto":
             result = self._run_zoe_auto(safe_prompt, system=system, context=safe_context)
+        elif mode == "zoe-partition":
+            from .partition_wrapper import PartitionConfig, PartitionedAgentWrapper
+
+            p_cfg = PartitionConfig(
+                escalate_to=self.config.escalate_to,
+                escalate_model=self.config.model,
+                escalate_api_key=self.config.api_key,
+                escalate_base_url=(
+                    self.config.base_url
+                    if (self.config.base_url and not _is_loopback_url(self.config.base_url))
+                    else None
+                ),
+                escalate_cli_command=tuple(self.config.cli_command) if self.config.cli_command else None,
+                local_base_url=(
+                    self.config.base_url
+                    if (self.config.base_url and _is_loopback_url(self.config.base_url))
+                    else None
+                ),
+                offline_only=self.config.offline_only,
+                probe_local=self.config.probe_local,
+                timeout_sec=self.config.timeout_sec,
+            )
+            result, _ = PartitionedAgentWrapper(p_cfg, safety_net=self.safety_net).run(
+                safe_prompt, system=system, context=safe_context
+            )
         elif mode == "amazon-ergo":
             result = self._run_amazon(safe_prompt, system=system, context=safe_context, preferred_backend=None)
         elif mode == "bedrock":
@@ -346,9 +380,20 @@ class AgentProvider:
         context: Optional[Mapping[str, Any]] = None,
         stem_decision: Optional[Dict[str, Any]] = None,
     ) -> ProviderResult:
-        raw_url = self.config.base_url or os.environ.get("ABLATION_LOCAL_URL") or DEFAULT_LOCAL_QWEN_URL
-        clean_url = _assert_loopback_url(raw_url)
-        llama_probe = probe_local_qwen(clean_url, timeout_sec=0.6) if self.config.probe_local else {"available": True, "models": []}
+        explicit_local = self.config.base_url or os.environ.get("ABLATION_LOCAL_URL") or os.environ.get("ZOE_QWEN4_URL")
+        qwen4_cand = _assert_loopback_url(os.environ.get("ZOE_QWEN4_URL", "http://127.0.0.1:8088"))
+        qwen4_probe = (
+            probe_local_qwen(qwen4_cand, timeout_sec=0.45)
+            if (self.config.probe_local and not self.config.base_url and not os.environ.get("ABLATION_LOCAL_URL"))
+            else {"available": False, "models": []}
+        )
+        if qwen4_probe.get("available"):
+            clean_url = qwen4_cand
+            llama_probe = qwen4_probe
+        else:
+            raw_url = explicit_local or DEFAULT_LOCAL_QWEN_URL
+            clean_url = _assert_loopback_url(raw_url)
+            llama_probe = probe_local_qwen(clean_url, timeout_sec=0.6) if self.config.probe_local else {"available": True, "models": []}
         ollama_probe = None
 
         use_ollama = False

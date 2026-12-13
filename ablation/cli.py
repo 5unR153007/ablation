@@ -1527,6 +1527,7 @@ def cmd_zoe(args):
         base_url=getattr(args, 'base_url', None),
         cli_command=shlex.split(args.agent_cmd) if getattr(args, 'agent_cmd', None) else None,
         offline_only=offline,
+        escalate_to=getattr(args, 'escalate_to', None),
     )
 
     if not raw_prompt and not binary_arg and not repl:
@@ -2508,7 +2509,7 @@ def main():
     p_zoe.add_argument('prompt', nargs='?', default=None, help='question or triage request (optional)')
     p_zoe.add_argument(
         '--mode',
-        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
+        choices=['zoe-auto', 'zoe-partition', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
         default=None,
         help='execution mode (default: ABLATION_AGENT_MODE or zoe-auto)',
     )
@@ -2517,6 +2518,7 @@ def main():
     p_zoe.add_argument('--model', default=None, help='explicit model override (any model ID accepted)')
     p_zoe.add_argument('--base-url', default=None, help='OpenAI-compatible or local loopback endpoint URL')
     p_zoe.add_argument('--agent-cmd', default=None, help='custom BYO CLI agent command string')
+    p_zoe.add_argument('--escalate-to', choices=['agy', 'antigravity', 'codex', 'claude', 'anthropic', 'openai', 'gemini', 'bedrock', 'amazon-ergo', 'cli', 'handoff'], default=None, help='Operational Metacognition partition target for hard A_tau>=2 cruxes')
     p_zoe.add_argument('--offline', action='store_true', help='force offline zero-cloud-token mode')
     p_zoe.add_argument('--repl', action='store_true', help='Enter interactive line-by-line Zoe session for embedded terminals')
     p_zoe.add_argument('--json', action='store_true', help='emit structured JSON output')
@@ -2527,11 +2529,12 @@ def main():
     p_headless.add_argument('targets', nargs='+', help='one or more binary files to analyze headlessly')
     p_headless.add_argument(
         '--mode',
-        choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
+        choices=['zoe-auto', 'zoe-partition', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
         default='zoe-auto',
         help='Zoe agent backend mode (default: zoe-auto)',
     )
     p_headless.add_argument('--allow-cloud', action='store_true', help='allow configured BYO cloud/Amazon backends')
+    p_headless.add_argument('--escalate-to', choices=['agy', 'antigravity', 'codex', 'claude', 'anthropic', 'openai', 'gemini', 'bedrock', 'amazon-ergo', 'cli', 'handoff'], default=None, help='equation-partitioned paid escalation target for ambiguous functions')
     p_headless.add_argument('--model', default=None, help='explicit model override')
     p_headless.add_argument('--base-url', default=None, help='endpoint override')
     p_headless.add_argument('--prompt', default=None, help='custom batch triage prompt')
@@ -2605,7 +2608,7 @@ def main():
         p_gui.add_argument('target', nargs='?', default=None, help='optional binary file or workspace directory')
         p_gui.add_argument(
             '--mode',
-            choices=['zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
+            choices=['zoe-auto', 'zoe-partition', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
             default='zoe-auto',
             help='embedded Zoe or BYO-agent mode (default: zoe-auto)',
         )

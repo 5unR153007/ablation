@@ -110,6 +110,7 @@ class AgentLoop:
         offline_only:    bool = False,
         cli_command:     Optional[list[str]] = None,
         probe_local:     bool = True,
+        escalate_to:     Optional[str] = None,
     ):
         self._registry      = registry
         self._func_db       = func_db
@@ -127,6 +128,7 @@ class AgentLoop:
         self._offline_only  = offline_only
         self._cli_command   = list(cli_command) if cli_command else None
         self._probe_local   = probe_local
+        self._escalate_to   = escalate_to
         self._safety_net    = ZoeSafetyNet()
         self._last_provider_result = None
         self._last_safety_telemetry = None
@@ -149,6 +151,7 @@ class AgentLoop:
             offline_only = bool(config.get('offline_only', False))
             cli_command = config.get('cli_command')
             probe_local = bool(config.get('probe_local', True))
+            escalate_to = config.get('escalate_to')
         else:
             mode = getattr(config, 'mode', 'zoe-auto')
             model = getattr(config, 'model', None)
@@ -157,6 +160,7 @@ class AgentLoop:
             offline_only = bool(getattr(config, 'offline_only', False))
             cli_command = getattr(config, 'cli_command', None)
             probe_local = bool(getattr(config, 'probe_local', True))
+            escalate_to = getattr(config, 'escalate_to', None)
         return cls(
             registry=registry,
             func_db=func_db,
@@ -167,6 +171,7 @@ class AgentLoop:
             offline_only=kwargs.pop('offline_only', offline_only),
             cli_command=kwargs.pop('cli_command', cli_command),
             probe_local=kwargs.pop('probe_local', probe_local),
+            escalate_to=kwargs.pop('escalate_to', escalate_to),
             **kwargs,
         )
 
@@ -359,6 +364,7 @@ class AgentLoop:
         if self._mode is not None:
             return True, self._mode
         env_mode = os.environ.get('ABLATION_AGENT_MODE', '').strip().lower() or None
+        env_esc = self._escalate_to or os.environ.get('ABLATION_ESCALATE_TO', '').strip().lower() or None
         env_base = os.environ.get('ABLATION_LLM_BASE_URL', '').strip() or None
         env_model = os.environ.get('ABLATION_LLM_MODEL', '').strip() or None
         eff_base = self._base_url or env_base
@@ -367,11 +373,16 @@ class AgentLoop:
         non_claude_model = bool(eff_model and not eff_model.lower().startswith('claude'))
         if env_mode:
             return True, env_mode
+        if env_esc and not self._offline_only:
+            return True, 'zoe-partition'
         if non_anthropic_base or non_claude_model or env_base or env_model:
             if non_anthropic_base or non_claude_model:
                 return True, 'openai'
             return True, 'anthropic'
-        return False, None
+        # Preserve explicit Anthropic API key SDK path; otherwise default universally to Zoe ($0 offline)!
+        if self._use_sdk():
+            return False, None
+        return True, 'zoe-auto'
 
     def _run_analysis(
         self,
@@ -404,6 +415,7 @@ class AgentLoop:
                 cli_command=self._cli_command,
                 offline_only=self._offline_only,
                 probe_local=self._probe_local,
+                escalate_to=self._escalate_to,
             )
             prov_res = AgentProvider(cfg, safety_net=self._safety_net).run(
                 prompt,
@@ -414,7 +426,7 @@ class AgentLoop:
             self._last_safety_telemetry = prov_res.safety_net
             text = prov_res.text
             model = prov_res.model
-            if prov_res.provider in {'zoe-eliza', 'zoe-local'}:
+            if prov_res.provider in {'zoe-eliza', 'zoe-local', 'zoe-partition-cache'}:
                 in_tok = 0
                 out_tok = 0
             else:

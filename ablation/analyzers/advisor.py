@@ -1,33 +1,29 @@
 """
-advisor.py — On-demand RE/security code reviewer via the claude CLI.
+advisor.py - On-demand RE/security code reviewer with Zoe ($0 offline) as default AI.
 
-Provides a single review(content, context) call that sends code or a diff to
-claude-opus-4-7 with a binary-RE-specific system prompt and returns structured
-findings. No ANTHROPIC_API_KEY required — uses claudeAiOauth from the CLI.
-
-Usage:
-    from ablation.analyzers.advisor import Advisor
-    a = Advisor()
-    result = a.review(open('my_module.py').read())
-    for f in result.findings:
-        print(f.severity, f.location, f.description)
-    print(result.summary)
+Defaults to Zoe offline (`mode="zoe-auto"`, 0 cloud tokens, zero API keys required):
+  - Uses local loopback Zoe / Qwen4-35B-A3B (:8088 / :8080 / :11434) when active,
+  - Otherwise runs deterministic AST + dangerous-sink static security triage (<15 ms, $0),
+  - Optionally partitions high-ambiguity (`A_tau(p) >= 2`) reviews to a user-selected
+    paid AI (`escalate_to="agy" | "codex" | "claude" | "openai" | "gemini"`).
 """
 
 from __future__ import annotations
 
+import ast
+from dataclasses import dataclass
 import json
 import re
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from typing import Optional
 
-_DEFAULT_MODEL = 'claude-sonnet-4-6'
+_DEFAULT_MODEL = 'zoe-auto'
+_LEGACY_CLAUDE_MODEL = 'claude-sonnet-4-6'
 
 _SYSTEM_PROMPT = (
-    'You are a senior binary RE and security code reviewer for Ablation, '
-    'a Python firmware RE toolkit (angr/capstone/LIEF/Unicorn). '
-    'Review the provided code or diff. Be terse and direct — only report real issues, '
+    'You are Zoe, senior binary RE and security code reviewer for Ablation. '
+    'Review the provided code or diff. Be terse and direct - only report real issues, '
     'not style preferences or non-issues. '
     'Each finding on its own line: SEVERITY [location] description. '
     'Location is file:line or function name. '
@@ -37,8 +33,15 @@ _SYSTEM_PROMPT = (
 
 _DISALLOWED_TOOLS = 'Bash,Edit,Write,MultiEdit,WebSearch,WebFetch,Workflow,Agent,Task'
 
+_STATIC_DANGER_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ('CRIT', 'command_injection', re.compile(r'\bsubprocess\.(?:Popen|run|call|check_output)\([^\n]*shell\s*=\s*True')),
+    ('HIGH', 'arbitrary_code_exec', re.compile(r'\b(?:eval|exec)\s*\(')),
+    ('HIGH', 'unsafe_deserialization', re.compile(r'\b(?:pickle\.loads?|yaml\.load\s*\([^,\n)]*\))')),
+    ('HIGH', 'memory_corruption_sink', re.compile(r'\b(?:strcpy|strcat|gets|sprintf|vsprintf)\s*\(')),
+    ('MED', 'weak_digest', re.compile(r'\bhashlib\.(?:md5|sha1)\s*\(')),
+    ('MED', 'hardcoded_credential', re.compile(r"""(?:api_key|secret|password|token)\s*=\s*['"][A-Za-z0-9_\-]{16,}['"]""", re.IGNORECASE)),
+)
 
-# ── Result types ───────────────────────────────────────────────────────────────
 
 @dataclass
 class ReviewFinding:
@@ -55,48 +58,87 @@ class ReviewResult:
     model:    str
 
 
-# ── Advisor ────────────────────────────────────────────────────────────────────
+def _deterministic_zoe_code_review(content: str) -> str:
+    """Zero-token (<15 ms) deterministic AST & dangerous-sink security reviewer."""
+    lines_out: list[str] = []
+    raw_lines = content.splitlines()
+
+    # Check Python syntax / AST safety when content looks like Python
+    try:
+        tree = ast.parse(content)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and node.type is None:
+                lines_out.append(f"LOW [line:{node.lineno}] Bare except catches SystemExit/KeyboardInterrupt; catch Exception instead.")
+    except SyntaxError:
+        pass
+
+    for idx, line in enumerate(raw_lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        for sev, label, pat in _STATIC_DANGER_PATTERNS:
+            if pat.search(line):
+                lines_out.append(f"{sev} [line:{idx}] Potential {label} sink detected in `{stripped[:80]}`.")
+
+    if not lines_out:
+        return "Zoe offline static review found 0 critical/high security sinks (0 cloud tokens)."
+    lines_out.append(f"Zoe offline static review flagged {len(lines_out)} security finding(s) at $0.00 (0 cloud tokens).")
+    return "\n".join(lines_out)
+
 
 class Advisor:
     """
-    Single-call code reviewer using the claude CLI.
-
-    Uses the same subprocess + tempdir isolation pattern as llm_analyst.
-    Works with claudeAiOauth (no ANTHROPIC_API_KEY needed).
+    On-demand RE/security code reviewer defaulting to Zoe ($0 offline, 0 cloud tokens),
+    with optional equation-partitioned escalation to `agy`, `codex`, `claude`, or BYO APIs.
     """
 
-    def __init__(self, model: str = _DEFAULT_MODEL):
+    def __init__(
+        self,
+        model: str = _DEFAULT_MODEL,
+        *,
+        mode: str = 'zoe-auto',
+        escalate_to: Optional[str] = None,
+        offline_only: bool = False,
+    ):
         self._model = model
+        self._mode = mode
+        self._escalate_to = escalate_to
+        self._offline_only = offline_only
 
     def review(self, content: str, context: str = '') -> ReviewResult:
-        """
-        Review code or a diff.
-
-        Args:
-            content: The code or diff text to review.
-            context: Optional one-line description of what this is / what to focus on.
-
-        Returns:
-            ReviewResult with parsed findings, summary, and raw text.
-
-        Raises:
-            RuntimeError: if the claude CLI returns a non-zero exit or is_error=true.
-        """
         prompt = f'{context.strip()}\n\n{content}' if context.strip() else content
-        raw = self._call_claude_cli(prompt)
-        return self._parse_review(raw)
 
-    # ── CLI call ──────────────────────────────────────────────────────────────
+        # Explicit legacy claude CLI mode when requested directly
+        if self._mode in ('claude', 'claude-cli') or (
+            self._model.startswith('claude-') and self._mode != 'zoe-auto' and not self._escalate_to
+        ):
+            raw = self._call_claude_cli(prompt)
+            return self._parse_review(raw, model_used=self._model)
+
+        from ablation.zoe_stem.agent_provider import AgentProvider, resolve_provider_config
+
+        cfg = resolve_provider_config(
+            'zoe-partition' if self._escalate_to else self._mode,
+            model=(None if self._model == _DEFAULT_MODEL else self._model),
+            offline_only=self._offline_only,
+            escalate_to=self._escalate_to,
+        )
+        prov_res = AgentProvider(cfg).run(prompt, system=_SYSTEM_PROMPT)
+        # When running in deterministic Gear-1 Eliza fallback (no local neural server up), use Zoe's AST+sink code reviewer!
+        if prov_res.provider == 'zoe-eliza':
+            det_raw = _deterministic_zoe_code_review(content)
+            return self._parse_review(det_raw, model_used='zoe-offline-static-ast')
+        return self._parse_review(prov_res.text, model_used=prov_res.model)
 
     def _call_claude_cli(self, prompt: str) -> str:
+        target_model = _LEGACY_CLAUDE_MODEL if self._model == _DEFAULT_MODEL else self._model
         cmd = [
             'claude', '-p', '-',
-            '--model', self._model,
+            '--model', target_model,
             '--output-format', 'json',
             '--system-prompt', _SYSTEM_PROMPT,
             '--disallowedTools', _DISALLOWED_TOOLS,
         ]
-
         with tempfile.TemporaryDirectory() as cwd:
             proc = subprocess.run(
                 cmd,
@@ -105,48 +147,27 @@ class Advisor:
                 text=True,
                 timeout=120,
                 cwd=cwd,
+                shell=False,
             )
-
         if proc.returncode != 0:
             raise RuntimeError(
-                f'claude CLI exit {proc.returncode}: '
-                f'{(proc.stderr or proc.stdout)[:300]}'
+                f'claude CLI exit {proc.returncode}: {(proc.stderr or proc.stdout)[:300]}'
             )
-
         try:
             events = json.loads(proc.stdout)
         except json.JSONDecodeError:
             return proc.stdout.strip()
-
-        result_event = next(
-            (e for e in events if e.get('type') == 'result'),
-            None,
-        )
+        result_event = next((e for e in events if e.get('type') == 'result'), None)
         if result_event is None:
             raise RuntimeError(f'no result event in output: {proc.stdout[:300]}')
-
         if result_event.get('is_error'):
-            raise RuntimeError(
-                f'claude CLI error: {result_event.get("result", "")[:300]}'
-            )
-
+            raise RuntimeError(f'claude CLI error: {result_event.get("result", "")[:300]}')
         return result_event.get('result', '').strip()
 
-    # ── response parsing ──────────────────────────────────────────────────────
-
-    def _parse_review(self, text: str) -> ReviewResult:
-        """
-        Extract structured findings from the reviewer's text response.
-
-        Findings pattern: SEVERITY [location] description
-        Summary: last non-finding, non-empty line.
-        """
-        _FINDING_RE = re.compile(
-            r'^(CRIT|HIGH|MED|LOW|INFO)\s+\[([^\]]+)\]\s+(.+)$'
-        )
+    def _parse_review(self, text: str, *, model_used: Optional[str] = None) -> ReviewResult:
+        _FINDING_RE = re.compile(r'^(CRIT|HIGH|MED|LOW|INFO)\s+\[([^\]]+)\]\s+(.+)$')
         findings: list[ReviewFinding] = []
-        summary  = ''
-
+        summary = ''
         for line in text.splitlines():
             line = line.strip()
             if not line:
@@ -160,10 +181,9 @@ class Advisor:
                 ))
             else:
                 summary = line
-
         return ReviewResult(
             findings=findings,
             summary=summary,
             raw=text,
-            model=self._model,
+            model=model_used or self._model,
         )

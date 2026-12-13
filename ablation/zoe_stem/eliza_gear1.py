@@ -450,7 +450,8 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
 
     Confidence is strictly capped at <= 0.72 and cloud_tokens_used is always 0.
     """
-    func_addr = int(context.get("func_addr", 0) or 0)
+    _raw_fa = context.get("func_addr", 0) or 0
+    func_addr = int(_raw_fa, 0) if isinstance(_raw_fa, str) else int(_raw_fa)
     task = str(context.get("task") or "name_function")
     strings = _flatten_strings(context.get("strings"))
     imports = _flatten_imports(context.get("imports"), context.get("callees"))

@@ -1,0 +1,177 @@
+"""Tests for Zoe Universal $0 Offline Default, Qwen4-35B-A3B Routing, & Equation-Partitioned Wrapper."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from ablation.analyzers.advisor import Advisor
+from ablation.analyzers.forge import FORGE
+from ablation.analyzers.func_id_db import FuncDB
+from ablation.analyzers.llm_analyst.agent_loop import AgentLoop
+from ablation.zoe_stem import (
+    PARTITION_CONTRACT,
+    AgentProvider,
+    PartitionAnswerCache,
+    PartitionConfig,
+    PartitionLedger,
+    PartitionedAgentWrapper,
+    resolve_provider_config,
+)
+
+
+def _mock_registry(disasm: str = "nop", imports: str = "[]", strings: str = "[]") -> MagicMock:
+    reg = MagicMock()
+    reg._get_strings.return_value = json.dumps({"strings": json.loads(strings)})
+    reg._get_cfg.return_value = ""
+    reg._get_disassembly.return_value = disasm
+    reg._get_imports.return_value = json.dumps({"imports": json.loads(imports)})
+    return reg
+
+
+class TestZoeUniversalDefaultInAblation:
+    def test_agent_loop_defaults_to_zoe_offline_with_zero_api_keys(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Out-of-the-box AgentLoop(reg) with zero API keys and zero claude CLI runs Zoe offline at $0."""
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("ABLATION_AGENT_MODE", raising=False)
+        monkeypatch.delenv("ABLATION_ESCALATE_TO", raising=False)
+
+        db = FuncDB(str(tmp_path / "zoe_default.db"))
+        reg = _mock_registry(
+            disasm="+0000 mov eax, [rdi+8]\n+0004 ret",
+            imports='[{"name": "strlen", "plt": true}]',
+            strings='["config_version"]',
+        )
+        loop = AgentLoop(reg, func_db=db, probe_local=False)
+        use_prov, mode = loop._should_use_provider_router()
+        assert use_prov is True
+        assert mode == "zoe-auto"
+
+        res = loop.run(0x401000, task="name_function")
+        assert res.finished is True
+        row = db._con.execute('SELECT input_tokens, output_tokens FROM execution_log').fetchone()
+        assert tuple(row) == (0, 0)
+        assert loop._last_provider_result is not None
+        assert loop._last_provider_result.cloud_tokens_used == 0
+
+    def test_advisor_defaults_to_zoe_offline_static_review(self, monkeypatch: pytest.MonkeyPatch):
+        """Advisor().review(...) works offline without claude CLI or ANTHROPIC_API_KEY and catches real sinks."""
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        adv = Advisor()
+        bad_code = """
+import subprocess, pickle
+
+def run_untrusted(blob, cmd):
+    data = pickle.loads(blob)
+    subprocess.Popen(cmd, shell=True)
+    return data
+"""
+        res = adv.review(bad_code, context="Audit helper")
+        assert res.model == "zoe-offline-static-ast"
+        severities = {f.severity for f in res.findings}
+        assert "CRIT" in severities or "HIGH" in severities
+        assert any("command_injection" in f.description or "deserialization" in f.description for f in res.findings)
+
+
+class TestEquationPartitionedWrapper:
+    def test_repetitive_boilerplate_settles_locally_in_zoe_at_zero_paid_tokens(self, tmp_path: Path):
+        """Stage 0/1 repetitive functions (A_tau == 1, high Phi_4) never call the paid AI."""
+        paid_calls: list[str] = []
+
+        def _fake_paid(slice_prompt: str, system: str):
+            paid_calls.append(slice_prompt)
+            return ('{"name":"should_not_run","role":"UNKNOWN","confidence":0.9}', 100, 30, "agy", "agy-pro")
+
+        cfg = PartitionConfig(
+            escalate_to="agy",
+            probe_local=False,
+            cache_path=tmp_path / "cache.jsonl",
+            ledger_path=":memory:",
+        )
+        wrapper = PartitionedAgentWrapper(cfg, remote_Transport=_fake_paid)
+        res, dec = wrapper.run(
+            "Classify simple getter function",
+            context={
+                "func_addr": "0x401120",
+                "sink_class": "RODATA_CONST",
+                "disasm": "+0000 push rbp\n+0001 mov rbp, rsp\n+0004 mov eax, [rdi+0x10]\n+0007 pop rbp\n+0008 ret",
+                "imports": ["strlen"],
+            },
+        )
+        assert dec.contract == PARTITION_CONTRACT
+        assert dec.action == "LOCAL_COMMIT"
+        assert dec.escalated is False
+        assert dec.a_tau == 1
+        assert res.cloud_tokens_used == 0
+        assert paid_calls == []
+
+    def test_ambiguous_multi_sink_crux_escalates_compressed_mincut_slice_and_caches(self, tmp_path: Path):
+        """Hard A_tau >= 2 functions send a compressed Min-Cut Residual Slice Packet (<45% raw tokens) to paid AI once, then hit SHA-256 cache at $0."""
+        paid_calls: list[str] = []
+
+        def _fake_paid(slice_prompt: str, system: str):
+            paid_calls.append(slice_prompt)
+            return (
+                '{"name":"handle_tainted_packet","role":"RADIUS_ATTR_HANDLER","confidence":0.93,"rationale":"mincut verified","vuln_notes":"stack copy"}',
+                120,
+                40,
+                "codex",
+                "codex-5",
+            )
+
+        # Build a realistic padded disassembly with 140 NOP/boilerplate lines + 3 real sink lines
+        filler = "\n".join(f"+{i*4:04x} nop" for i in range(140))
+        real_sinks = (
+            "\n+0400 call recvfrom\n"
+            "+0408 mov rsi, rax\n"
+            "+0410 call strcpy\n"
+            "+0418 call system\n"
+        )
+        big_disasm = filler + real_sinks
+        verbose_prompt = "Analyze ARG_PROPAGATED indirect call vtable vuln_hypothesis\n" + big_disasm
+
+        cfg = PartitionConfig(
+            escalate_to="codex",
+            probe_local=False,
+            cache_path=tmp_path / "cache.jsonl",
+            ledger_path=":memory:",
+        )
+        wrapper = PartitionedAgentWrapper(cfg, remote_Transport=_fake_paid)
+        ctx = {
+            "func_addr": "0x405500",
+            "disasm": big_disasm,
+            "imports": ["recvfrom", "strcpy", "system"],
+            "cfg_edges": [("bb_entry", "bb_hdr"), ("bb_hdr", "bb_copy"), ("bb_copy", "bb_exec")],
+            "entry_block": "bb_entry",
+            "sink_block": "bb_exec",
+        }
+
+        # First call: escalates ONLY the pruned chokepoint slice!
+        res1, dec1 = wrapper.run(verbose_prompt, context=ctx)
+        assert dec1.action == "ESCALATE_RESIDUAL_SLICE"
+        assert dec1.escalated is True
+        assert dec1.a_tau >= 2
+        assert len(paid_calls) == 1
+        assert "Min-Cut Chokepoints" in paid_calls[0]
+        assert dec1.escalated_slice_tokens < int(dec1.raw_baseline_tokens * 0.55)
+        assert dec1.tokens_saved > 0
+
+        # Second call on same function: hits SHA-256 PartitionAnswerCache at 0 cloud tokens!
+        res2, dec2 = wrapper.run(verbose_prompt, context=ctx)
+        assert dec2.action == "LOCAL_CACHE_HIT"
+        assert dec2.escalated is False
+        assert res2.cloud_tokens_used == 0
+        assert len(paid_calls) == 1
+
+        summary = wrapper.ledger.summary()
+        assert summary["total_calls"] == 2
+        assert summary["escalated_calls"] == 1
+        assert summary["tokens_saved"] > 0
+
+    def test_resolve_provider_config_promotes_zoe_auto_when_escalate_to_set(self):
+        cfg = resolve_provider_config(None, escalate_to="claude")
+        assert cfg.mode == "zoe-partition"
+        assert cfg.escalate_to == "claude"

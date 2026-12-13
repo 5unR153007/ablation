@@ -90,6 +90,17 @@ from .router import (
     probe_local_qwen,
     route_stem,
 )
+from .partition_wrapper import (
+    PARTITION_CONTRACT,
+    PartitionAnswerCache,
+    PartitionConfig,
+    PartitionDecision,
+    PartitionLedger,
+    PartitionedAgentWrapper,
+    VALID_ESCALATION_TARGETS,
+    build_residual_slice_packet,
+    normalize_escalation_target,
+)
 from .safety_net import (
     BYO_RISK_NOTICE,
     SAFETY_BACKGROUND,
@@ -102,6 +113,15 @@ from .safety_net import (
 )
 
 __all__ = [
+    "PARTITION_CONTRACT",
+    "PartitionAnswerCache",
+    "PartitionConfig",
+    "PartitionDecision",
+    "PartitionLedger",
+    "PartitionedAgentWrapper",
+    "VALID_ESCALATION_TARGETS",
+    "build_residual_slice_packet",
+    "normalize_escalation_target",
     "ALLOWED_LOOPBACK_HOSTS",
     "AccessibleBreadth",
     "AgentProvider",

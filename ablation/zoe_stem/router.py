@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
 import re
 from typing import Any, Dict, Mapping, Sequence, Tuple
 from urllib import error as urlerror, request as urlrequest
@@ -37,6 +38,8 @@ from .metacognition import (
 
 STEM_LAYERING_CONTRACT = "zoe-stem-layering/v1"
 DEFAULT_LOCAL_QWEN_URL = "http://127.0.0.1:8080"
+DEFAULT_QWEN4_URL = "http://127.0.0.1:8088"
+DEFAULT_QWEN4_MODEL = "Qwen/Qwen4-35B-A3B"
 DEFAULT_ELIZA_STUDIO_URL = "http://127.0.0.1:8765"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_QWEN_MODEL = "qwen2.5-3b-instruct"
@@ -310,7 +313,10 @@ def probe_local_endpoints(
         "reason": studio_raw.get("reason"),
     }
 
+    qwen4_url = os.environ.get("ZOE_QWEN4_URL", DEFAULT_QWEN4_URL).strip() or DEFAULT_QWEN4_URL
+    qwen4 = probe_local_qwen(qwen4_url, timeout_sec=timeout_sec)
     endpoints = {
+        "qwen4_mtp": qwen4,
         "llama_server": llama,
         "ollama": ollama,
         "eliza_studio": eliza_studio,
