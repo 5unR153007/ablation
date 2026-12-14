@@ -58,8 +58,10 @@ class TestZoeUniversalDefaultInAblation:
         assert loop._last_provider_result.cloud_tokens_used == 0
 
     def test_advisor_defaults_to_zoe_offline_static_review(self, monkeypatch: pytest.MonkeyPatch):
-        """Advisor().review(...) works offline without claude CLI or ANTHROPIC_API_KEY and catches real sinks."""
+        """Advisor().review(...) works offline without claude CLI, ANTHROPIC_API_KEY, or live LLM servers and catches real sinks."""
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("ABLATION_LOCAL_URL", "http://127.0.0.1:59998")
+        monkeypatch.setenv("ABLATION_OLLAMA_URL", "http://127.0.0.1:59997")
         adv = Advisor()
         bad_code = """
 import subprocess, pickle
@@ -486,3 +488,34 @@ def test_whitebox_logprobs_pigeonhole_exact_a_tau_and_schur_convex_phi4_bounds(t
         extract_whitebox_logprob_metrics(choices_diffuse, tau=0.0)
     with pytest.raises(ValueError):
         extract_whitebox_logprob_metrics(choices_diffuse, tau=True)  # type: ignore[arg-type]
+
+
+def test_metacognition_layer_cake_pigeonhole_and_brier_primitives() -> None:
+    """Verify exact sorted-knot layer-cake, pigeonhole_top_k_exact, Schur-convex Phi_4, and 1-Lipschitz D_K."""
+    from ablation.zoe_stem import (
+        normalized_brier_divergence_bounds,
+        pigeonhole_top_k_exact,
+        sorted_knot_layer_cake,
+        top_k_accessible_volume_bounds,
+        topk_tail_safe_phi4_bounds,
+    )
+
+    assert pigeonhole_top_k_exact(16, 0.16) is True
+    assert pigeonhole_top_k_exact(5, 0.16) is False
+
+    head_16 = [0.60] + [0.01] * 15  # sum=0.75, p_tail=0.25 > 0.16
+    ab = top_k_accessible_volume_bounds(head_16, tau=0.16)
+    assert ab["a_min"] == 1 and ab["a_max"] == 1 and ab["pigeonhole_exact"] is True
+
+    pb = topk_tail_safe_phi4_bounds(head_16, vocab_size=248_320)
+    assert pb["phi4_lower"] <= pb["phi4_upper"] < 0.6001
+
+    simplex = [0.55, 0.25, 0.12, 0.08]
+    assert abs(sorted_knot_layer_cake(simplex, lambda t: t ** 4) - sum(p ** 4 for p in simplex)) < 1e-12
+
+    ref_16 = [1.0] + [0.0] * 15
+    dk_b = normalized_brier_divergence_bounds(head_16, ref_16, vocab_size=248_320)
+    assert dk_b["ref_supported_on_topk"] is True
+    assert dk_b["lipschitz_l1_constant"] == 1.0
+    assert dk_b["dk_lower"] <= dk_b["dk_upper"]
+

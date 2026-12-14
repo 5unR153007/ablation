@@ -168,6 +168,8 @@ class PartitionDecision:
     savings_ratio: float
     rationale: str
     handoff_packet: Optional[str] = None
+    total_billed_tokens: int = 0
+    whitebox_sensor: Optional[Dict[str, Any]] = None
 
     @property
     def reason(self) -> str:
@@ -711,6 +713,8 @@ class PartitionedAgentWrapper:
                     f"Settled locally in Zoe at $0.00: A_tau={a_tau} (==1), "
                     f"Phi_4={phi4:.3f} (>={self.config.phi4_min:.2f}), D_K={div_dk:.3f}."
                 ),
+                total_billed_tokens=0,
+                whitebox_sensor=wb_lp,
             )
             self.ledger.record(dec, cloud_tokens_used=0)
             local_res.stem_decision = dec.to_dict()
@@ -760,6 +764,8 @@ class PartitionedAgentWrapper:
                     f"and prepared {slice_tokens}-token Residual Slice Packet."
                 ),
                 handoff_packet=scrubbed_slice,
+                total_billed_tokens=0,
+                whitebox_sensor=wb_lp,
             )
             self.ledger.record(dec, cloud_tokens_used=0)
             local_res.stem_decision = dec.to_dict()
@@ -833,9 +839,12 @@ class PartitionedAgentWrapper:
                 tokens_saved=saved,
                 savings_ratio=ratio,
                 rationale=(
-                    f"Escalated surgical {slice_tokens}-token slice (vs {raw_baseline_tokens} raw input tokens) "
+                    f"Escalated surgical {slice_tokens}-token slice (vs {raw_baseline_tokens} raw input tokens; "
+                    f"{cloud_used} total billed tokens including output) "
                     f"to {target} because A_tau={a_tau}, Phi_4={phi4:.3f}, D_K={div_dk:.3f}."
                 ),
+                total_billed_tokens=cloud_used,
+                whitebox_sensor=wb_lp,
             )
             self.cache.store(cache_key, text=rem_text, provider=rem_prov, model=rem_model)
             self.ledger.record(dec, cloud_tokens_used=cloud_used)
@@ -875,6 +884,8 @@ class PartitionedAgentWrapper:
                 savings_ratio=1.0,
                 rationale=f"Target {target} unavailable ({exc}); returned Zoe $0 local draft + Residual Slice Packet.",
                 handoff_packet=scrubbed_slice,
+                total_billed_tokens=0,
+                whitebox_sensor=wb_lp,
             )
             self.ledger.record(dec, cloud_tokens_used=0)
             local_res.fallback_applied = True

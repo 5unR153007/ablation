@@ -328,25 +328,239 @@ def kloster_breadth(probabilities: Sequence[float] | Mapping[str, float], tau: f
     return sum(1 for p in vals if float(p) >= float(tau))
 
 
+def sorted_knot_layer_cake(
+    probabilities: Sequence[float] | Mapping[str, float],
+    phi: Callable[[float], float],
+) -> float:
+    """Exact sorted-knot Lebesgue layer-cake quadrature for K_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau).
+
+    Requires phi(0) = 0 (with phi absolutely continuous on (0, 1]).
+    Equals sum_i phi(p_i) with zero Riemann discretization residual.
+    """
+    vals = [float(x) for x in (probabilities.values() if isinstance(probabilities, Mapping) else probabilities)]
+    positives = sorted(p for p in vals if p > 0.0)
+    if not positives:
+        return 0.0
+    knots = sorted(set(positives))
+    total = 0.0
+    prev_u = 0.0
+    idx = 0
+    n = len(positives)
+    for u in knots:
+        while idx < n and positives[idx] < u:
+            idx += 1
+        a_interval = n - idx  # strict A_tau(p) on open interval (prev_u, u)
+        total += a_interval * (float(phi(u)) - float(phi(prev_u)))
+        prev_u = u
+    return float(total)
+
+
+def pigeonhole_top_k_exact(k: int, tau: float) -> bool:
+    """True when Pigeonhole guarantees zero hidden tail token can exceed tau.
+
+    For sorted top-K probabilities on the simplex, 1 >= sum_{i=1}^K p_i >= K * p_K,
+    so every hidden tail coordinate satisfies p_j <= p_K <= 1/K <= tau whenever tau >= 1/K.
+    At K = 16 and tau = 0.16, p_17 <= p_16 <= 1/16 = 0.0625 < 0.16 unconditionally.
+    """
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        return False
+    t = probability(tau, "tau")
+    if t <= 0.0:
+        return False
+    return t >= (1.0 / float(k)) - 1e-15
+
+
+def top_k_accessible_volume_bounds(
+    top_k_probs: Sequence[float],
+    tau: float,
+) -> Dict[str, Any]:
+    """Exact strict superlevel-set bounds [a_min, a_max] for A_tau(p) from truncated top-K logprobs.
+
+    Strict definition: A_tau(p) = |{i : p_i > tau}| = sum_i 1[p_i > tau].
+    A_tau(p) is an integer step functional (not Lipschitz, not Schur-convex); its exactness
+    from top-K alone holds unconditionally by Pigeonhole whenever tau >= 1/K, or whenever
+    min(p_K, p_tail) <= tau.
+    """
+    t = probability(tau, "tau")
+    vals = sorted((max(0.0, float(x)) for x in top_k_probs), reverse=True)
+    k = len(vals)
+    if k == 0:
+        cap = int(math.ceil((1.0 - 4.5e-16) / t)) - 1 if t > 0.0 else 0
+        return {
+            "a_min": 0,
+            "a_max": max(0, cap),
+            "p_tail": 1.0,
+            "p_k": 0.0,
+            "k": 0,
+            "tau": t,
+            "pigeonhole_exact": False,
+            "exact": False,
+        }
+    head_sum = math.fsum(vals)
+    if head_sum > 1.0 + 1e-12:
+        vals = [x / head_sum for x in vals]
+        head_sum = 1.0
+    p_tail = max(0.0, 1.0 - head_sum)
+    p_k = vals[-1]
+    a_min = sum(1 for x in vals if x > t)
+    pg_exact = pigeonhole_top_k_exact(k, t)
+    upper_each = min(p_k, p_tail)
+    if pg_exact or upper_each <= t or t <= 0.0:
+        a_max = a_min
+    else:
+        extra = int(math.ceil(p_tail / max(t, 1e-12))) - 1
+        while extra > 0 and extra * t >= p_tail:
+            extra -= 1
+        a_max = a_min + max(0, extra)
+    return {
+        "a_min": a_min,
+        "a_max": a_max,
+        "p_tail": round(p_tail, 10),
+        "p_k": round(p_k, 10),
+        "k": k,
+        "tau": t,
+        "pigeonhole_exact": pg_exact,
+        "exact": a_min == a_max,
+    }
+
+
+def topk_tail_safe_phi4_bounds(
+    top_k_probs: Sequence[float],
+    *,
+    vocab_size: int = 248_320,
+    order_k: int = 4,
+) -> Dict[str, float]:
+    """Exact Schur-convex closed-form [lower, upper] bounds on ||p||_q from truncated top-K probabilities.
+
+    For order_k = 4, Phi_4(p) = ||p||_4 = (K_{t^4}(p))^(1/4) is 1-Lipschitz in l_1 and strictly
+    Schur-convex. Residual tail mass p_tail = max(0, 1 - sum(top-K)) over unseen coordinates
+    capped at c = min(p_K, p_tail) is minimized by uniform spread across (vocab_size - K) tokens
+    and maximized by greedy packing of slots of height c.
+    """
+    if isinstance(order_k, bool) or not isinstance(order_k, int) or order_k < 2:
+        raise ValueError("order_k must be an integer >= 2")
+    vals = sorted((max(0.0, float(x)) for x in top_k_probs), reverse=True)
+    if not vals:
+        raise ValueError("top_k_probs must be non-empty")
+    head_sum = math.fsum(vals)
+    if head_sum > 1.0 + 1e-12:
+        vals = [x / head_sum for x in vals]
+        head_sum = 1.0
+    p_tail = max(0.0, 1.0 - head_sum)
+    p_k = vals[-1]
+    sk = math.fsum(x ** order_k for x in vals)
+    rem_n = max(1, int(vocab_size) - len(vals))
+    min_tail = (p_tail ** order_k) / float(rem_n ** (order_k - 1)) if p_tail > 0.0 else 0.0
+    cap = min(p_k, p_tail)
+    if cap <= 1e-15 or p_tail <= 1e-15:
+        max_tail = 0.0
+    else:
+        slots = int(math.floor(p_tail / cap))
+        rem = max(0.0, p_tail - slots * cap)
+        max_tail = slots * (cap ** order_k) + (rem ** order_k)
+    inv_k = 1.0 / float(order_k)
+    lo = (sk + min_tail) ** inv_k
+    hi = (sk + max_tail) ** inv_k
+    return {
+        "phi4_lower": lo,
+        "phi4_upper": hi,
+        "bound_width": max(0.0, hi - lo),
+        "p_tail": p_tail,
+        "p_k": p_k,
+        "vocab_size": float(vocab_size),
+    }
+
+
+def normalized_brier_divergence_bounds(
+    top_k_probs: Sequence[float],
+    reference_probs: Sequence[float],
+    *,
+    vocab_size: int = 248_320,
+) -> Dict[str, Any]:
+    """1-Lipschitz (in l_1) normalized Brier divergence D_K(p, r) = 0.5 * ||p - r||_2^2 with top-K tail bounds.
+
+    When the static reference r is supported inside the observed top-K indices (r_j = 0 for all
+    j > K), the hidden tail term reduces to 0.5 * sum_{j>K} p_j^2, which is strictly Schur-convex
+    and admits exact closed-form [dk_lower, dk_upper] bounds via majorization over p_tail capped at
+    min(p_K, p_tail).
+    """
+    p_head = [max(0.0, float(x)) for x in top_k_probs]
+    r_head = [max(0.0, float(x)) for x in reference_probs]
+    if not p_head:
+        raise ValueError("top_k_probs must be non-empty")
+    if len(r_head) != len(p_head):
+        raise ValueError("reference_probs must align with top_k_probs length")
+    p_sum = math.fsum(p_head)
+    if p_sum > 1.0 + 1e-12:
+        p_head = [x / p_sum for x in p_head]
+        p_sum = 1.0
+    p_tail = max(0.0, 1.0 - p_sum)
+    r_sum = math.fsum(r_head)
+    ref_tail = max(0.0, 1.0 - r_sum)
+    ref_supported_on_topk = ref_tail <= 1e-9
+
+    head_sq = math.fsum((p - r) ** 2 for p, r in zip(p_head, r_head))
+    p_k = min(p_head)
+    rem_n = max(1, int(vocab_size) - len(p_head))
+
+    min_p_tail_sq = (p_tail ** 2) / float(rem_n) if p_tail > 0.0 else 0.0
+    cap = min(p_k, p_tail)
+    if cap <= 1e-15 or p_tail <= 1e-15:
+        max_p_tail_sq = 0.0
+    else:
+        slots = int(math.floor(p_tail / cap))
+        rem = max(0.0, p_tail - slots * cap)
+        max_p_tail_sq = slots * (cap ** 2) + (rem ** 2)
+
+    if ref_supported_on_topk:
+        dk_lo = 0.5 * (head_sq + min_p_tail_sq)
+        dk_hi = 0.5 * (head_sq + max_p_tail_sq)
+    else:
+        # General tail bound when r also places mass outside top-K: ||p_tail - r_tail||_2^2 in
+        # [max(0, ||p_tail||_2 - ||r_tail||_2)^2, ||p_tail||_2^2 + ||r_tail||_2^2]
+        # using max ||r_tail||_2 <= ref_tail.
+        dk_lo = 0.5 * head_sq
+        dk_hi = 0.5 * (head_sq + max_p_tail_sq + (ref_tail ** 2))
+    return {
+        "dk_lower": round(dk_lo, 8),
+        "dk_upper": round(dk_hi, 8),
+        "bound_width": round(max(0.0, dk_hi - dk_lo), 8),
+        "p_tail": round(p_tail, 10),
+        "ref_tail": round(ref_tail, 10),
+        "ref_supported_on_topk": ref_supported_on_topk,
+        "lipschitz_l1_constant": 1.0,
+    }
+
+
 def k_phi_integral(
     probabilities: Sequence[float] | Mapping[str, float],
     phi_prime: Callable[[float], float] | None = None,
     *,
+    phi: Callable[[float], float] | None = None,
     steps: int = 200,
 ) -> float:
-    """Approximate K_phi(p) = integral_0^1 phi'(tau) * A_tau(p) d(tau) via midpoint quadrature."""
-    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
-        raise ValueError("steps must be a positive integer")
+    """Compute K_phi(p) = int_0^1 phi'(tau) * A_tau(p) d(tau).
+
+    Uses exact zero-residual sorted-knot Lebesgue layer-cake quadrature whenever a
+    primitive phi (with phi(0) = 0) is provided or phi_prime is None (uniform phi(t) = t).
+    Falls back to midpoint quadrature only when a custom derivative phi_prime is passed
+    without its antiderivative phi.
+    """
     vals = [float(x) for x in (probabilities.values() if isinstance(probabilities, Mapping) else probabilities)]
     if not vals:
         return 0.0
-    weight_fn = phi_prime if phi_prime is not None else (lambda _t: 1.0)
+    if phi is not None:
+        return round(sorted_knot_layer_cake(vals, phi), 6)
+    if phi_prime is None:
+        return round(sorted_knot_layer_cake(vals, lambda t: t), 6)
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError("steps must be a positive integer")
     h = 1.0 / steps
     acc = 0.0
     for idx in range(steps):
         tau = (idx + 0.5) * h
-        a_tau = sum(1 for p in vals if p >= tau)
-        acc += float(weight_fn(tau)) * a_tau
+        a_tau = sum(1 for p in vals if p > tau)
+        acc += float(phi_prime(tau)) * a_tau
     return round(acc * h, 6)
 
 
@@ -702,8 +916,13 @@ __all__ = [
     "directive_violation",
     "k_phi_integral",
     "kloster_breadth",
+    "normalized_brier_divergence_bounds",
     "normalize_firewall_text",
     "options_from_probabilities",
     "options_from_scores",
+    "pigeonhole_top_k_exact",
     "probability",
+    "sorted_knot_layer_cake",
+    "top_k_accessible_volume_bounds",
+    "topk_tail_safe_phi4_bounds",
 ]

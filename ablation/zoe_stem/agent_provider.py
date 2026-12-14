@@ -554,7 +554,7 @@ class AgentProvider:
             if not chosen_model:
                 models = llama_probe.get("models") or []
                 chosen_model = str(models[0]) if models else DEFAULT_LOCAL_QWEN_MODEL
-        else:
+        elif not (self.config.base_url and self.config.strict_local):
             ollama_url = _assert_loopback_url(DEFAULT_OLLAMA_URL)
             ollama_probe = _probe_json_endpoint(ollama_url, "/api/tags", timeout_sec=0.6)
             if ollama_probe.get("available"):
@@ -578,6 +578,8 @@ class AgentProvider:
                     fallback_reason=f"{reason} Fell back cleanly to Gear 1 ELIZA.",
                     stem_decision=stem_decision,
                 )
+        else:
+            raise RuntimeError(f"Local loopback LLM unavailable at {clean_url}.")
 
         messages = []
         if system.strip():
@@ -636,7 +638,8 @@ class AgentProvider:
                     with urlrequest.urlopen(req, timeout=self.config.timeout_sec) as resp:
                         payload = json.loads(resp.read().decode("utf-8"))
                 choices = payload.get("choices") or []
-                text = str((((choices[0] or {}).get("message") or {}).get("content")) if choices else "").strip()
+                msg0 = ((choices[0] or {}).get("message") or {}) if choices else {}
+                text = str(msg0.get("content") or msg0.get("reasoning_content") or "").strip()
                 wb_metrics = extract_whitebox_logprob_metrics(choices)
                 if wb_metrics is not None:
                     stem_decision = dict(stem_decision or {})
