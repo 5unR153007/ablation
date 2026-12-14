@@ -1,0 +1,49 @@
+{
+  "merkle_sha384": "9a92e34cb92749bd10e4bec070a338aaaee4c2af38beabe13083a4a6644a3be2c7221c50445a6a9c5892e67d383fc23b",
+  "report": {
+    "live_8088_probe": {
+      "endpoint": "http://127.0.0.1:8088",
+      "live_8088_online": true,
+      "verdict": {
+        "a_tau_max": 1,
+        "a_tau_min": 1,
+        "action": "COMMIT_LOCAL_ZERO_COST",
+        "anchor_token": "SAFE",
+        "commit_local_zero_cost": true,
+        "crux_slice": null,
+        "d_k_max": 4.09942857837388e-05,
+        "d_k_min": 4.097693900130054e-05,
+        "evaluated_token_count": 2,
+        "k_observed": 16,
+        "p_tail": 0.0007900622350056619,
+        "phi4_max": 0.9915379283949919,
+        "phi4_min": 0.9915379283949919,
+        "raw_brier_l2_sq_max": 8.19885715674776e-05,
+        "raw_brier_l2_sq_min": 8.195387800260108e-05,
+        "reason": "COMMIT_LOCAL_ZERO_COST: A_0.16=1 (exact=True), Phi_4_min=0.9915 >= 0.60, D_K_max=0.0000 <= 0.24.",
+        "receipt_sha384": "688e3aadf5cedd15c1a05070f00cac02fddcefaccc6a5d1fe3a7a9e5914dcf5faf43a8f7f18e2e793807d165297d3ce7",
+        "shannon_entropy_nats_max": 0.07642178005819913,
+        "shannon_entropy_nats_min": 0.06927879957171526,
+        "tail_exact_at_tau": true,
+        "tau": 0.16,
+        "top_k_mass": 0.9992099377649943,
+        "vocab_size": 151936
+      }
+    },
+    "math_audit": {
+      "layer_cake_entropy_err": 0.0,
+      "pigeonhole_exact_k16_tau016": true,
+      "sample_commit_dk": [
+        0.0419,
+        0.0419
+      ],
+      "sample_commit_phi4": [
+        0.740054,
+        0.740054
+      ],
+      "sample_receipt_sha384": "3c98f7fca513b2556309b58af6716d727c52f6f889fb06126eaa55f53a679ff20592f3b0aeba78b46e7b4f2159cd8eaf"
+    },
+    "repository": "ablation",
+    "timestamp_utc": "20261214T220452Z"
+  }
+}

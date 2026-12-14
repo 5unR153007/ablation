@@ -911,3 +911,87 @@ __all__ = [
     "estimate_token_count",
     "normalize_escalation_target",
 ]
+
+# --- WHITEBOX_CONTROL_V31 ---
+from typing import Any
+from .whitebox_control import (
+    WhiteBoxGateConfig as _V31GateConfig,
+    WhiteBoxGateVerdict as _V31GateVerdict,
+    edmonds_karp_crux_slice as _v31_edmonds_karp_crux_slice,
+    evaluate_whitebox_gate as _v31_evaluate_gate,
+)
+
+if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrapper, "_v31_whitebox_wired", False):
+    _v31_orig_partition_run = PartitionedAgentWrapper.run
+
+    def _v31_evaluate_whitebox_distribution(
+        self: Any,
+        top_logprobs_or_steps: Any,
+        context: dict[str, Any] | None = None,
+        reference_probs: dict[str, float] | None = None,
+    ) -> _V31GateVerdict:
+        cfg_obj = getattr(self, "config", None)
+        tau = float(getattr(cfg_obj, "tau", 0.16) or 0.16)
+        phi4_th = float(getattr(cfg_obj, "phi4_threshold", 0.60) or 0.60)
+        dk_th = float(getattr(cfg_obj, "d_k_threshold", 0.24) or 0.24)
+        gcfg = _V31GateConfig(tau=tau, phi4_threshold=phi4_th, d_k_threshold=dk_th)
+        return _v31_evaluate_gate(
+            top_logprobs_or_steps,
+            config=gcfg,
+            reference_probs=reference_probs,
+            context=context,
+        )
+
+    def _v31_partition_run(self: Any, prompt: str, context: dict[str, Any] | None = None, *args: Any, **kwargs: Any) -> Any:
+        outcome = _v31_orig_partition_run(self, prompt, context=context, *args, **kwargs)
+        if not isinstance(outcome, tuple) or len(outcome) != 2:
+            return outcome
+        res, dec = outcome
+        stem = dict(getattr(res, "stem_decision", None) or {})
+        existing_gate = stem.get("whitebox_control_gate")
+        if isinstance(existing_gate, dict) and context:
+            # Enrich with Edmonds-Karp CFG slice when gate escalated.
+            if not existing_gate.get("commit_local_zero_cost") and not existing_gate.get("crux_slice"):
+                crux = _v31_edmonds_karp_crux_slice(context)
+                existing_gate = dict(existing_gate)
+                existing_gate["crux_slice"] = {
+                    "entry_block": crux.entry_block,
+                    "sink_block": crux.sink_block,
+                    "max_flow": crux.max_flow,
+                    "min_cut_edges": [list(e) for e in crux.min_cut_edges],
+                    "retained_blocks": list(crux.retained_blocks),
+                    "pruned_blocks": list(crux.pruned_blocks),
+                    "raw_baseline_tokens": crux.raw_baseline_tokens,
+                    "crux_slice_tokens": crux.crux_slice_tokens,
+                    "compression_ratio": crux.compression_ratio,
+                }
+                stem["whitebox_control_gate"] = existing_gate
+                try:
+                    res.stem_decision = stem
+                except AttributeError:
+                    object.__setattr__(res, "stem_decision", stem)
+        elif context and "cfg_edges" in context:
+            crux = _v31_edmonds_karp_crux_slice(context)
+            stem.setdefault(
+                "edmonds_karp_crux_v31",
+                {
+                    "entry_block": crux.entry_block,
+                    "sink_block": crux.sink_block,
+                    "max_flow": crux.max_flow,
+                    "min_cut_edges": [list(e) for e in crux.min_cut_edges],
+                    "retained_blocks": list(crux.retained_blocks),
+                    "pruned_blocks": list(crux.pruned_blocks),
+                    "raw_baseline_tokens": crux.raw_baseline_tokens,
+                    "crux_slice_tokens": crux.crux_slice_tokens,
+                    "compression_ratio": crux.compression_ratio,
+                },
+            )
+            try:
+                res.stem_decision = stem
+            except AttributeError:
+                object.__setattr__(res, "stem_decision", stem)
+        return (res, dec)
+
+    PartitionedAgentWrapper.evaluate_whitebox_distribution = _v31_evaluate_whitebox_distribution  # type: ignore[attr-defined]
+    PartitionedAgentWrapper.run = _v31_partition_run  # type: ignore[method-assign]
+    PartitionedAgentWrapper._v31_whitebox_wired = True  # type: ignore[attr-defined]

@@ -999,3 +999,137 @@ __all__ = [
     "execute_provider",
     "resolve_provider_config",
 ]
+
+# --- WHITEBOX_CONTROL_V31 ---
+from typing import Any
+import io as _v31_io
+import json as _v31_json
+import threading as _v31_threading
+import urllib.request as _v31_urllib_request
+from .whitebox_control import evaluate_whitebox_gate as _v31_evaluate_whitebox_gate
+
+_V31_TLS = _v31_threading.local()
+
+
+class _V31BufferedHTTPResponse:
+    """Replayable wrapper preserving HTTPResponse methods after logprobs inspection."""
+
+    def __init__(self, raw_bytes: bytes, headers: Any, status: int, url: str) -> None:
+        self._raw = raw_bytes
+        self._buf = _v31_io.BytesIO(raw_bytes)
+        self.headers = headers
+        self.status = status
+        self.code = status
+        self.url = url
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._buf.read() if amt is None else self._buf.read(amt)
+
+    def info(self) -> Any:
+        return self.headers
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def __enter__(self) -> "_V31BufferedHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+def _v31_is_local_8088(url: str) -> bool:
+    return (
+        ("127.0.0.1:8088" in url or "localhost:8088" in url)
+        and "/chat/completions" in url
+    )
+
+
+if "AgentProvider" in globals() and not getattr(AgentProvider, "_v31_whitebox_wired", False):
+    _v31_orig_provider_run = AgentProvider.run
+
+    def _v31_provider_run(self: Any, prompt: str, *args: Any, **kwargs: Any) -> Any:
+        _V31_TLS.last_logprobs_content = None
+        current_urlopen = _v31_urllib_request.urlopen
+        is_real_socket = getattr(current_urlopen, "__module__", "") == "urllib.request"
+
+        def _v31_intercept_urlopen(req: Any, *u_args: Any, **u_kwargs: Any) -> Any:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if _v31_is_local_8088(url) and hasattr(req, "data") and req.data:
+                try:
+                    body = _v31_json.loads(req.data.decode("utf-8"))
+                    if isinstance(body, dict) and not body.get("stream", False):
+                        body.setdefault("logprobs", True)
+                        body.setdefault("top_logprobs", 16)
+                        body.setdefault("chat_template_kwargs", {"enable_thinking": False})
+                        encoded = _v31_json.dumps(body).encode("utf-8")
+                        req.data = encoded
+                        if hasattr(req, "remove_header"):
+                            req.remove_header("Content-length")
+                            req.remove_header("Content-Length")
+                        if hasattr(req, "add_unredirected_header"):
+                            req.add_unredirected_header("Content-Length", str(len(encoded)))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+
+                if is_real_socket:
+                    if "timeout" in u_kwargs and u_kwargs["timeout"] is not None:
+                        u_kwargs["timeout"] = max(float(u_kwargs["timeout"]), 120.0)
+                    elif len(u_args) >= 2 and isinstance(u_args[1], (int, float)):
+                        u_args_list = list(u_args)
+                        u_args_list[1] = max(float(u_args_list[1]), 120.0)
+                        u_args = tuple(u_args_list)
+                    elif len(u_args) == 1 and isinstance(u_args[0], (int, float)):
+                        u_args = (max(float(u_args[0]), 120.0),)
+
+            resp = current_urlopen(req, *u_args, **u_kwargs)
+            if _v31_is_local_8088(url) and hasattr(resp, "read"):
+                raw = resp.read()
+                patched_raw = raw
+                try:
+                    parsed = _v31_json.loads(raw.decode("utf-8"))
+                    choices = parsed.get("choices") if isinstance(parsed, dict) else None
+                    if isinstance(choices, list) and choices:
+                        ch0 = choices[0]
+                        msg = ch0.get("message") if isinstance(ch0, dict) else None
+                        if isinstance(msg, dict) and not msg.get("content") and msg.get("reasoning_content"):
+                            msg["content"] = msg["reasoning_content"]
+                            patched_raw = _v31_json.dumps(parsed).encode("utf-8")
+                        lp = ch0.get("logprobs") if isinstance(ch0, dict) else None
+                        if isinstance(lp, dict) and isinstance(lp.get("content"), list):
+                            _V31_TLS.last_logprobs_content = lp["content"]
+                except (ValueError, UnicodeDecodeError, AttributeError):
+                    pass
+                return _V31BufferedHTTPResponse(
+                    patched_raw,
+                    getattr(resp, "headers", {}),
+                    getattr(resp, "status", getattr(resp, "code", 200)),
+                    url,
+                )
+            return resp
+
+        _v31_urllib_request.urlopen = _v31_intercept_urlopen  # type: ignore[assignment]
+        try:
+            res = _v31_orig_provider_run(self, prompt, *args, **kwargs)
+        finally:
+            _v31_urllib_request.urlopen = current_urlopen  # type: ignore[assignment]
+
+        lp_steps = getattr(_V31_TLS, "last_logprobs_content", None)
+        if lp_steps and hasattr(res, "stem_decision"):
+            verdict = _v31_evaluate_whitebox_gate(lp_steps)
+            stem = dict(getattr(res, "stem_decision", None) or {})
+            wb = dict(stem.get("whitebox_logprobs") or {})
+            wb["exact_gate_v31"] = verdict.to_dict()
+            stem["whitebox_logprobs"] = wb
+            stem["whitebox_control_gate"] = verdict.to_dict()
+            try:
+                res.stem_decision = stem
+            except AttributeError:
+                object.__setattr__(res, "stem_decision", stem)
+        return res
+
+    AgentProvider.run = _v31_provider_run  # type: ignore[method-assign]
+    AgentProvider._v31_whitebox_wired = True  # type: ignore[attr-defined]

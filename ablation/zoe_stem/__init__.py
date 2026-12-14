@@ -187,3 +187,39 @@ __all__ = [
     "top_k_accessible_volume_bounds",
     "topk_tail_safe_phi4_bounds",
 ]
+
+# --- WHITEBOX_CONTROL_V31 ---
+from .whitebox_control import (
+    CruxSliceResult,
+    SimplexSlice,
+    WhiteBoxGateConfig,
+    WhiteBoxGateVerdict,
+    accessible_volume_bounds,
+    brier_divergence_bounds,
+    edmonds_karp_crux_slice,
+    evaluate_whitebox_gate,
+    extract_answer_token_distributions,
+    layer_cake_functional,
+    quartic_sharpness_bounds,
+    reconstruct_topk_simplex,
+    shannon_entropy_bounds_nats,
+)
+
+if "__all__" in globals() and isinstance(__all__, list):
+    for _v31_sym in (
+        "CruxSliceResult",
+        "SimplexSlice",
+        "WhiteBoxGateConfig",
+        "WhiteBoxGateVerdict",
+        "accessible_volume_bounds",
+        "brier_divergence_bounds",
+        "edmonds_karp_crux_slice",
+        "evaluate_whitebox_gate",
+        "extract_answer_token_distributions",
+        "layer_cake_functional",
+        "quartic_sharpness_bounds",
+        "reconstruct_topk_simplex",
+        "shannon_entropy_bounds_nats",
+    ):
+        if _v31_sym not in __all__:
+            __all__.append(_v31_sym)
