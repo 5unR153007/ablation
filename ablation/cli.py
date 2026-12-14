@@ -23,6 +23,7 @@ Usage:
     ablation labview  <target>              NI LabVIEW .vi/.ctl/.llb, PE .exe, .lvproj, or zip analyzer
     ablation ltx      <target>              Vivado .ltx (JSON/XML) and ChipScope .cdc debug-probe analyzer
     ablation aximap   <target>              Xilinx Vivado .bd/.tcl, IP-XACT/VHDL regmap, and DTBO UIO correlator
+    ablation daq      <target>              CERN HSIO 0x8765 wire dissector and FELIX/Wupper PCIe DMA auditor
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -701,6 +702,22 @@ def cmd_aximap(args):
                 binaries=binaries_arg or None,
             )
     except XilinxAxiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
+
+
+def cmd_daq(args):
+    from ablation.analyzers.hsio_wupper_daq import HsioWupperDaqError, analyze_daq_target
+
+    target = _require_binary(args.target)
+    max_pkts = getattr(args, 'max_packets', 4096)
+    try:
+        report = analyze_daq_target(target, max_stored_packets=max_pkts)
+    except HsioWupperDaqError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -2707,6 +2724,18 @@ def main():
     p_aximap.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
                           help='emit JSON to stdout or write to FILE')
     p_aximap.set_defaults(func=cmd_aximap)
+
+    # daq
+    p_daq = sub.add_parser(
+        'daq',
+        help='dissect CERN HSIO 0x8765 PCAP/Wireshark captures and audit FELIX/Wupper PCIe DMA regmaps and kernel drivers',
+    )
+    p_daq.add_argument('target', help='.pcap, Wireshark .txt/.txt.gz export, FELIX regmap .yaml, or FELIX/Wupper source directory')
+    p_daq.add_argument('--max-packets', type=int, default=4096, metavar='N',
+                       help='maximum dissected packet records retained in report output (default: 4096)')
+    p_daq.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                       help='emit JSON to stdout or write to FILE')
+    p_daq.set_defaults(func=cmd_daq)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')

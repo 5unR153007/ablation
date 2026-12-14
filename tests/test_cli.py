@@ -921,4 +921,62 @@ def test_aximap_cli_bd_dtbo_dir_and_tar_modes(tmp_path, capsys):
     assert len(trep['dtbo_correlation']['uio_nodes']) == 2
 
 
+def test_daq_cli_pcap_regmap_and_source_tree_modes(tmp_path, capsys):
+    import json
+    import sys
+    from unittest.mock import patch
+    from tests.test_hsio_wupper_daq import (
+        FPGA_MAC_BYTES,
+        HOST_MAC_BYTES,
+        SAMPLE_REGMAP_YAML,
+        SAMPLE_WUPPER_C,
+        SAMPLE_WUPPER_COMMON_H,
+        _build_hsio_v2_frame,
+        _build_pcap_bytes,
+    )
+
+    # 1. PCAP summary mode
+    pcap_path = tmp_path / 'sample_hsio.pcap'
+    f1 = _build_hsio_v2_frame(
+        src=FPGA_MAC_BYTES,
+        dst=HOST_MAC_BYTES,
+        seq=100,
+        ops=[(0xD004, 1, b'\x00\x00' + b'\x55' * 16)],
+    )
+    pcap_path.write_bytes(_build_pcap_bytes([(10, 0, f1)]))
+
+    with patch.object(sys, 'argv', ['ablation', 'daq', str(pcap_path)]):
+        cli.main()
+    out_txt = capsys.readouterr().out
+    assert 'HsioCaptureReport: sample_hsio.pcap' in out_txt
+    assert '0xd004 (Capture data)' in out_txt
+
+    # 2. Regmap YAML --json stdout mode
+    src_dir = tmp_path / 'felix_tree'
+    (src_dir / 'regmap' / 'yaml').mkdir(parents=True)
+    (src_dir / 'drivers' / 'src').mkdir(parents=True)
+    (src_dir / 'drivers' / 'wupper').mkdir(parents=True)
+    yaml_path = src_dir / 'regmap' / 'yaml' / 'registers-5.5.yaml'
+    yaml_path.write_text(SAMPLE_REGMAP_YAML, encoding='utf-8')
+    (src_dir / 'drivers' / 'src' / 'wupper.c').write_text(SAMPLE_WUPPER_C, encoding='utf-8')
+    (src_dir / 'drivers' / 'wupper' / 'wupper_common.h').write_text(SAMPLE_WUPPER_COMMON_H, encoding='utf-8')
+
+    with patch.object(sys, 'argv', ['ablation', 'daq', str(yaml_path), '--json']):
+        cli.main()
+    ydata = json.loads(capsys.readouterr().out)
+    assert ydata['report_type'] == 'wupper_dma_audit'
+    assert ydata['primary_regmap']['version'] == '5.5'
+    assert ydata['primary_regmap']['dma_descriptor_count'] == 8
+
+    # 3. FELIX/Wupper directory --json FILE mode
+    out_json = tmp_path / 'wupper_audit.json'
+    with patch.object(sys, 'argv', ['ablation', 'daq', str(src_dir), '--json', str(out_json)]):
+        cli.main()
+    assert 'JSON written to' in capsys.readouterr().out
+    adata = json.loads(out_json.read_text())
+    assert adata['pci_ids'] == ['10dc:0427', '10ee:7038']
+    assert any(f['finding_id'] == 'DAQ-DRV-ARBITRARY-PHYS-MMAP' for f in adata['findings'])
+
+
+
 
