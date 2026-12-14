@@ -22,11 +22,12 @@ Usage:
     ablation fmtstr   <binary>              format string scan: printf/syslog with non-literal format arg
     ablation news                           show recent updates
 
-claude.ai workflow (no Claude Code access):
-    Run any command above, copy the output, paste into claude.ai.
+Web/chat LLM workflow (any AI chat or coding agent):
+    Run any command above, copy the output, and paste into any LLM or coding agent
+    (Antigravity, ChatGPT/Codex, Gemini, Claude, Kimi, OpenCode, or a local model).
     ablation analyze  gives the full binary context block to start a session.
-    ablation window   gives disassembly you can ask claude.ai to annotate.
-    ablation taint    gives source-to-sink findings to ask about.
+    ablation window   gives disassembly you can ask any LLM to annotate.
+    ablation taint    gives source-to-sink findings to triage.
 """
 
 import argparse
@@ -249,7 +250,7 @@ def cmd_sunos(args):
 
 
 def cmd_window(args):
-    """Annotated disassembly window around a VA: suitable for pasting into claude.ai."""
+    """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
 
     p = str(_require_binary(args.binary))
@@ -1773,11 +1774,16 @@ def _collect_doctor_report() -> dict:
             except ValueError:
                 pass
 
-    gem_lab_dir = Path(__file__).resolve().parent.parent / 'gem-lab'
+    repo_root = Path(__file__).resolve().parent.parent
+    gem_lab_dir = repo_root / 'gem-lab'
     local_endpoints = probe_local_endpoints(timeout_sec=0.35)
     byo_clis = {
         name: {'available': bool(shutil.which(name)), 'path': shutil.which(name)}
-        for name in ('kimi', 'claude', 'codex')
+        for name in ('agy', 'claude', 'codex', 'opencode', 'gemini', 'kimi', 'hermes', 'aider')
+    }
+    agent_context_files = {
+        rel: (repo_root / rel).is_file()
+        for rel in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md')
     }
     env_keys = {
         key: bool(os.environ.get(key))
@@ -1822,6 +1828,7 @@ def _collect_doctor_report() -> dict:
         'zoe_os_runtime': ZoeOSRuntime().descriptor(),
         'cellgemma_re_ready': True,
         'byo_agent_clis': byo_clis,
+        'agent_context_files': agent_context_files,
         'env_keys_present': env_keys,
         'zoe_offline_ready': True,
         'zoe_offline_mode': 'Zoe Offline / 0-Cloud-Token',
@@ -2612,7 +2619,7 @@ def main():
             default='zoe-auto',
             help='embedded Zoe or BYO-agent mode (default: zoe-auto)',
         )
-        p_gui.add_argument('--agent', default=None, help='optional alternate interactive CLI executable (e.g. kimi, claude, codex)')
+        p_gui.add_argument('--agent', default=None, help='optional alternate interactive CLI executable (e.g. agy, claude, codex, opencode, gemini, kimi)')
         p_gui.add_argument('--no-agent', action='store_true', help='launch GUI without embedded AI agent')
         p_gui.add_argument('--toolkit', choices=['auto', 'gtk', 'tk'], default='auto', help='native UI toolkit')
         p_gui.add_argument('--session', default=None, help='optional GEM session directory')

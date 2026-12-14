@@ -107,8 +107,8 @@ def _read_insn_ref(buf, pos, extended, label):
 
 
 def _read_replicated_bytes(oes, pos, total_length, label):
-    if total_length <= 0:
-        raise FormatError(f"OPM OES {label} has non-positive replicated length")
+    if total_length <= 0 or total_length > 16_776_191:
+        raise FormatError(f"OPM OES {label} has out-of-range replicated length")
     acc = bytearray()
     chunks = []
     while len(acc) < total_length:
@@ -116,6 +116,8 @@ def _read_replicated_bytes(oes, pos, total_length, label):
         val_len, pos = _read_u16(oes, pos, f"{label} replication length")
         if rep_count == 0 or val_len == 0:
             raise FormatError(f"OPM OES {label} has zero replication count or length")
+        if rep_count * val_len > total_length - len(acc):
+            raise FormatError(f"OPM OES {label} replication exceeds declared length")
         chunk = _require(oes, pos, val_len, f"{label} replication bytes")
         pos += val_len
         acc.extend(chunk * rep_count)

@@ -1,7 +1,7 @@
 <a id="forge"></a>
 # Module Security Quality Gate
 
-FORGE is the production gate for every Python module in Ablation. Before any new or changed `.py` file gets a `git add`, FORGE checks a cache for a prior SAFE CODE audit result. On a cache miss it raises `ForgeAuditRequired`, which tells you to read the file and do the 10-section review inline in your Claude Code session. On a cache hit it returns the cached `ForgeReport` instantly. It blocks the commit if the report contains a HIGH or CRITICAL finding.
+FORGE is the production gate for every Python module in Ablation. Before any new or changed `.py` file gets a `git add`, FORGE checks a cache for a prior SAFE CODE audit result. On a cache miss it raises `ForgeAuditRequired`, which tells you to read the file and do the 10-section review inline in your active coding agent session (Antigravity, Claude Code, Codex, OpenCode, or any LLM/reviewer). On a cache hit it returns the cached `ForgeReport` instantly. It blocks the commit if the report contains a HIGH or CRITICAL finding.
 
 ---
 
@@ -13,7 +13,7 @@ Three things were not possible before FORGE:
 
 2. **Every re-audit was a full LLM round-trip.** Running `FORGE.audit_module()` on a module that had not changed still blocked for two minutes. A cache keyed on the system prompt hash and file hash now returns the previous result instantly on cache hit.
 
-3. **Audit calls required a subprocess.** The old implementation called `claude --print` in a subprocess, which backgrounded unpredictably in Claude Code sessions. FORGE now raises `ForgeAuditRequired` on cache miss. The audit happens inline in the Claude Code session; no subprocess, no backgrounding, no Anthropic API key.
+3. **Audit calls required a subprocess.** The old implementation called a vendor CLI in a subprocess, which backgrounded unpredictably and coupled FORGE to a single tool. FORGE now raises `ForgeAuditRequired` on cache miss. The audit happens inline in your active coding agent session; no subprocess, no backgrounding, and no vendor API key required.
 
 ---
 
@@ -65,7 +65,7 @@ python3 -m ablation.analyzers.forge list
 2. Checks `~/.ablation/forge_cache.json` for a prior result keyed on `sha256system_prompt[:16] + ":" + sha256file_bytes[:16]`. If found, returns the cached `ForgeReport` immediately.
 3. On cache miss, raises `ForgeAuditRequired` with the file path and instructions.
 
-The audit itself runs inline: read the file in Claude Code, apply the 10-section SAFE CODE review, then call `FORGE.record_result()` to cache the result. Future calls return instantly from cache.
+The audit itself runs inline: read the file in your active coding agent session, apply the 10-section SAFE CODE review, then call `FORGE.record_result()` to cache the result. Future calls return instantly from cache.
 
 `gate_passed` is `True` when no finding has severity `CRITICAL` or `HIGH`.
 
@@ -144,14 +144,14 @@ FORGE.list_local_modules()    # list registered modules
 ## Hard rules
 
 - Run `FORGE.audit_module()` on every new or modified `.py` file before `git add`. This is required by Ablation-SAFE CODE.md.
-- On a cache miss, do the audit inline in the Claude Code session. Do not call `claude --print` in a subprocess or background task.
+- On a cache miss, do the audit inline in your active coding agent session. Do not spawn external LLM subprocesses or background tasks.
 - Fix every HIGH and CRITICAL finding before committing. The gate exists to block commits, not to document known problems.
 
 ---
 
 ## How it works
 
-`FORGE.audit_module(path)` computes a two-part cache key: `sha256system_prompt[:16] + ":" + sha256file_bytes[:16]`. A hit returns the cached `ForgeReport` in under a millisecond with no LLM call. A miss raises `ForgeAuditRequired`, this is the signal to read the file in the current Claude Code session, apply the 10-section SAFE CODE review, and call `FORGE.record_result()` to write the result to `~/.ablation/forge_cache.json`. Changing either the SOP file or the module source invalidates the cache entry for that module only; changing the SOP invalidates all entries. `gate_passed` is the property checked before `git add`.
+`FORGE.audit_module(path)` computes a two-part cache key: `sha256system_prompt[:16] + ":" + sha256file_bytes[:16]`. A hit returns the cached `ForgeReport` in under a millisecond with no LLM call. A miss raises `ForgeAuditRequired`, this is the signal to read the file in the current coding agent session, apply the 10-section SAFE CODE review, and call `FORGE.record_result()` to write the result to `~/.ablation/forge_cache.json`. Changing either the SOP file or the module source invalidates the cache entry for that module only; changing the SOP invalidates all entries. `gate_passed` is the property checked before `git add`.
 
 ---
 
@@ -174,7 +174,7 @@ Gate: PASSED   Findings: 3  (0 CRITICAL  0 HIGH  1 MEDIUM  2 LOW  0 INFO)
     Single-letter variable in 30-line function reduces readability under review.
     Recommendation: rename to 'length' or 'limit'
 
-Gate: PASSED — no CRITICAL or HIGH findings.
+Gate: PASSED - no CRITICAL or HIGH findings.
 ```
 
 ---
@@ -189,7 +189,7 @@ Gate: PASSED — no CRITICAL or HIGH findings.
 
 ## Pipeline position
 
-**Before this module:** Called before every `git add` on a new or changed `.py` file. Read the module source in Claude Code, apply the 10-section SAFE CODE review, then call `FORGE.record_result()` to cache the result.
+**Before this module:** Called before every `git add` on a new or changed `.py` file. Read the module source in your active coding agent session, apply the 10-section SAFE CODE review, then call `FORGE.record_result()` to cache the result.
 
 **After this module:** When `gate_passed=True`, proceed with `git add` and `git commit`. When `gate_passed=False`, fix every HIGH and CRITICAL finding and re-run `FORGE.audit_module()` to update the cache before committing.
 

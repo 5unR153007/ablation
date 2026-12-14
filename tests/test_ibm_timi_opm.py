@@ -63,7 +63,14 @@ class OpmDecoderTests(unittest.TestCase):
         with self.assertRaises(FormatError):
             decode_opm_instruction(bytes.fromhex("10424017"))
         with self.assertRaises(FormatError):
+            decode_opm_instruction(bytes.fromhex("10424017401820012001"))
+        with self.assertRaises(FormatError):
             decode_opm_instruction(bytes.fromhex("104200012001"), 1)
+        from ablation.ibm_timi.odt import _read_replicated_bytes
+        # Crafted replication count overflowing declared total length must fail before allocation
+        crafted = bytes.fromhex("00000000ffff0004deadbeef")
+        with self.assertRaises(FormatError):
+            _read_replicated_bytes(crafted, 4, 8, "crafted")
 
 
 @unittest.skipUnless((RUN / "input/02-QZRDPDSPCL.bin").is_file(), "OPM corpus unavailable")

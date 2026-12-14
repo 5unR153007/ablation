@@ -43,7 +43,7 @@ def _read_halfword(data, offset, end):
     return _u16(data, offset), offset + 2
 
 
-def _decode_operand(data, offset, end):
+def _decode_operand(data, offset, end, *, allow_compound=True):
     value, next_offset = _read_halfword(data, offset, end)
     if value == 0:
         return {"kind": "null", "raw": "0x0000"}, next_offset
@@ -56,12 +56,14 @@ def _decode_operand(data, offset, end):
             immediate -= 0x2000
         return {"kind": "immediate", "raw": f"0x{value:04x}", "value": immediate}, next_offset
 
+    if not allow_compound:
+        raise FormatError(f"nested OPM compound operand 0x{value:04x} is not valid")
     base_index = value & 0x1FFF
     if base_index == 0:
         raise FormatError(f"OPM compound operand 0x{value:04x} has null base ODT")
 
     if kind == 2:
-        index_op, next_offset = _decode_operand(data, next_offset, end)
+        index_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
         return {
             "kind": "subscript",
             "raw": f"0x{value:04x}",
@@ -69,8 +71,8 @@ def _decode_operand(data, offset, end):
             "subscript": index_op,
         }, next_offset
     if kind == 3:
-        pos_op, next_offset = _decode_operand(data, next_offset, end)
-        len_op, next_offset = _decode_operand(data, next_offset, end)
+        pos_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
+        len_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
         return {
             "kind": "substring",
             "raw": f"0x{value:04x}",
@@ -79,7 +81,7 @@ def _decode_operand(data, offset, end):
             "length": len_op,
         }, next_offset
     if kind == 4:
-        ptr_op, next_offset = _decode_operand(data, next_offset, end)
+        ptr_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
         return {
             "kind": "based",
             "raw": f"0x{value:04x}",
@@ -87,8 +89,8 @@ def _decode_operand(data, offset, end):
             "pointer": ptr_op,
         }, next_offset
     if kind == 6:
-        ptr_op, next_offset = _decode_operand(data, next_offset, end)
-        index_op, next_offset = _decode_operand(data, next_offset, end)
+        ptr_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
+        index_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
         return {
             "kind": "based_subscript",
             "raw": f"0x{value:04x}",
@@ -97,9 +99,9 @@ def _decode_operand(data, offset, end):
             "subscript": index_op,
         }, next_offset
     if kind == 7:
-        ptr_op, next_offset = _decode_operand(data, next_offset, end)
-        pos_op, next_offset = _decode_operand(data, next_offset, end)
-        len_op, next_offset = _decode_operand(data, next_offset, end)
+        ptr_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
+        pos_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
+        len_op, next_offset = _decode_operand(data, next_offset, end, allow_compound=False)
         return {
             "kind": "based_substring",
             "raw": f"0x{value:04x}",

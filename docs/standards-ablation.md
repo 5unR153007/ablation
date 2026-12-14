@@ -186,12 +186,12 @@ Ablation has a single maintainer. All changes go through the SAFE CODE 10-sectio
 
 - Ablation GitHub: `Ablation-Tool/ablation` account; only one active account
 - Before every push: verify active gh account is `Ablation-Tool`
-- Commit signing: all commits carry `Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>`
+- Commit authorship: commits use standard git author metadata; any AI co-author trailer is optional and reflects the active coding agent rather than hardcoding a single vendor
 
 **PS.2: Provide a Mechanism for Verifying Software Integrity**
 
 - Git commit hashes serve as integrity anchors for every shipped version
-- Version number in `ablation/__init__.py` and `CLAUDE.md` updated with every new module
+- Version number in `ablation/__init__.py`, `AGENTS.md`, and `CLAUDE.md` kept consistent across releases
 - Every SAFE CODE audit cached in FORGE; `FORGE.audit_module()` returns cache hit on re-run
 
 **PS.3: Archive and Protect Each Software Release**

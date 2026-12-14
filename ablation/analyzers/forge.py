@@ -327,9 +327,10 @@ def _load_system_prompt() -> str:
 class ForgeAuditRequired(Exception):
     """Raised by audit_module() when no cached result exists.
 
-    Perform the SAFE CODE 10-section audit inline as Claude Code, then call
-    FORGE.record_result() to store it. Future audit_module() calls will
-    return the cached result instantly.
+    Perform the SAFE CODE 10-section audit inline in your active coding agent
+    session (Antigravity, Claude Code, Codex, OpenCode, or any LLM/reviewer),
+    then call FORGE.record_result() to store it. Future audit_module() calls
+    will return the cached result instantly.
     """
 
 
@@ -352,9 +353,11 @@ class FORGE:
         On a cache hit, returns the ForgeReport immediately - no subprocess, no LLM call.
         On a cache miss, raises ForgeAuditRequired with instructions.
 
-        The audit is always done inline: read the file in the Claude Code session,
-        apply the SAFE CODE 10-section review, then call FORGE.record_result() to
-        cache the result. Future calls return instantly from cache.
+        The audit is always done inline: read the file in your active coding
+        agent session (Antigravity, Claude Code, Codex, OpenCode, or any
+        LLM/reviewer), apply the SAFE CODE 10-section review, then call
+        FORGE.record_result() to cache the result. Future calls return instantly
+        from cache.
         """
         source_path = Path(path).expanduser().resolve()
         if not source_path.exists():
@@ -367,7 +370,7 @@ class FORGE:
 
         raise ForgeAuditRequired(
             f"No cached audit for {source_path.name}. "
-            f"Read the file and perform the SAFE CODE 10-section audit inline as Claude Code, "
+            f"Read the file and perform the SAFE CODE 10-section audit inline in your active coding agent session, "
             f"then call:\n"
             f"  FORGE.record_result('{source_path}', findings, summary)"
         )
@@ -381,7 +384,8 @@ class FORGE:
         raw_text: str = '',
     ) -> ForgeReport:
         """
-        Store the result of an inline SAFE CODE audit performed by Claude Code.
+        Store the result of an inline SAFE CODE audit performed by your active
+        coding agent or reviewer.
 
         Call this after reading a module and completing the 10-section review inline.
         Populates the cache so future audit_module() calls return instantly.
@@ -601,7 +605,7 @@ def _cli() -> None:
             print(f"FORGE: audit required\n{e}", file=sys.stderr)
             print(
                 "\nHow to proceed:\n"
-                "  1. Open this file in your Claude Code session.\n"
+                "  1. Open this file in your active coding agent session (Antigravity, Claude Code, Codex, OpenCode, etc.).\n"
                 "  2. Read it and perform the SAFE CODE 10-section audit inline.\n"
                 "  3. Call FORGE.record_result(path, findings, summary) to cache.\n"
                 "  4. Re-run this command - it will return instantly from cache.",

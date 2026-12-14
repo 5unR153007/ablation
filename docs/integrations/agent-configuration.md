@@ -4,7 +4,7 @@ Ablation can be used with terminal and IDE coding agents. This guide provides a 
 
 ## Shared setup
 
-Install Ablation and start the agent from the repository root:
+Install Ablation and start your coding agent from the repository root. The repository ships universal root context files (`AGENTS.md` as the canonical operational reference, plus `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`) so any supported agent loads Ablation's full workflow automatically without a manual `/init` step:
 
 ```bash
 pip install ablation-tool
@@ -86,7 +86,7 @@ Recommended settings:
 
 - Use `/model` to select the strongest available coding model and a high reasoning effort for deep analysis.
 - Use `/permissions` to select workspace-limited write access and retain approval for commands that cross the workspace boundary.
-- Run `/init` if the repository needs an `AGENTS.md`, then add target-specific tools, architectures, output paths, and validation commands.
+- `AGENTS.md` is already shipped at the repository root and automatically discovered by Codex; add target-specific tools, output paths, and validation commands to per-target session files under `re/<vendor>/`.
 - Use Plan mode before large code changes or irreversible analysis workflows.
 
 See the official [Codex CLI documentation](https://developers.openai.com/codex/cli/).
@@ -106,7 +106,7 @@ Recommended settings:
 - Prefer Antigravity for the latest Gemini models; Google notes that Gemini CLI is not optimized for its newest models.
 - Select the strongest available Gemini coding or reasoning model.
 - Keep sandboxing, trusted-folder controls, and command confirmations enabled.
-- Use the context-file mechanism supported by your installed version to record target-specific commands and constraints.
+- `AGENTS.md` and `GEMINI.md` are shipped at the repository root so Antigravity and Gemini CLI load Ablation's full operational reference automatically. Run `ablation doctor --json` to verify detected CLI agents (`agy`, `claude`, `codex`, `opencode`, `gemini`, `kimi`, `hermes`, `aider`) and context files.
 
 See the official [Antigravity site](https://antigravity.google/) and [Gemini CLI repository](https://github.com/google-gemini/gemini-cli).
 
@@ -121,7 +121,7 @@ cd ~/ablation && opencode
 Recommended settings:
 
 - Run `/connect` to configure a provider, then select the strongest available coding or reasoning model.
-- Run `/init` if the repository needs an `AGENTS.md` for project instructions.
+- `AGENTS.md` is already shipped at the repository root and automatically loaded by OpenCode.
 - Use Tab to enter Plan mode before large edits; return to Build mode only after reviewing the plan.
 - Keep write and shell permissions set to ask unless the analysis environment provides equivalent isolation.
 

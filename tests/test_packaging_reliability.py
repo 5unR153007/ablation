@@ -352,6 +352,31 @@ class DocsAndComplianceTests(unittest.TestCase):
                 self.assertFalse(entry["path"].startswith("components/ablation/"))
                 self.assertTrue((ROOT / entry["path"]).exists(), f"Missing allowlist path: {entry['path']}")
 
+    def test_universal_agent_agnostic_support(self):
+        for rel in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md"):
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), f"missing universal agent file {rel}")
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", text, rel)
+            self.assertNotIn("companion", text.lower(), rel)
+            self.assertNotIn("artificial", text.lower(), rel)
+        agents_doc = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("$200", agents_doc)
+        self.assertIn("Antigravity", agents_doc)
+        self.assertIn("Codex", agents_doc)
+        self.assertIn("Claude Code", agents_doc)
+        forge_src = (ROOT / "ablation" / "analyzers" / "forge.py").read_text(encoding="utf-8")
+        self.assertNotIn("inline as Claude Code", forge_src)
+        self.assertNotIn("Open this file in your Claude Code session", forge_src)
+        from ablation.cli import _collect_doctor_report
+        report = _collect_doctor_report()
+        for agent_cli in ("agy", "claude", "codex", "opencode", "gemini", "kimi"):
+            self.assertIn(agent_cli, report["byo_agent_clis"])
+        self.assertTrue(report["agent_context_files"]["AGENTS.md"])
+        self.assertTrue(report["agent_context_files"]["GEMINI.md"])
+        self.assertTrue(report["agent_context_files"]["CLAUDE.md"])
+        self.assertTrue(report["agent_context_files"][".github/copilot-instructions.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
