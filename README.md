@@ -3,10 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/ISAs-37%2B%20Lifters-53A4C2?style=flat-square&labelColor=0E1012" alt="37+ ISA Lifters">
-  <img src="https://img.shields.io/badge/tests-2%2C869%20passed-E9E3D3?style=flat-square&labelColor=0E1012" alt="2869 tests passed">
-  <img src="https://img.shields.io/badge/license-%24200%20Perpetual-53A4C2?style=flat-square&labelColor=0E1012" alt="$200 Perpetual License">
-  <img src="https://img.shields.io/badge/advisories-6%20CVEs%20(CVSS%209.0)-2E6E86?style=flat-square&labelColor=0E1012" alt="6 CVEs up to CVSS 9.0">
+  <img src="https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey" alt="Profile views">
 </p>
 
 # ABL∀TION + GEM
