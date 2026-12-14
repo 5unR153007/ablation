@@ -794,3 +794,48 @@ def test_labview_cli_vi_exe_lvproj_dir_and_zip_modes(tmp_path, capsys):
     zrep = json.loads(out_json.read_text())
     assert zrep['summary_counts']['total_vis'] == 2
 
+
+def test_ltx_cli_single_paired_and_directory_modes(tmp_path, capsys):
+    import json
+    import sys
+    from unittest.mock import patch
+    from tests.test_xilinx_ltx import (
+        SAMPLE_CDC_INSERTER,
+        SAMPLE_JSON_VERSAL_LTX,
+        _build_synthetic_versal_pdi,
+    )
+
+    suite_dir = tmp_path / 'ltx_suite'
+    suite_dir.mkdir()
+    ltx_path = suite_dir / 'versal_vio.ltx'
+    pdi_path = suite_dir / 'versal_vio.pdi'
+    cdc_path = suite_dir / 'netloop.cdc'
+    ltx_path.write_text(json.dumps(SAMPLE_JSON_VERSAL_LTX), encoding='utf-8')
+    pdi_path.write_bytes(_build_synthetic_versal_pdi())
+    cdc_path.write_text(SAMPLE_CDC_INSERTER, encoding='utf-8')
+
+    # Single .ltx summary with automatic .pdi correlation
+    with patch.object(sys, 'argv', ['ablation', 'ltx', str(ltx_path)]):
+        cli.main()
+    out_txt = capsys.readouterr().out
+    assert 'XilinxLtx: versal_vio.ltx' in out_txt
+    assert 'Paired Image : versal_vio.pdi [PDI]' in out_txt
+
+    # Single .cdc --json stdout
+    with patch.object(sys, 'argv', ['ablation', 'ltx', str(cdc_path), '--json']):
+        cli.main()
+    cdata = json.loads(capsys.readouterr().out)
+    assert cdata['format_kind'] == 'chipscope_cdc'
+    assert cdata['summary_counts']['writable_probe_count'] == 1
+
+    # Directory --json FILE
+    out_json = tmp_path / 'ltx_dir.json'
+    with patch.object(sys, 'argv', ['ablation', 'ltx', str(suite_dir), '--json', str(out_json)]):
+        cli.main()
+    assert 'JSON written to' in capsys.readouterr().out
+    drep = json.loads(out_json.read_text())
+    assert drep['source_type'] == 'directory'
+    assert drep['summary_counts']['manifest_count'] == 2
+    assert drep['summary_counts']['paired_image_count'] == 1
+
+

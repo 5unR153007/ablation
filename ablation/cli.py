@@ -21,6 +21,7 @@ Usage:
     ablation hwmap    <binary>              hardware bus, ioctl, and MMIO mmap mapper
     ablation step7    <target>              Siemens SIMATIC STEP 7 project, zip, or DBF analyzer
     ablation labview  <target>              NI LabVIEW .vi/.ctl/.llb, PE .exe, .lvproj, or zip analyzer
+    ablation ltx      <target>              Vivado .ltx (JSON/XML) and ChipScope .cdc debug-probe analyzer
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -650,6 +651,27 @@ def cmd_labview(args):
 
     p = _require_binary(args.target)
     report = LabViewAnalyzer.from_target(p)
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
+
+
+def cmd_ltx(args):
+    from ablation.analyzers.xilinx_ltx import XilinxLtx, XilinxLtxError
+
+    target = _require_binary(args.target)
+    auto_pair = not bool(getattr(args, 'no_pair', False))
+    explicit_image = getattr(args, 'image', None)
+    try:
+        if explicit_image:
+            report = XilinxLtx.from_file(target, auto_pair=False)
+            report.pair_with_image(explicit_image)
+        else:
+            report = XilinxLtx.from_target(target, auto_pair=auto_pair)
+    except XilinxLtxError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
         return
     print(report.summary())
@@ -2626,6 +2648,17 @@ def main():
     p_labview.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
                            help='emit JSON to stdout or write to FILE')
     p_labview.set_defaults(func=cmd_labview)
+
+    # ltx
+    p_ltx = sub.add_parser('ltx', help='analyze Xilinx/AMD Vivado .ltx (JSON/XML) and ChipScope .cdc debug-probe manifests')
+    p_ltx.add_argument('target', help='Vivado .ltx, ChipScope .cdc, or directory of debug-probe manifests')
+    p_ltx.add_argument('--image', metavar='FILE', default=None,
+                       help='explicit sibling .bit or .pdi image to correlate')
+    p_ltx.add_argument('--no-pair', action='store_true',
+                       help='disable automatic sibling .bit/.pdi image correlation')
+    p_ltx.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                       help='emit JSON to stdout or write to FILE')
+    p_ltx.set_defaults(func=cmd_ltx)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')

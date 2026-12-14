@@ -165,6 +165,7 @@
 | [**U-Boot FIT / DTBO**](docs/reference-modules/uboot-fit.md) | [1](ablation/analyzers/uboot_fit.py) | Verifies legacy `uImage`/`boot.scr` CRC32, FIT `hash@*`/`signature@*`, and DTBO overlays (`ablation fit`) |
 | [**WDB Reader**](docs/reference-modules/xilinx-wdb.md) | [1](ablation/analyzers/xilinx_wdb.py) | Streams Xilinx waveform events with bounded memory |
 | [**Xilinx Bitfile**](docs/reference-modules/xilinx-bitfile.md) | [1](ablation/analyzers/xilinx_bitfile.py) | Parses `.bit` and raw/Bootgen/word-swapped/bit-reversed `.bit.bin` bitstreams (`from_raw`), ZynqMP IDCODEs, and `diff_payload()` |
+| [**Xilinx LTX / CDC**](docs/reference-modules/xilinx-ltx.md) | [1](ablation/analyzers/xilinx_ltx.py) | Parses Vivado JSON/XML `.ltx` and ChipScope `.cdc` debug probes, NoC apertures, VIO injection nets, and `.bit`/`.pdi` pairs (`ablation ltx`) |
 
 </details>
 
