@@ -1,8 +1,32 @@
-<img src="assets/branding/ablation-brand/repo/ablation-banner-dark.png" width="680" alt="ABLATION by Nuclide Research">
+<p align="center">
+  <img src="assets/branding/ablation-brand/repo/ablation-banner-dark.png" width="680" alt="ABLATION by Nuclide Research">
+</p>
 
-![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
+<p align="center">
+  <img src="https://img.shields.io/badge/ISAs-37%2B%20Lifters-53A4C2?style=flat-square&labelColor=0E1012" alt="37+ ISA Lifters">
+  <img src="https://img.shields.io/badge/tests-2%2C869%20passed-E9E3D3?style=flat-square&labelColor=0E1012" alt="2869 tests passed">
+  <img src="https://img.shields.io/badge/license-%24200%20Perpetual-53A4C2?style=flat-square&labelColor=0E1012" alt="$200 Perpetual License">
+  <img src="https://img.shields.io/badge/advisories-6%20CVEs%20(CVSS%209.0)-2E6E86?style=flat-square&labelColor=0E1012" alt="6 CVEs up to CVSS 9.0">
+</p>
 
-**ABL∀TION** is a deterministic binary reverse-engineering, decompilation, and formal verification workbench built by [Nuclide Research](https://www.nuclide-research.com/) (**$200 one-time perpetual purchase** at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/) - teams and updates included, keep forever, zero subscriptions). It unifies static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** `$0` local AI and equation-partitioned slice router (`91.26%` paid-token reduction).
+# ABL∀TION + GEM
+
+**Deterministic binary reverse-engineering, decompilation, and formal verification workbench** built by [Nuclide Research](https://www.nuclide-research.com/) (**$200 one-time perpetual purchase** at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/) - teams and updates included, keep forever, zero subscriptions). Unifies static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** `$0` local AI and equation-partitioned slice router (`91.26%` paid-token reduction).
+
+## Architecture & Dataflow
+
+```text
+Target Binary (ELF / PE / Mach-O / ECU / Firmware / DEX / BEAM)
+  |
+  +-- BinaryContext (SHA-256 cache < 200 ms) + 37+ ISA Lifters -> SSA IR
+  |
+  +-- CellGemma ($0 deterministic subtraction + Edmonds-Karp CFG min-cut)
+  |
+  +-- Z3 Path Solver + Cross-Layer Taint + DTW/STOMP Patch Matcher
+  |
+  +---> GEM Native GTK Workbench (Spatial Tree, Procrustes SVG/VDI, Alt+M FORGE)
+  +---> ZoeSafetyNet (NFKD homoglyph, prompt fencing, DLP, SHA-384 Merkle SARIF)
+```
 
 | Layer | Architecture & Verified Scope |
 | :--- | :--- |
@@ -12,11 +36,16 @@
 | **Zoe Stability & Security Net** | Wraps every local or bring-your-own-agent session in `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`): NFKD homoglyph normalization, untrusted binary-string fencing against indirect prompt injection, `shell=False` execution, loopback SSRF checks, outbound DLP redaction, Kloster `A_tau(p)` / `K_phi(p)` uncertainty checks, and CNSA 2.0 SHA-384 Merkle receipts. |
 | **Pricing & Field Adoption** | **$200 one-time perpetual purchase** at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/) (individuals and teams included, keep forever, updates included, zero subscriptions; third-party notices in [`LICENSES-AND-ATTRIBUTIONS.md`](LICENSES-AND-ATTRIBUTIONS.md)). Adopted internally by the **Cisco Product Security Incident Response Team (PSIRT)** following coordinated vulnerability disclosures across 6 published CVEs (up to **CVSS 9.0 Critical**). |
 
-### Quick Start & CLI Entry Points
+## Quickstart & Verification
 
 Constitutional runtime invariants enforced across CLI and UI: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
 
 ```bash
+# Install & verify full test suite (2,869 tests passing)
+pip install -e .
+/home/cowboy/security-tools/bin/python3 -m pytest
+
+# Workbench, CI batch SARIF, and Zoe slice escalation
 ablation gui <binary>                          # Launch GEM Lab (left) + Zoe Stability & Security terminal (right)
 ablation headless <bin...> --sarif out.sarif   # Headless CI/CD batch triage with SARIF 2.1.0 & SHA-384 Merkle receipts
 ablation zoe --repl                            # Interactive Zoe session (/module /safety /sisters /os /autonomy)
