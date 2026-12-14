@@ -657,3 +657,140 @@ def test_hwmap_cli_summary_and_json_modes(monkeypatch, tmp_path, capsys):
     file_msg = capsys.readouterr().out
     assert 'JSON written to' in file_msg
     assert json.loads(out_json.read_text())['ic_hints'] == ['Si5345']
+
+
+# ── R5: ablation step7 & ablation labview ─────────────────────────────────────
+
+def test_step7_cli_dir_zip_and_dbf_modes(tmp_path, capsys):
+    import json
+    import sys
+    import zipfile
+    from unittest.mock import patch
+    from tests.test_siemens_step7 import _build_dbf, _build_dbt_v4
+
+    symlist = _build_dbf(
+        0x03,
+        [('_SKZ', 'C', 20, 0), ('_OPIEC', 'C', 12, 0), ('_DATATYP', 'C', 10, 0), ('_COMMENT', 'C', 40, 0)],
+        [(False, [b'OB_MainCycle', b'OB      1', b'OB      1', b'Main cycle'])],
+    )
+    mc7_ob1 = bytes.fromhex('681d682c3d01700b00026500')
+    subblk_dbf = _build_dbf(
+        0x8B,
+        [
+            ('OBJECTID', 'N', 6, 0), ('BLKLANG', 'C', 5, 0), ('SUBBLKTYP', 'C', 5, 0),
+            ('BLKNUMBER', 'C', 5, 0), ('BLKTOTLEN', 'N', 6, 0), ('MC5LEN', 'N', 6, 0),
+            ('PASSWORD', 'N', 4, 0), ('USERNAME', 'C', 8, 0), ('BLOCKNAME', 'C', 8, 0),
+            ('MC5CODE', 'M', 10, 0),
+        ],
+        [(False, [b'1', b'00004', b'00008', b'00001', b'32', str(len(mc7_ob1)).encode(), b'0', b'ABATBIF', b'OB_Main', b'1'])],
+    )
+    subblk_dbt = _build_dbt_v4({1: mc7_ob1})
+
+    proj_dir = tmp_path / 'Step7CliProj'
+    (proj_dir / 'YDBs' / '1').mkdir(parents=True)
+    (proj_dir / 'ombstx' / 'offline' / '00000001').mkdir(parents=True)
+    (proj_dir / 'Demo.s7p').write_bytes(b'\x00Demo{11111111-2222-3333-4444-555555555555}')
+    dbf_path = proj_dir / 'YDBs' / '1' / 'SYMLIST.DBF'
+    dbf_path.write_bytes(symlist)
+    (proj_dir / 'ombstx' / 'offline' / '00000001' / 'SUBBLK.DBF').write_bytes(subblk_dbf)
+    (proj_dir / 'ombstx' / 'offline' / '00000001' / 'SUBBLK.DBT').write_bytes(subblk_dbt)
+
+    # Directory summary
+    with patch.object(sys, 'argv', ['ablation', 'step7', str(proj_dir)]):
+        cli.main()
+    out_summary = capsys.readouterr().out
+    assert 'STEP 7 Project:' in out_summary
+    assert 'Demo' in out_summary
+
+    # Zip --json stdout
+    zip_path = tmp_path / 'step7.zip'
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+        for f in proj_dir.rglob('*'):
+            if f.is_file():
+                zf.write(f, f.relative_to(tmp_path).as_posix())
+    with patch.object(sys, 'argv', ['ablation', 'step7', str(zip_path), '--json']):
+        cli.main()
+    zdata = json.loads(capsys.readouterr().out)
+    assert zdata['source_type'] == 'zip'
+    assert zdata['metadata']['block_count'] == 1
+    assert zdata['call_graph'][0]['callee'] == 'FC1'
+
+    # Standalone .DBF table summary + --json FILE
+    with patch.object(sys, 'argv', ['ablation', 'step7', str(dbf_path)]):
+        cli.main()
+    assert 'DBF Table: SYMLIST.DBF' in capsys.readouterr().out
+
+    out_dbf_json = tmp_path / 'dbf.json'
+    with patch.object(sys, 'argv', ['ablation', 'step7', str(dbf_path), '--json', str(out_dbf_json)]):
+        cli.main()
+    capsys.readouterr()
+    assert json.loads(out_dbf_json.read_text())['active_records'] == 1
+
+
+def test_labview_cli_vi_exe_lvproj_dir_and_zip_modes(tmp_path, capsys):
+    import json
+    import sys
+    import zipfile
+    from unittest.mock import patch
+    from ablation.parsers.labview_vi import EMPTY_PASSWORD_MD5
+    from tests.test_labview_vi import (
+        _build_minimal_pe_with_rsrc_section,
+        _build_rsrc,
+        _zlib_lv_block,
+    )
+
+    cotp_cr = bytes.fromhex('0300001c17e00000443100c0010ac1055443502d31c2055443502d31')
+    vi_bytes = _build_rsrc([
+        (b'vers', 4, '', b'\x08\x20\x80\x00\x00\x00\x038.2\x00'),
+        (b'BDPW', 0, '', EMPTY_PASSWORD_MD5 + b'\x00' * 32),
+        (b'DFDS', 0, '', _zlib_lv_block(b'\x00' * 8 + cotp_cr)),
+        (b'BDHb', 0, '', _zlib_lv_block(b'diagram port 102')),
+    ])
+    lvar = _build_rsrc([(b'UCRF', 1, 'Embedded.vi', vi_bytes)], file_type=b'LVAR')
+    pe_bytes = _build_minimal_pe_with_rsrc_section(lvar)
+
+    lv_dir = tmp_path / 'lv_suite'
+    lv_dir.mkdir()
+    vi_path = lv_dir / 'Open_RFC1006.vi'
+    exe_path = lv_dir / 'App.exe'
+    proj_path = lv_dir / 'Suite.lvproj'
+    vi_path.write_bytes(vi_bytes)
+    exe_path.write_bytes(pe_bytes)
+    proj_path.write_text(
+        "<?xml version='1.0'?><Project Type='Project' LVVersion='8208000'>"
+        "<Item Name='My Computer' Type='My Computer'>"
+        "<Item Name='Open_RFC1006.vi' Type='VI' URL='Open_RFC1006.vi'/>"
+        "</Item></Project>"
+    )
+
+    # Single .vi summary
+    with patch.object(sys, 'argv', ['ablation', 'labview', str(vi_path)]):
+        cli.main()
+    assert 'LabVIEW Analysis:' in capsys.readouterr().out
+
+    # PE .exe --json stdout
+    with patch.object(sys, 'argv', ['ablation', 'labview', str(exe_path), '--json']):
+        cli.main()
+    edata = json.loads(capsys.readouterr().out)
+    assert edata['source_type'] == 'pe_exe'
+    assert edata['summary_counts']['exe_embedded_vis'] == 1
+
+    # .lvproj --json stdout
+    with patch.object(sys, 'argv', ['ablation', 'labview', str(proj_path), '--json']):
+        cli.main()
+    pdata = json.loads(capsys.readouterr().out)
+    assert pdata['source_type'] == 'lvproj'
+    assert pdata['projects'][0]['vis'] == ['Open_RFC1006.vi']
+
+    # Zip --json FILE
+    zpath = tmp_path / 'lv.zip'
+    with zipfile.ZipFile(zpath, 'w') as zf:
+        for f in lv_dir.iterdir():
+            zf.write(f, f.name)
+    out_json = tmp_path / 'lv_out.json'
+    with patch.object(sys, 'argv', ['ablation', 'labview', str(zpath), '--json', str(out_json)]):
+        cli.main()
+    assert 'JSON written to' in capsys.readouterr().out
+    zrep = json.loads(out_json.read_text())
+    assert zrep['summary_counts']['total_vis'] == 2
+

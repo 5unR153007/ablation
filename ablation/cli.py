@@ -19,6 +19,8 @@ Usage:
     ablation fit      <target>              U-Boot legacy uImage/boot.scr, FIT, FDT, DTBO analyzer
     ablation rootfs   <target>              embedded Linux rootfs scanner (dir, tar, cpio, WIC/img)
     ablation hwmap    <binary>              hardware bus, ioctl, and MMIO mmap mapper
+    ablation step7    <target>              Siemens SIMATIC STEP 7 project, zip, or DBF analyzer
+    ablation labview  <target>              NI LabVIEW .vi/.ctl/.llb, PE .exe, .lvproj, or zip analyzer
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -620,6 +622,34 @@ def cmd_hwmap(args):
 
     p = str(_require_binary(args.binary))
     report = HwBusMapper.from_path(p).analyze()
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
+
+
+def cmd_step7(args):
+    from ablation.parsers.siemens_step7 import DbfTable, Step7Project
+
+    p = _require_binary(args.target)
+    result = Step7Project.from_target(p)
+    if _emit_flex_json(result.to_dict(), getattr(args, 'json', None)):
+        return
+    if isinstance(result, DbfTable):
+        col_names = ', '.join(f"{f.name}:{f.field_type}({f.length})" for f in result.fields[:10])
+        print(
+            f"DBF Table: {result.name} (version=0x{result.version:02x}, "
+            f"active={len(result.records)}/{result.record_count}, deleted={result.deleted_count})\n"
+            f"  Columns : {col_names}"
+        )
+        return
+    print(result.summary())
+
+
+def cmd_labview(args):
+    from ablation.parsers.labview_vi import LabViewAnalyzer
+
+    p = _require_binary(args.target)
+    report = LabViewAnalyzer.from_target(p)
     if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
         return
     print(report.summary())
@@ -2582,6 +2612,20 @@ def main():
     p_hwmap.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
                          help='emit JSON to stdout or write to FILE')
     p_hwmap.set_defaults(func=cmd_hwmap)
+
+    # step7
+    p_step7 = sub.add_parser('step7', help='analyze Siemens SIMATIC STEP 7 project directory, .zip archive, or .DBF table')
+    p_step7.add_argument('target', help='STEP 7 project directory, .zip archive, or .DBF table')
+    p_step7.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                         help='emit JSON to stdout or write to FILE')
+    p_step7.set_defaults(func=cmd_step7)
+
+    # labview
+    p_labview = sub.add_parser('labview', help='analyze NI LabVIEW .vi/.ctl/.llb, standalone PE .exe, .lvproj, directory, or .zip')
+    p_labview.add_argument('target', help='LabVIEW .vi, .exe, .lvproj, directory, or .zip archive')
+    p_labview.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                           help='emit JSON to stdout or write to FILE')
+    p_labview.set_defaults(func=cmd_labview)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')
