@@ -89,8 +89,27 @@ def _normalize_cmd(cmd: Sequence[str] | str | None) -> Optional[List[str]]:
 
 
 def extract_whitebox_logprob_metrics(choices: Sequence[Any], *, tau: float = 0.16, max_steps: int = 48) -> Optional[Dict[str, Any]]:
-    """Compute exact token-level A_tau(p), Phi_4(p), and Shannon entropy H(p) from OpenAI/llama.cpp top_logprobs."""
+    """Compute pigeonhole-exact strict A_tau(p) and Schur-convex Phi_4(p) bounds from top_logprobs.
+
+    Given sorted top-K probabilities p_1 >= ... >= p_K with residual tail mass
+    p_tail = max(0, 1 - sum_{i=1}^K p_i), every hidden tail coordinate satisfies
+    p_j <= c = min(p_K, p_tail) (or c = p_tail if only a single sampled token is
+    present without top_logprobs). Therefore:
+      - Strict superlevel volume A_tau(p) = |{i : p_i > tau}| is identically exact
+        from the observed head whenever c <= tau (guaranteed for K=16, tau=0.16
+        since p_16 <= 1/16 = 0.0625 < 0.16).
+      - Quartic spectral sharpness Phi_4(p) = ||p||_4 is Schur-convex, yielding an
+        exact fail-safe lower bound Phi_4_lower = (sum_{i=1}^K p_i^4)^(1/4) and a
+        tight greedy-packing upper bound Phi_4_upper using tail atoms capped at c.
+      - Shannon entropy H(p) is Schur-concave, yielding a tight greedy-packing
+        lower bound using the same height cap c.
+    """
     import math
+    if isinstance(tau, bool) or not math.isfinite(float(tau)) or not (0.0 < float(tau) < 1.0):
+        raise ValueError("tau must be a finite float in (0.0, 1.0)")
+    tau_f = float(tau)
+    step_limit = max(1, int(max_steps))
+
     if not choices or not isinstance(choices[0], Mapping):
         return None
     lp_root = choices[0].get("logprobs")
@@ -101,40 +120,90 @@ def extract_whitebox_logprob_metrics(choices: Sequence[Any], *, tau: float = 0.1
         return None
 
     step_a_tau: List[int] = []
-    step_phi4: List[float] = []
-    step_entropy: List[float] = []
+    step_a_tau_upper: List[int] = []
+    step_a_tau_exact: List[bool] = []
+    step_phi4_lower: List[float] = []
+    step_phi4_upper: List[float] = []
+    step_entropy_lower: List[float] = []
+    step_tail_mass: List[float] = []
 
-    for item in list(content)[:max_steps]:
+    for item in list(content)[:step_limit]:
         if not isinstance(item, Mapping):
             continue
         top_list = item.get("top_logprobs")
         raw_lps: List[float] = []
+        has_topk = False
         if isinstance(top_list, Sequence) and top_list:
+            has_topk = True
             for cand in top_list:
-                if isinstance(cand, Mapping) and isinstance(cand.get("logprob"), (int, float)):
-                    raw_lps.append(float(cand["logprob"]))
-        elif isinstance(item.get("logprob"), (int, float)):
-            raw_lps.append(float(item["logprob"]))
+                if isinstance(cand, Mapping) and isinstance(cand.get("logprob"), (int, float)) and not isinstance(cand.get("logprob"), bool):
+                    lp_val = float(cand["logprob"])
+                    if math.isfinite(lp_val):
+                        raw_lps.append(lp_val)
+        elif isinstance(item.get("logprob"), (int, float)) and not isinstance(item.get("logprob"), bool):
+            lp_val = float(item["logprob"])
+            if math.isfinite(lp_val):
+                raw_lps.append(lp_val)
         if not raw_lps:
             continue
 
-        # Convert logprobs (<= 0) to exact probability simplex with residual tail mass
-        probs = [math.exp(max(-60.0, min(0.0, lp))) for lp in raw_lps]
-        mass = sum(probs)
-        if mass <= 0.0:
+        # Convert logprobs (<= 0) to sorted head probabilities plus residual tail mass
+        head_raw = [math.exp(max(-60.0, min(0.0, lp))) for lp in raw_lps]
+        head_mass = sum(head_raw)
+        if head_mass <= 0.0:
             continue
-        if mass < 1.0:
-            probs.append(1.0 - mass)
+        if head_mass > 1.0:
+            probs_head = sorted((p / head_mass for p in head_raw), reverse=True)
+            p_tail = 0.0
         else:
-            probs = [p / mass for p in probs]
+            probs_head = sorted(head_raw, reverse=True)
+            p_tail = max(0.0, 1.0 - head_mass)
 
-        a_t = sum(1 for p in probs if p >= tau)
-        phi4_t = sum(p ** 4 for p in probs) ** 0.25
-        h_t = -sum(p * math.log(p) for p in probs if p > 1e-15)
+        # Maximum possible probability of any single hidden tail token
+        p_k = probs_head[-1]
+        tail_cap = min(p_k, p_tail) if has_topk else p_tail
 
-        step_a_tau.append(max(1, a_t))
-        step_phi4.append(phi4_t)
-        step_entropy.append(h_t)
+        # 1. Strict accessible volume A_tau(p) = |{i : p_i > tau}| over observed head
+        a_head = sum(1 for p in probs_head if p > tau_f)
+        if p_tail <= 1e-12 or tail_cap <= tau_f:
+            a_upper = a_head
+            a_exact = True
+        else:
+            q = int(p_tail // tau_f)
+            extra_max = max(0, q - 1) if (p_tail - q * tau_f) <= 1e-12 else q
+            a_upper = a_head + extra_max
+            a_exact = False
+
+        # 2. Exact Schur-convex lower and greedy-packing upper bounds for Phi_4(p)
+        head_s4 = sum(p ** 4 for p in probs_head)
+        phi4_lo = head_s4 ** 0.25
+
+        # 3. Exact Schur-concave greedy-packing lower bound for Shannon entropy H(p)
+        head_h = -sum(p * math.log(p) for p in probs_head if p > 1e-15)
+        if p_tail <= 1e-15 or tail_cap <= 0.0:
+            tail_s4_max = 0.0
+            tail_h_min = 0.0
+        elif tail_cap <= 1e-12:
+            tail_s4_max = p_tail * (tail_cap ** 3)
+            tail_h_min = -p_tail * math.log(tail_cap)
+        else:
+            m_full = int(p_tail // tail_cap)
+            rem_mass = max(0.0, p_tail - m_full * tail_cap)
+            tail_s4_max = m_full * (tail_cap ** 4) + (rem_mass ** 4)
+            tail_h_min = -(m_full * tail_cap * math.log(tail_cap))
+            if rem_mass > 1e-15:
+                tail_h_min -= rem_mass * math.log(rem_mass)
+
+        phi4_hi = (head_s4 + tail_s4_max) ** 0.25
+        h_lo = head_h + tail_h_min
+
+        step_a_tau.append(a_head)
+        step_a_tau_upper.append(a_upper)
+        step_a_tau_exact.append(a_exact)
+        step_phi4_lower.append(phi4_lo)
+        step_phi4_upper.append(phi4_hi)
+        step_entropy_lower.append(h_lo)
+        step_tail_mass.append(p_tail)
 
     if not step_a_tau:
         return None
@@ -142,16 +211,30 @@ def extract_whitebox_logprob_metrics(choices: Sequence[Any], *, tau: float = 0.1
     n = len(step_a_tau)
     sorted_a = sorted(step_a_tau)
     p90_idx = min(n - 1, int(0.9 * n))
+    mean_phi4_lo = round(sum(step_phi4_lower) / n, 4)
+    mean_phi4_hi = round(sum(step_phi4_upper) / n, 4)
+    min_phi4_lo = round(min(step_phi4_lower), 4)
+    max_phi4_hi = round(max(step_phi4_upper), 4)
     return {
         "source": "whitebox_llama_top_logprobs",
         "steps_measured": n,
-        "tau": tau,
+        "tau": tau_f,
+        "min_a_tau": min(step_a_tau),
         "mean_a_tau": round(sum(step_a_tau) / n, 4),
         "max_a_tau": max(step_a_tau),
+        "max_a_tau_upper": max(step_a_tau_upper),
         "p90_a_tau": sorted_a[p90_idx],
-        "mean_phi4": round(sum(step_phi4) / n, 4),
-        "min_phi4": round(min(step_phi4), 4),
-        "mean_shannon_entropy_nats": round(sum(step_entropy) / n, 4),
+        "a_tau_exact_all_steps": all(step_a_tau_exact),
+        # Fail-safe lower bound exposed as mean_phi4/min_phi4 so gates never overestimate sharpness
+        "mean_phi4": mean_phi4_lo,
+        "min_phi4": min_phi4_lo,
+        "mean_phi4_lower": mean_phi4_lo,
+        "mean_phi4_upper": mean_phi4_hi,
+        "min_phi4_lower": min_phi4_lo,
+        "max_phi4_upper": max_phi4_hi,
+        "mean_tail_mass": round(sum(step_tail_mass) / n, 4),
+        "max_tail_mass": round(max(step_tail_mass), 4),
+        "mean_shannon_entropy_nats": round(sum(step_entropy_lower) / n, 4),
     }
 
 

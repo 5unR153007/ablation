@@ -20,23 +20,25 @@ flowchart TD
     B -->|"Cache Miss"| D["Local Zoe Pass (Gear-1 + Qwen4-35B-A3B :8088 + CellGemma)"]
     D --> E["Compute A_tau(p), Phi_4(p), K_phi(p), Theorem 15 D_K"]
     E -->|"A_tau == 1 and Phi_4 >= 0.60 and D_K <= 0.24"| F["LOCAL_COMMIT ($0.00, 0 Paid Tokens)"]
-    E -->|"A_tau >= 2 or Phi_4 < 0.60 or D_K > 0.24"| G["Edmonds-Karp s-t CFG Min-Cut + ZoeSafetyNet DLP Scrub"]
+    E -->|"A_tau != 1 or Phi_4 < 0.60 or D_K > 0.24"| G["Edmonds-Karp s-t CFG Min-Cut + ZoeSafetyNet DLP Scrub"]
     G -->|"escalate_to = handoff"| H["LOCAL_HANDOFF_READY ($0.00 Compact Slice)"]
     G -->|"escalate_to = agy / codex / claude"| I["ESCALATE_RESIDUAL_SLICE (72.8% Smaller Slice)"]
 ```
 
 ### Mathematical Partition Gate
 
-Given the post-boilerplate hypothesis distribution $p = (p_1, \dots, p_n)$ produced after `CellGemmaResidualAnalyzer` subtracts 20 baseline CRT/libc/RTOS primitives:
+Given the post-boilerplate hypothesis distribution $p = (p_1, \dots, p_n)$ produced after `CellGemmaResidualAnalyzer` subtracts 20 baseline CRT/libc/RTOS primitives (fused conservatively with white-box token-level `top_logprobs` from local `Qwen4-35B-A3B` when available):
 
-1. **Accessible Autonomy Volume**:
-   $$A_\tau(p) = |\{i : p_i \ge \tau\}|, \quad \tau = 0.16$$
-   When $A_\tau(p) = 1$, a single dominant interpretation survives above threshold. When $A_\tau(p) \ge 2$, genuinely competing vulnerability or control-flow hypotheses remain alive.
-2. **Quartic Spectral Concentration**:
-   $$\Phi_4(p) = \left(\sum_{i=1}^n p_i^4\right)^{1/4}, \quad \Phi_{4,\min} = 0.60$$
-   High $\Phi_4(p) \ge 0.60$ confirms sharp probability mass concentration; diffuse $\Phi_4(p) < 0.60$ flags multi-hypothesis ambiguity.
-3. **Theorem 15 Cross-Tier Divergence ($D_K \le 0.24$)**: Detects disagreement between deterministic static role signatures and local neural classification.
-4. **Theorem 18 Edmonds-Karp `s-t` CFG Min-Cut Slicing**: Whenever escalation triggers, `CFGMinCutDominatorEngine.edmonds_karp_min_cut` isolates the exact minimal edge cut separating untrusted input sources from high-risk residual sinks (`+CMD_EXEC_SINK`, `+STACK_COPY_SINK`, `+FORMAT_STRING_SINK`, `+IOCTL_RAW_POINTER`), strips NOP/prologue sleds, fences untrusted strings via `ZoeSafetyNet`, and caches the resulting decision by SHA-256.
+1. **Accessible Autonomy Volume (Discrete Superlevel Count)**:
+   $$A_\tau(p) = |\{i : p_i > \tau\}| = \sum_{i=1}^n \mathbf{1}[p_i > \tau], \quad \tau = 0.16$$
+   When $A_\tau(p) = 1$, a single dominant interpretation survives strictly above threshold. When $A_\tau(p) \ge 2$ (multi-modal ambiguity) or $A_\tau(p) = 0$ (diffuse abstention), escalation triggers. Every additive symmetric functional with $\phi(0) = 0$ (absolutely continuous on $(0, 1]$) admits the layer-cake identity $K_\phi(p) = \int_0^1 \phi'(\tau)\,A_\tau(p)\,d\tau = \sum_i \phi(p_i)$.
+2. **Quartic Spectral Concentration (`1`-Lipschitz Outer Root)**:
+   $$\Phi_4(p) = \|p\|_4 = \bigl(K_{t^4}(p)\bigr)^{1/4} = \left(\sum_{i=1}^n p_i^4\right)^{1/4}, \quad \Phi_{4,\min} = 0.60$$
+   $\Phi_4(p)$ is `1`-Lipschitz in $\ell_1$ and $\ell_4$. High $\Phi_4(p) \ge 0.60$ confirms sharp probability mass concentration; diffuse $\Phi_4(p) < 0.60$ flags ambiguity.
+3. **Exact Top-$K$ Tail Bounds (`extract_whitebox_logprob_metrics`, $K = 16$)**:
+   Because sorted top-$16$ logprobs satisfy $p_{17} \le p_{16} \le 1/16 = 0.0625 < \tau = 0.16$, zero hidden tail tokens can strictly exceed $\tau$, making $A_{0.16}(p)$ **identically exact** from the observed head without tail approximation. Because $\Phi_4(p)$ is Schur-convex, `extract_whitebox_logprob_metrics` computes the exact fail-safe lower bound $\Phi_{4,\mathrm{lower}}(p) = \bigl(\sum_{i=1}^K p_i^4\bigr)^{1/4}$ (used by the local-commit gate so hidden tail mass can never overestimate sharpness) alongside the tight greedy-packing upper bound $\Phi_{4,\mathrm{upper}}(p)$ with tail atoms capped at $c = \min(p_K, p_{\mathrm{tail}})$.
+4. **Theorem 15 Cross-Tier Divergence ($D_K \le 0.24$)**: Detects disagreement between deterministic static role signatures and local neural classification.
+5. **Theorem 18 Edmonds-Karp `s-t` CFG Min-Cut Slicing**: Whenever escalation triggers ($A_\tau(p) \neq 1$, $\Phi_4(p) < 0.60$, or $D_K > 0.24$), `CFGMinCutDominatorEngine.edmonds_karp_min_cut` isolates the exact minimal edge cut separating untrusted input sources from high-risk residual sinks (`+CMD_EXEC_SINK`, `+STACK_COPY_SINK`, `+FORMAT_STRING_SINK`, `+IOCTL_RAW_POINTER`), strips NOP/prologue sleds, fences untrusted strings via `ZoeSafetyNet`, and caches the resulting decision by SHA-256.
 
 ## Verified 30-Task Empirical Benchmark Proof
 
@@ -49,8 +51,9 @@ All benchmark artifacts are committed under [`evidence/partition-benchmark/`](..
 | **Settled by SHA-256 Slice Cache (`$0.00`)** | `4 / 30` (`LOCAL_CACHE_HIT`, `0` paid tokens) |
 | **Zero-Paid-Call Rate** | **`80.0%`** (`24 / 30` functions require zero online LLM calls) |
 | **Full-Context Online LLM Baseline** | `16,255` tokens |
-| **Equation-Partitioned Paid Slice Tokens** | **`1,217` tokens** (`72.79%` min-cut compression on escalated cruxes) |
-| **Net Paid Tokens Saved** | **`14,834` tokens (`91.26%` total reduction)** |
+| **Escalated Prompt-Slice Input Tokens** | **`1,217` tokens** (`72.79%` min-cut compression from `4,472` crux baseline; `92.51%` input-only reduction vs `16,255`) |
+| **Total Billed Tokens (Slice Input + Completions)** | **`1,421` tokens** (`1,217` slice input + `204` completion tokens across `6` escalated cruxes) |
+| **Net Paid Tokens Saved** | **`14,834` tokens (`91.26%` total billed reduction: `14,834 / 16,255`)** |
 
 ### Reproducing the Proof Data Locally
 

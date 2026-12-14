@@ -315,3 +315,174 @@ def test_live_re_qwen4_sweep_privacy_and_sha384(tmp_path: Path, monkeypatch: pyt
         pub_txt = (out_dir / pub_f).read_text(encoding="utf-8")
         assert "CONFIDENTIAL_VENDOR_ECU_FIRMWARE" not in pub_txt
         assert "secret_nda_customer_dir" not in pub_txt
+
+
+def test_whitebox_logprobs_pigeonhole_exact_a_tau_and_schur_convex_phi4_bounds(tmp_path: Path) -> None:
+    """Verify top-K tail bounds: no anti-conservative Phi_4 inflation, strict p > tau, and diffuse escalation."""
+    import math
+    from ablation.zoe_stem import (
+        PartitionConfig,
+        PartitionedAgentWrapper,
+        ProviderResult,
+        extract_whitebox_logprob_metrics,
+    )
+
+    # 1. Diffuse tail counterexample: K=16 tokens each at p=0.02 (head_mass=0.32, p_tail=0.68).
+    # Single-lump p_tail previously inflated Phi_4 to 0.6800 (>= 0.60) and A_0.16 to 1.
+    # Exact math: p_16 = 0.02 <= 0.16 => A_0.16 == 0 exact; Phi_4 in [0.0400, 0.0532].
+    lp_002 = math.log(0.02)
+    choices_diffuse = [
+        {
+            "message": {"content": "uncertain"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "t0",
+                        "logprob": lp_002,
+                        "top_logprobs": [{"token": f"t{i}", "logprob": lp_002} for i in range(16)],
+                    }
+                ]
+            },
+        }
+    ]
+    wb_diff = extract_whitebox_logprob_metrics(choices_diffuse, tau=0.16)
+    assert wb_diff is not None
+    assert wb_diff["min_a_tau"] == 0
+    assert wb_diff["max_a_tau"] == 0
+    assert wb_diff["max_a_tau_upper"] == 0
+    assert wb_diff["a_tau_exact_all_steps"] is True
+    assert abs(wb_diff["mean_phi4_lower"] - 0.04) < 1e-4
+    assert abs(wb_diff["mean_phi4_upper"] - 0.0532) < 2e-4
+    assert wb_diff["mean_phi4"] == wb_diff["mean_phi4_lower"]
+    assert wb_diff["mean_phi4"] < 0.60
+    assert wb_diff["mean_shannon_entropy_nats"] > 3.9
+
+    # Verify PartitionedAgentWrapper escalates on diffuse white-box abstention (A_tau == 0)
+    paid_calls = []
+
+    def _local_diffuse(_prompt, _sys, _ctx):
+        return ProviderResult(
+            text="Likely standard libc strlen wrapper.",
+            provider="zoe-local",
+            model="Qwen/Qwen4-35B-A3B",
+            tier="local_qwen",
+            cloud_tokens_used=0,
+            stem_decision={"whitebox_logprobs": wb_diff},
+        )
+
+    def _fake_paid(slice_prompt: str, _sys: str):
+        paid_calls.append(slice_prompt)
+        return ("Escalated analysis completed.", 30, 12, "agy", "carbon")
+
+    wrapper = PartitionedAgentWrapper(
+        PartitionConfig(
+            escalate_to="agy",
+            probe_local=False,
+            cache_path=tmp_path / "diffuse_cache.jsonl",
+            ledger_path=str(tmp_path / "diffuse_ledger.db"),
+        ),
+        remote_Transport=_fake_paid,
+    )
+    _res, dec = wrapper.run(
+        "Review simple helper wrapper strlen",
+        context={"func_name": "strlen_wrap", "imports": ["strlen"]},
+        local_runner=_local_diffuse,
+    )
+    assert dec.action == "ESCALATE_RESIDUAL_SLICE"
+    assert dec.escalated is True
+    assert dec.a_tau == 0
+    assert dec.phi4 < 0.60
+    assert len(paid_calls) == 1
+
+    # 2. Strict inequality p > tau: exact p == 0.16 is excluded; 0.1601 is included
+    choices_boundary = [
+        {
+            "message": {"content": "x"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "a",
+                        "logprob": math.log(0.16),
+                        "top_logprobs": [
+                            {"token": "a", "logprob": math.log(0.16)},
+                            {"token": "b", "logprob": math.log(0.16)},
+                            {"token": "c", "logprob": math.log(0.16)},
+                            {"token": "d", "logprob": math.log(0.16)},
+                            {"token": "e", "logprob": math.log(0.16)},
+                            {"token": "f", "logprob": math.log(0.16)},
+                            {"token": "g", "logprob": math.log(0.04)},
+                        ],
+                    },
+                    {
+                        "token": "h",
+                        "logprob": math.log(0.1601),
+                        "top_logprobs": [
+                            {"token": "h", "logprob": math.log(0.1601)},
+                            {"token": "i", "logprob": math.log(0.05)},
+                        ],
+                    },
+                ]
+            },
+        }
+    ]
+    wb_bnd = extract_whitebox_logprob_metrics(choices_boundary, tau=0.16)
+    assert wb_bnd is not None
+    assert wb_bnd["min_a_tau"] == 0
+    assert wb_bnd["max_a_tau"] == 1
+    assert wb_bnd["a_tau_exact_all_steps"] is True
+
+    # 3. Sharp unimodal top-16 token: tight bounds collapse around p_1 = 0.90
+    top16_sharp = [{"token": "top", "logprob": math.log(0.90)}] + [
+        {"token": f"r{i}", "logprob": math.log(0.005)} for i in range(15)
+    ]
+    wb_sharp = extract_whitebox_logprob_metrics(
+        [{"message": {"content": "ok"}, "logprobs": {"content": [{"token": "top", "logprob": math.log(0.90), "top_logprobs": top16_sharp}]}}],
+        tau=0.16,
+    )
+    assert wb_sharp is not None
+    assert wb_sharp["min_a_tau"] == 1
+    assert wb_sharp["max_a_tau"] == 1
+    assert wb_sharp["a_tau_exact_all_steps"] is True
+    assert wb_sharp["mean_phi4_lower"] >= 0.8999
+    assert wb_sharp["mean_phi4_upper"] - wb_sharp["mean_phi4_lower"] < 1e-3
+
+    # 4. Single-token fallback without top_logprobs: tail can still cross tau
+    wb_single = extract_whitebox_logprob_metrics(
+        [{"message": {"content": "ok"}, "logprobs": {"content": [{"token": "only", "logprob": math.log(0.40)}]}}],
+        tau=0.16,
+    )
+    assert wb_single is not None
+    assert wb_single["a_tau_exact_all_steps"] is False
+    assert wb_single["max_a_tau"] == 1
+    assert wb_single["max_a_tau_upper"] == 4  # 1 observed + floor(0.60 / 0.16) = 3
+    assert abs(wb_single["mean_phi4_lower"] - 0.40) < 1e-4
+    assert wb_single["mean_phi4_upper"] > wb_single["mean_phi4_lower"]
+
+    # 5. Non-finite logprobs skipped cleanly; invalid tau rejected fail-closed
+    wb_nan = extract_whitebox_logprob_metrics(
+        [
+            {
+                "message": {"content": "ok"},
+                "logprobs": {
+                    "content": [
+                        {
+                            "token": "a",
+                            "logprob": math.log(0.9),
+                            "top_logprobs": [
+                                {"token": "a", "logprob": float("nan")},
+                                {"token": "b", "logprob": math.log(0.9)},
+                                {"token": "c", "logprob": math.log(0.1)},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ],
+        tau=0.16,
+    )
+    assert wb_nan is not None
+    assert wb_nan["max_a_tau"] == 1
+    with pytest.raises(ValueError):
+        extract_whitebox_logprob_metrics(choices_diffuse, tau=0.0)
+    with pytest.raises(ValueError):
+        extract_whitebox_logprob_metrics(choices_diffuse, tau=True)  # type: ignore[arg-type]

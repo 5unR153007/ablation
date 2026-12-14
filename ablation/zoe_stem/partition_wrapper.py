@@ -7,11 +7,11 @@ Partitions reverse-engineering and code-review workloads between:
      - CFGMinCutDominatorEngine (Theorem 18 Edmonds-Karp min-cut chokepoint slice)
      - Local Zoe execution (`Qwen4-35B-A3B` 1M-context MTP / `Qwen2.5` / `Gear1ElizaEngine`)
   2. Operational Metacognition Gate (Zero log() Shannon tail-noise bug):
-     - Accessible Volume A_tau(p) = |{i : p_i >= tau}|
+     - Accessible Volume A_tau(p) = |{i : p_i > tau}|
      - Quartic Spectral Sharpness Phi_4(p) = (sum_i p_i^4)^(1/4)
      - Layer-Cake Integral K_phi(p)
      - Theorem 15 Static-vs-Neural Brier Divergence D_K
-  3. Stage 2 Surgical Residual Slice Escalation (ONLY when A_tau >= 2 or Phi_4 < phi_min or D_K > delta_max):
+  3. Stage 2 Surgical Residual Slice Escalation (ONLY when A_tau != 1 or Phi_4 < phi_min or D_K > delta_max):
      - Sends ONLY the ZoeSafetyNet-redacted Edmonds-Karp chokepoint blocks, locally
        resolved symbol names, and competing A_tau(p) hypotheses to the user's selected
        paid AI (`agy` Antigravity, `codex`, `claude`, `openai`, `gemini`, `bedrock`,
@@ -670,13 +670,20 @@ class PartitionedAgentWrapper:
             if isinstance(cand_wb, Mapping) and int(cand_wb.get("steps_measured", 0)) >= 1:
                 wb_lp = dict(cand_wb)
                 wb_p90_a = int(wb_lp.get("p90_a_tau", 1))
-                wb_mean_phi4 = float(wb_lp.get("mean_phi4", 1.0))
-                if wb_p90_a >= 2 and wb_mean_phi4 < self.config.phi4_min:
+                wb_min_a = int(wb_lp.get("min_a_tau", wb_p90_a))
+                wb_mean_phi4 = float(wb_lp.get("mean_phi4_lower", wb_lp.get("mean_phi4", 1.0)))
+                wb_min_phi4 = float(wb_lp.get("min_phi4_lower", wb_lp.get("min_phi4", wb_mean_phi4)))
+                wb_diffuse_abstain = wb_min_a == 0 and wb_min_phi4 < self.config.phi4_min
+                wb_multimodal = wb_p90_a >= 2 and wb_mean_phi4 < self.config.phi4_min
+                if wb_diffuse_abstain:
+                    a_tau = 0
+                    phi4 = min(phi4, wb_min_phi4)
+                elif wb_multimodal:
                     a_tau = max(a_tau, wb_p90_a)
                     phi4 = min(phi4, wb_mean_phi4)
 
         needs_escalation = bool(
-            a_tau >= 2
+            a_tau != 1
             or phi4 < self.config.phi4_min
             or div_dk > self.config.divergence_max
         )
