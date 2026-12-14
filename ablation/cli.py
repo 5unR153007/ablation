@@ -10,6 +10,7 @@ Usage:
     ablation overflow <binary>              ARM32 integer overflow scan (MUL -> malloc without check)
     ablation hpux     info|imports|disassemble|calls|functions  HP-UX SOM / PA-RISC
     ablation alpha    info|sections|imports|exports|procedures|disassemble|calls|inventory  DEC Alpha Tru64 ECOFF
+    ablation stirling tscomp-info|tscomp-extract|isz-info|isz-extract|explode  Stirling TSComp / InstallShield Z
     ablation sunos    info|calls|render|dispatch    SunOS SPARC a.out
     ablation window   <binary> <va>         annotated disassembly window around a VA
     ablation profile  <binary> <va>         full function profile: strings + call args + sinks
@@ -257,6 +258,12 @@ def cmd_alpha(args):
     from ablation.alpha.cli import main as alpha_main
 
     return alpha_main(args.arguments)
+
+
+def cmd_stirling(args):
+    from ablation.stirling.cli import main as stirling_main
+
+    return stirling_main(args.arguments)
 
 
 def cmd_sunos(args):
@@ -2602,6 +2609,11 @@ def main():
     p_alpha = sub.add_parser('alpha', help='DEC Alpha OSF/1 and Tru64 ECOFF analysis')
     p_alpha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, sections, libraries, imports, exports, symbols, procedures, disassemble, calls, or inventory arguments')
     p_alpha.set_defaults(func=cmd_alpha)
+
+    # stirling
+    p_stirling = sub.add_parser('stirling', help='Stirling TSComp, InstallShield 3.x Z, and PKWARE DCL unpacking')
+    p_stirling.add_argument('arguments', nargs=argparse.REMAINDER, help='tscomp-info, tscomp-extract, isz-info, isz-extract, or explode arguments')
+    p_stirling.set_defaults(func=cmd_stirling)
 
     # sunos
     p_sunos = sub.add_parser('sunos', help='SunOS SPARC a.out analysis')

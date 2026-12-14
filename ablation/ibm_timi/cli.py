@@ -4,7 +4,7 @@ import json
 from .catalogue import parse_legacy_catalogue
 from .errors import FormatError, TimiError, UnsupportedFormatError
 from .program import read_program_bytes, recover_program, recover_program_file
-from .savf import read_savf, read_qzrdpack_header
+from .savf import read_savf, read_qzrdpack_header, stream_savf
 
 
 def _print(value):
@@ -28,6 +28,31 @@ def _savf_extract(args):
     save = read_savf(args.input, args.maximum, verify_global=args.verify_global)
     output = save.extract(args.output)
     _print({"output": str(output), "item_count": len(save.items), "record_count": save.record_count})
+    return 0
+
+
+def _savf_stream_info(args):
+    save = stream_savf(
+        args.input,
+        verify_records=args.verify_records,
+        sample_count=args.sample_count,
+        verify_global=args.verify_global,
+        hash_items=args.hash_items,
+        hash_file=not args.no_file_hash,
+    )
+    _print(save.to_dict())
+    return 0
+
+
+def _savf_stream_extract(args):
+    save = stream_savf(
+        args.input,
+        verify_records=args.verify_records,
+        verify_global=args.verify_global,
+        hash_items=False,
+        hash_file=False,
+    )
+    _print(save.extract_item(args.item, args.output, overwrite=args.overwrite))
     return 0
 
 
@@ -100,6 +125,8 @@ def build_parser():
     commands = (
         ("savf-info", _savf_info, "input"),
         ("savf-extract", _savf_extract, "input output"),
+        ("savf-stream-info", _savf_stream_info, "input"),
+        ("savf-stream-extract", _savf_stream_extract, "input output"),
         ("qzrd-info", _qzrdpack_info, "input"),
         ("catalogue-info", _catalogue_info, "input"),
         ("program-info", _program_info, "input"),
@@ -116,8 +143,17 @@ def build_parser():
         sub.set_defaults(handler=handler)
         if name in ("savf-info", "savf-extract", "catalogue-info"):
             sub.add_argument("--maximum", type=int, default=512 * 1024 * 1024)
-        if name in ("savf-info", "savf-extract"):
+        if name in ("savf-info", "savf-extract", "savf-stream-info", "savf-stream-extract"):
             sub.add_argument("--verify-global", action="store_true")
+        if name in ("savf-stream-info", "savf-stream-extract"):
+            sub.add_argument("--verify-records", choices=("none", "sample", "all"), default="sample")
+        if name == "savf-stream-info":
+            sub.add_argument("--sample-count", type=int, default=64)
+            sub.add_argument("--hash-items", action="store_true")
+            sub.add_argument("--no-file-hash", action="store_true")
+        if name == "savf-stream-extract":
+            sub.add_argument("--item", type=int, required=True)
+            sub.add_argument("--overwrite", action="store_true")
         if name == "savf-info":
             sub.add_argument("--summary", action="store_true")
     return parser

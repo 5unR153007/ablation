@@ -12,7 +12,7 @@ from .qzrdpack import inspect_qzrdpack
 RECORD_PAYLOAD = 512
 RECORD_SIZE = 528
 DEFAULT_MAXIMUM = 512 * 1024 * 1024
-OBJECT_TYPES = {0x0201: "*PGM", 0x0401: "*LIB", 0x1901: "*FILE", 0x19DB: "*SRDS"}
+OBJECT_TYPES = {0x0201: "*PGM", 0x0401: "*LIB", 0x1901: "*FILE", 0x190A: "*DTAARA", 0x19DB: "*SRDS"}
 QZRDPACK_MAGIC = "QZRDPACK".encode("cp500")
 
 
@@ -266,28 +266,29 @@ def _rotl29(target):
     target[0:8] = (((val << 29) | (val >> 35)) & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")
 
 
-def global_checksum(stream, *, zero_backup_slot=True):
-    """Compute the 16-byte IBM i SAVF global checksum over a logical 512-byte stream."""
-    if not stream or len(stream) % RECORD_PAYLOAD:
-        raise FormatError("logical SAVF stream must be a nonzero multiple of 512 bytes")
-    sandbox = _SANDBOX_TABLE
-    s0 = bytearray([0x55] * 8)
-    s8 = bytearray([0xAA] * 8)
-    c0 = 1
-    c8 = 121
-    chunk_count = len(stream) // RECORD_PAYLOAD
-    for chunk_idx in range(chunk_count):
-        base = chunk_idx * RECORD_PAYLOAD
-        if chunk_idx == 0 and zero_backup_slot:
-            chunk = bytearray(stream[base:base + RECORD_PAYLOAD])
-            chunk[0x40:0x50] = b"\x00" * 16
-        else:
-            chunk = stream[base:base + RECORD_PAYLOAD]
+class GlobalChecksumHasher:
+    """Constant-memory incremental IBM i 128-bit sandbox_rotl29_shuffle_128 hasher."""
+
+    def __init__(self):
+        self._s0 = bytearray([0x55] * 8)
+        self._s8 = bytearray([0xAA] * 8)
+        self._c0 = 1
+        self._c8 = 121
+
+    def feed_payload(self, chunk):
+        if len(chunk) != RECORD_PAYLOAD:
+            raise FormatError("SAVF payload chunk must be exactly 512 bytes")
+        sandbox = _SANDBOX_TABLE
+        pod1 = _SHUFFLEPOD1
+        pod2 = _SHUFFLEPOD2
+        s0 = self._s0
+        s8 = self._s8
+        c0 = self._c0
+        c8 = self._c8
         for blk_off in range(0, RECORD_PAYLOAD, 16):
-            r0 = blk_off
             b0, b1, b2, b3, b4, b5, b6, b7 = (
-                chunk[r0], chunk[r0 + 1], chunk[r0 + 2], chunk[r0 + 3],
-                chunk[r0 + 4], chunk[r0 + 5], chunk[r0 + 6], chunk[r0 + 7],
+                chunk[blk_off], chunk[blk_off + 1], chunk[blk_off + 2], chunk[blk_off + 3],
+                chunk[blk_off + 4], chunk[blk_off + 5], chunk[blk_off + 6], chunk[blk_off + 7],
             )
             s0[0] ^= sandbox[((b7 << 8) | b0) & 2047]
             s0[1] ^= sandbox[((b0 << 8) | b1) & 2047]
@@ -297,10 +298,15 @@ def global_checksum(stream, *, zero_backup_slot=True):
             s0[5] ^= sandbox[((b4 << 8) | b5) & 2047]
             s0[6] ^= sandbox[((b5 << 8) | b6) & 2047]
             s0[7] ^= sandbox[((b6 << 8) | b7) & 2047]
-            _rotl29(s0)
+            val = int.from_bytes(s0, "big")
+            s0[0:8] = (((val << 29) | (val >> 35)) & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")
             if c0 == 251:
                 c0 = 0
-                _global_shuffle(s0)
+                w0 = pod2[s0[0]] | pod1[s0[4]]
+                w1 = pod2[s0[1]] | pod1[s0[5]]
+                w2 = pod2[s0[2]] | pod1[s0[6]]
+                w3 = pod2[s0[3]] | pod1[s0[7]]
+                s0[0:8] = ((w0 << 48) | (w1 << 32) | (w2 << 16) | w3).to_bytes(8, "big")
             c0 += 1
 
             r8 = blk_off + 8
@@ -316,13 +322,44 @@ def global_checksum(stream, *, zero_backup_slot=True):
             s8[5] ^= sandbox[((c4_b << 8) | c5_b) & 2047]
             s8[6] ^= sandbox[((c5_b << 8) | c6_b) & 2047]
             s8[7] ^= sandbox[((c6_b << 8) | c7_b) & 2047]
-            _rotl29(s8)
+            val = int.from_bytes(s8, "big")
+            s8[0:8] = (((val << 29) | (val >> 35)) & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")
             if c8 == 257:
                 c8 = 0
-                _global_shuffle(s8)
+                w0 = pod2[s8[0]] | pod1[s8[4]]
+                w1 = pod2[s8[1]] | pod1[s8[5]]
+                w2 = pod2[s8[2]] | pod1[s8[6]]
+                w3 = pod2[s8[3]] | pod1[s8[7]]
+                s8[0:8] = ((w0 << 48) | (w1 << 32) | (w2 << 16) | w3).to_bytes(8, "big")
                 s0[4:8], s8[4:8] = s8[4:8], s0[4:8]
             c8 += 1
-    return bytes(s0) + bytes(s8)
+        self._c0 = c0
+        self._c8 = c8
+
+    def digest(self):
+        return bytes(self._s0) + bytes(self._s8)
+
+
+def global_checksum(stream, *, zero_backup_slot=False):
+    """Compute the 16-byte IBM i SAVF global checksum over a logical 512-byte stream.
+
+    On real IBM i 9406 SAVF files (verified bit-for-bit on V5R2/V5R3 images),
+    rec0[0x40:0x50] holds the backup copy of stream[-16:] and is hashed in place
+    (``zero_backup_slot=False``) after restoring stream[-16:] from rec0[0x40:0x50].
+    """
+    if not stream or len(stream) % RECORD_PAYLOAD:
+        raise FormatError("logical SAVF stream must be a nonzero multiple of 512 bytes")
+    hasher = GlobalChecksumHasher()
+    chunk_count = len(stream) // RECORD_PAYLOAD
+    for chunk_idx in range(chunk_count):
+        base = chunk_idx * RECORD_PAYLOAD
+        if chunk_idx == 0 and zero_backup_slot:
+            chunk = bytearray(stream[base:base + RECORD_PAYLOAD])
+            chunk[0x40:0x50] = b"\x00" * 16
+            hasher.feed_payload(chunk)
+        else:
+            hasher.feed_payload(stream[base:base + RECORD_PAYLOAD])
+    return hasher.digest()
 
 
 def parse_savf(data, source_name="<memory>", verify=True, verify_global=False):
@@ -363,7 +400,7 @@ def parse_savf(data, source_name="<memory>", verify=True, verify_global=False):
     elif not verify and not verify_global:
         global_status = "not_verified"
     else:
-        computed = global_checksum(stream, zero_backup_slot=True)
+        computed = global_checksum(stream, zero_backup_slot=False)
         computed_hex = computed.hex()
         if computed == stored_global:
             global_status = "verified"
@@ -398,6 +435,327 @@ def read_savf(path, maximum=DEFAULT_MAXIMUM, verify=True, verify_global=False):
     if maximum < 1 or size > maximum:
         raise FormatError(f"SAVF size {size} exceeds configured maximum {maximum}")
     return parse_savf(path.read_bytes(), str(path), verify, verify_global=verify_global)
+
+
+@dataclass
+class StreamingSaveItem:
+    index: int
+    offset: int
+    name: str
+    member: str
+    object_type: int
+    flags: int
+    catalogue_reference: str
+    release_created_for: str
+    metadata_field: str
+    section_count: int
+    stored_length: int
+    total_length: int
+    packed_length: int
+    raw_sha256: str | None = None
+
+    @property
+    def type_name(self):
+        return OBJECT_TYPES.get(self.object_type)
+
+    @property
+    def is_packed(self):
+        return self.packed_length != RECORD_PAYLOAD
+
+    def to_dict(self):
+        return {
+            "index": self.index,
+            "logical_offset": self.offset,
+            "physical_offset": logical_to_physical(self.offset),
+            "name": self.name,
+            "member": self.member,
+            "object_type": f"0x{self.object_type:04x}",
+            "object_type_name": self.type_name,
+            "flags": f"0x{self.flags:02x}",
+            "catalogue_reference": self.catalogue_reference,
+            "release_created_for_raw": self.release_created_for,
+            "metadata_field_raw": self.metadata_field,
+            "section_count": self.section_count,
+            "stored_length": self.stored_length,
+            "total_length": self.total_length,
+            "packed_length": self.packed_length,
+            "compression": "packed" if self.is_packed else "uncompressed",
+            "raw_sha256": self.raw_sha256,
+            "raw_includes_descriptor": True,
+        }
+
+
+@dataclass
+class StreamingSaveFile:
+    source_path: Path
+    source_sha256: str | None
+    file_size: int
+    record_count: int
+    logical_size: int
+    system_id: str
+    first_item_offset: int
+    backup_slot: bytes
+    checksum_report: dict
+    global_checksum: dict
+    items: list[StreamingSaveItem]
+
+    def to_dict(self):
+        return {
+            "source": str(self.source_path),
+            "sha256": self.source_sha256,
+            "file_size": self.file_size,
+            "format": "QSYS SAVF (streaming): 512-byte payload plus 16-byte record trailer",
+            "system_id": self.system_id,
+            "first_item_offset": self.first_item_offset,
+            "record_count": self.record_count,
+            "logical_size": self.logical_size,
+            "record_checksums": self.checksum_report,
+            "global_checksum": self.global_checksum,
+            "item_count": len(self.items),
+            "packed_item_count": sum(1 for item in self.items if item.is_packed),
+            "items": [item.to_dict() for item in self.items],
+        }
+
+    def read_item_bytes(self, item_index, *, max_bytes=64 * 1024 * 1024):
+        if isinstance(item_index, bool) or not isinstance(item_index, int) or item_index < 0 or item_index >= len(self.items):
+            raise FormatError(f"SAVF item index out of range: {item_index}")
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be positive")
+        item = self.items[item_index]
+        if item.stored_length > max_bytes:
+            raise FormatError(f"SAVF item {item_index} ({item.stored_length} B) exceeds max_bytes={max_bytes}")
+        out = bytearray()
+        rec_start = item.offset // RECORD_PAYLOAD
+        rec_count = item.stored_length // RECORD_PAYLOAD
+        with self.source_path.open("rb") as fh:
+            fh.seek(rec_start * RECORD_SIZE)
+            for idx in range(rec_count):
+                rec = fh.read(RECORD_SIZE)
+                if len(rec) != RECORD_SIZE:
+                    raise FormatError(f"truncated physical record while reading item {item_index}")
+                pl = rec[:RECORD_PAYLOAD]
+                if rec_start + idx == self.record_count - 1:
+                    pl = pl[:-16] + self.backup_slot
+                out.extend(pl)
+        return bytes(out)
+
+    def extract_item(self, item_index, output_path, *, overwrite=False):
+        if isinstance(item_index, bool) or not isinstance(item_index, int) or item_index < 0 or item_index >= len(self.items):
+            raise FormatError(f"SAVF item index out of range: {item_index}")
+        item = self.items[item_index]
+        dest = Path(output_path)
+        if dest.is_symlink():
+            raise FormatError(f"refusing to follow symlink destination: {dest}")
+        if dest.exists():
+            if dest.is_dir():
+                raise FormatError(f"destination is a directory: {dest}")
+            if not overwrite:
+                raise FormatError(f"destination already exists: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        rec_start = item.offset // RECORD_PAYLOAD
+        rec_count = item.stored_length // RECORD_PAYLOAD
+        digest = hashlib.sha256()
+        written = 0
+        with self.source_path.open("rb") as src, dest.open("wb") as dst:
+            src.seek(rec_start * RECORD_SIZE)
+            for idx in range(rec_count):
+                rec = src.read(RECORD_SIZE)
+                if len(rec) != RECORD_SIZE:
+                    raise FormatError(f"truncated physical record while extracting item {item_index}")
+                pl = rec[:RECORD_PAYLOAD]
+                if rec_start + idx == self.record_count - 1:
+                    pl = pl[:-16] + self.backup_slot
+                dst.write(pl)
+                digest.update(pl)
+                written += len(pl)
+        return {
+            "item_index": item.index,
+            "name": item.name,
+            "output": str(dest),
+            "bytes_written": written,
+            "sha256": digest.hexdigest(),
+            "compression": "packed" if item.is_packed else "uncompressed",
+        }
+
+
+def _stream_item_sha256(fh, offset, stored_length, total_records, backup_slot):
+    rec_start = offset // RECORD_PAYLOAD
+    rec_count = stored_length // RECORD_PAYLOAD
+    digest = hashlib.sha256()
+    fh.seek(rec_start * RECORD_SIZE)
+    for idx in range(rec_count):
+        rec = fh.read(RECORD_SIZE)
+        if len(rec) != RECORD_SIZE:
+            raise FormatError(f"truncated physical record at {rec_start + idx}")
+        pl = rec[:RECORD_PAYLOAD]
+        if rec_start + idx == total_records - 1:
+            pl = pl[:-16] + backup_slot
+        digest.update(pl)
+    return digest.hexdigest()
+
+
+def stream_savf(
+    path,
+    *,
+    verify_records="sample",
+    sample_count=64,
+    verify_global=False,
+    hash_items=False,
+    hash_file=True,
+):
+    """Inspect arbitrarily large IBM i 9406 SAVF files in constant O(1) memory."""
+    if verify_records not in ("none", "sample", "all"):
+        raise ValueError("verify_records must be 'none', 'sample', or 'all'")
+    savf_path = Path(path)
+    file_size = savf_path.stat().st_size
+    if file_size == 0 or file_size % RECORD_SIZE:
+        raise FormatError("SAVF size must be a nonzero multiple of 528 bytes")
+    count = file_size // RECORD_SIZE
+    logical_size = count * RECORD_PAYLOAD
+
+    with savf_path.open("rb") as fh:
+        rec0 = fh.read(RECORD_SIZE)
+        if len(rec0) != RECORD_SIZE:
+            raise FormatError("truncated SAVF header record")
+        count32 = _u32(rec0, 0x08)
+        count64 = _u64(rec0, 0x38)
+        if count32 and count32 != count or count64 and count64 != count:
+            raise FormatError("SAVF record count does not match file size")
+        if not count32 and not count64:
+            raise FormatError("SAVF has no declared record count")
+        first_item_offset = _u32(rec0, 0x34) or RECORD_PAYLOAD
+        if first_item_offset < RECORD_PAYLOAD or first_item_offset % RECORD_PAYLOAD or first_item_offset >= logical_size:
+            raise FormatError("invalid first-item offset in SAVF header")
+        timestamp = rec0[:8]
+        system_id = _text(rec0[0x10:0x20])
+        backup = bytes(rec0[0x40:0x50])
+
+        fh.seek((count - 1) * RECORD_SIZE)
+        rec_last = fh.read(RECORD_SIZE)
+        if len(rec_last) != RECORD_SIZE:
+            raise FormatError("truncated final SAVF record")
+        stored_global = bytes(rec_last[RECORD_PAYLOAD - 16:RECORD_PAYLOAD])
+
+        # 1. Walk item descriptors via O(item_count) seeks
+        items = []
+        offset = first_item_offset
+        while offset < logical_size:
+            fh.seek(logical_to_physical(offset))
+            rec = fh.read(RECORD_SIZE)
+            if len(rec) != RECORD_SIZE:
+                raise FormatError(f"truncated item descriptor at logical {offset:#x}")
+            descriptor = rec[:RECORD_PAYLOAD]
+            if descriptor[:4] != b"\xff\xff\xff\xff":
+                raise FormatError(f"item marker missing at logical {offset:#x}")
+            stored = (_u32(descriptor, 0x48) + 1) * RECORD_PAYLOAD
+            total = _u32(descriptor, 0xCC) * RECORD_PAYLOAD
+            packed = _u64(descriptor, 0x170) + RECORD_PAYLOAD
+            if stored < RECORD_PAYLOAD or stored % RECORD_PAYLOAD:
+                raise FormatError(f"invalid stored item length at logical {offset:#x}")
+            if offset + stored > logical_size:
+                raise FormatError(f"item extends beyond logical stream at {offset:#x}")
+            item_sha = (
+                _stream_item_sha256(fh, offset, stored, count, backup)
+                if hash_items
+                else None
+            )
+            items.append(
+                StreamingSaveItem(
+                    len(items), offset, _text(descriptor[4:14]), _text(descriptor[14:34]),
+                    _u16(descriptor, 0x22), descriptor[0x24], descriptor[0x25:0x28].hex(),
+                    descriptor[0x54:0x56].hex(), descriptor[0x56:0x5A].hex(),
+                    _u32(descriptor, 0x64), stored, total, packed, item_sha,
+                )
+            )
+            offset += stored
+        if offset != logical_size:
+            raise FormatError("item chain does not end at logical EOF")
+        if not items:
+            raise FormatError("SAVF contains no items")
+
+        # 2. Record checksum verification (none / sample / all)
+        failures = []
+        checked = 0
+        if verify_records == "sample":
+            if sample_count < 1:
+                raise ValueError("sample_count must be positive")
+            n_samp = max(2, min(count, int(sample_count)))
+            if n_samp >= count:
+                indices = range(count)
+            else:
+                step = (count - 1) / (n_samp - 1)
+                indices = sorted({int(round(i * step)) for i in range(n_samp)} | {0, count - 1})
+            for idx in indices:
+                fh.seek(idx * RECORD_SIZE)
+                rec = fh.read(RECORD_SIZE)
+                if len(rec) != RECORD_SIZE:
+                    raise FormatError(f"truncated physical record during sample verification at record {idx + 1}")
+                checked += 1
+                actual = record_checksum(idx + 1, rec[:RECORD_PAYLOAD], timestamp)
+                if actual != rec[RECORD_PAYLOAD:]:
+                    failures.append({"record": idx + 1, "expected": rec[RECORD_PAYLOAD:].hex(), "actual": actual.hex()})
+        elif verify_records == "all":
+            fh.seek(0)
+            for idx in range(count):
+                rec = fh.read(RECORD_SIZE)
+                if len(rec) != RECORD_SIZE:
+                    raise FormatError(f"truncated physical record during full verification at record {idx + 1}")
+                checked += 1
+                actual = record_checksum(idx + 1, rec[:RECORD_PAYLOAD], timestamp)
+                if actual != rec[RECORD_PAYLOAD:]:
+                    failures.append({"record": idx + 1, "expected": rec[RECORD_PAYLOAD:].hex(), "actual": actual.hex()})
+        if failures:
+            first = failures[0]
+            raise FormatError(f"record {first['record']} checksum mismatch")
+
+        # 3. Streaming 128-bit global checksum (only computed when verify_global=True)
+        computed_hex = None
+        if stored_global == b"\x00" * 16:
+            if verify_global:
+                raise FormatError("SAVF global checksum is absent (all zeros)")
+            global_status = "not_present"
+        elif not verify_global:
+            global_status = "present_not_verified"
+        else:
+            hasher = GlobalChecksumHasher()
+            fh.seek(0)
+            for idx in range(count):
+                rec = fh.read(RECORD_SIZE)
+                if len(rec) != RECORD_SIZE:
+                    raise FormatError(f"truncated physical record during global checksum at record {idx + 1}")
+                pl = rec[:RECORD_PAYLOAD]
+                if idx == count - 1:
+                    pl = pl[:-16] + backup
+                hasher.feed_payload(pl)
+            computed = hasher.digest()
+            computed_hex = computed.hex()
+            if computed == stored_global:
+                global_status = "verified"
+            else:
+                raise FormatError(
+                    f"SAVF global checksum mismatch (stored={stored_global.hex()}, computed={computed_hex})"
+                )
+
+    source_sha = _file_sha256(savf_path) if hash_file else None
+    report = {
+        "algorithm": "two-stage shifted folding with timestamp XOR",
+        "mode": verify_records,
+        "checked_count": checked,
+        "verified_count": checked - len(failures),
+        "failure_count": len(failures),
+        "failures": failures,
+    }
+    global_report = {
+        "algorithm": "sandbox_rotl29_shuffle_128",
+        "status": global_status,
+        "stored": stored_global.hex(),
+        "computed": computed_hex,
+        "backup_restored": backup.hex(),
+    }
+    return StreamingSaveFile(
+        savf_path, source_sha, file_size, count, logical_size, system_id,
+        first_item_offset, backup, report, global_report, items,
+    )
 
 
 def _file_sha256(path):

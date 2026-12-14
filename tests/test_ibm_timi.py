@@ -3,19 +3,22 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
 from ablation.ibm_timi.cli import main
 from ablation.ibm_timi.errors import FormatError, UnsupportedFormatError
 from ablation.ibm_timi.savf import (
-    QZRDPACK_MAGIC, global_checksum, logical_to_physical, parse_savf,
-    read_qzrdpack_header, read_savf, record_checksum,
+    GlobalChecksumHasher, OBJECT_TYPES, QZRDPACK_MAGIC, global_checksum,
+    logical_to_physical, parse_savf, read_qzrdpack_header, read_savf,
+    record_checksum, stream_savf,
 )
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
 SAVF_CORPUS = IBM_RE / "analysis/as400-timi/6aa933fd4379d4b8/20261029T234341Z-savlib-bootstrap/input/qzrdu0mm.sav"
 TIMI_CORPUS = IBM_RE / "analysis/as400-timi/6aa933fd4379d4b8/20261029T234341Z-savlib-bootstrap/input/C05PGM.fil"
+WMV8_SAVF_ZIP = IBM_RE / "WM-iSeries/wmv8fp13.zip"
 
 
 def item_bytes(name="TEST", payload=b"data", packed=0):
@@ -44,9 +47,8 @@ def make_savf(items, header_pages=1, global_checksum_flag=False):
     stream[8:12] = count.to_bytes(4, "big")
     if global_checksum_flag:
         backup = bytes(stream[-16:])
-        stream[0x40:0x50] = b"\x00" * 16
-        gsum = global_checksum(bytes(stream), zero_backup_slot=True)
         stream[0x40:0x50] = backup
+        gsum = global_checksum(bytes(stream), zero_backup_slot=False)
         stream[-16:] = gsum
     physical = bytearray()
     for index in range(count):
@@ -162,6 +164,75 @@ class SavfTests(unittest.TestCase):
                 self.assertEqual(main(["savf-extract", str(path), str(Path(temporary) / "out")]), 0)
             self.assertTrue((Path(temporary) / "out" / "inventory.json").is_file())
 
+    def test_stream_savf_unit_verification_and_extract_safety(self):
+        self.assertEqual(OBJECT_TYPES.get(0x190A), "*DTAARA")
+        valid_raw = make_savf(
+            [item_bytes(name="FIRST", payload=b"hello-stream"), item_bytes(name="PACKED", payload=b"pack", packed=16)],
+            header_pages=2,
+            global_checksum_flag=True,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary)
+            path = tmp / "stream.savf"
+            path.write_bytes(valid_raw)
+
+            # Incremental hasher matches global_checksum on exact 512-byte chunks
+            hasher = GlobalChecksumHasher()
+            with self.assertRaises(FormatError):
+                hasher.feed_payload(b"short")
+
+            streamed = stream_savf(path, verify_records="all", verify_global=True, hash_items=True)
+            self.assertEqual(streamed.record_count, 6)
+            self.assertEqual(streamed.logical_size, 3072)
+            self.assertEqual(streamed.checksum_report["mode"], "all")
+            self.assertEqual(streamed.checksum_report["verified_count"], 6)
+            self.assertEqual(streamed.global_checksum["status"], "verified")
+            self.assertEqual(streamed.global_checksum["stored"], streamed.global_checksum["computed"])
+            self.assertEqual(len(streamed.items), 2)
+            self.assertEqual(streamed.items[0].name, "FIRST")
+            self.assertFalse(streamed.items[0].is_packed)
+            self.assertEqual(streamed.items[1].name, "PACKED")
+            self.assertTrue(streamed.items[1].is_packed)
+            self.assertIsNotNone(streamed.items[0].raw_sha256)
+
+            item0 = streamed.read_item_bytes(0)
+            self.assertEqual(item0[512:524], b"hello-stream")
+            with self.assertRaises(FormatError):
+                streamed.read_item_bytes(99)
+            with self.assertRaises(FormatError):
+                streamed.read_item_bytes(0, max_bytes=100)
+
+            out_file = tmp / "item0.bin"
+            res = streamed.extract_item(0, out_file)
+            self.assertEqual(res["bytes_written"], len(item0))
+            self.assertEqual(out_file.read_bytes(), item0)
+            with self.assertRaises(FormatError):
+                streamed.extract_item(0, out_file, overwrite=False)
+            res2 = streamed.extract_item(0, out_file, overwrite=True)
+            self.assertEqual(res2["sha256"], res["sha256"])
+
+            # Refuse symlink destination
+            sym = tmp / "link.bin"
+            sym.symlink_to(out_file)
+            with self.assertRaises(FormatError):
+                streamed.extract_item(0, sym, overwrite=True)
+
+            # CLI streaming info & extract
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(main(["savf-stream-info", str(path), "--verify-records", "sample", "--verify-global"]), 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["packed_item_count"], 1)
+            self.assertEqual(payload["global_checksum"]["status"], "verified")
+
+            cli_out = tmp / "cli-item0.bin"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["savf-stream-extract", str(path), str(cli_out), "--item", "0"]), 0)
+            self.assertEqual(cli_out.read_bytes(), item0)
+
+            with self.assertRaises(ValueError):
+                stream_savf(path, verify_records="bogus")
+
 
 @unittest.skipUnless(SAVF_CORPUS.is_file() and TIMI_CORPUS.is_file(), "IBM TIMI corpus unavailable")
 class CorpusTests(unittest.TestCase):
@@ -227,6 +298,40 @@ class CorpusTests(unittest.TestCase):
             with self.assertRaises(FormatError):
                 read_qzrdpack_header(path)
         self.assertEqual(QZRDPACK_MAGIC.decode("cp500"), "QZRDPACK")
+
+    @unittest.skipUnless(WMV8_SAVF_ZIP.is_file(), "wmv8fp13.zip SAVF corpus unavailable")
+    def test_streaming_real_87mb_wmv8fp13_savf_and_global_checksum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            savf_path = Path(temporary) / "wmv8fp13"
+            with zipfile.ZipFile(WMV8_SAVF_ZIP) as zf:
+                with zf.open("wmv8fp13") as src, savf_path.open("wb") as dst:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+            streamed = stream_savf(
+                savf_path,
+                verify_records="sample",
+                sample_count=64,
+                verify_global=True,
+                hash_items=False,
+                hash_file=False,
+            )
+            self.assertEqual(streamed.record_count, 166360)
+            self.assertEqual(streamed.logical_size, 0x513B000)
+            self.assertEqual(len(streamed.items), 10)
+            self.assertEqual(streamed.checksum_report["failure_count"], 0)
+            self.assertEqual(streamed.global_checksum["status"], "verified")
+            self.assertEqual(streamed.global_checksum["stored"], "d5ba68add1b014c4a0a2785d3b13fd1d")
+            self.assertEqual(streamed.global_checksum["computed"], "d5ba68add1b014c4a0a2785d3b13fd1d")
+            dtaara = streamed.items[9]
+            self.assertEqual(dtaara.name, "QLPSVPRDDA")
+            self.assertEqual(dtaara.object_type, 0x190A)
+            self.assertEqual(dtaara.type_name, "*DTAARA")
+            dta_raw = streamed.read_item_bytes(9)
+            self.assertEqual(len(dta_raw), dtaara.stored_length)
+            self.assertIn("5733A95", dta_raw.decode("cp500", errors="ignore"))
 
 
 if __name__ == "__main__":

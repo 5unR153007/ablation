@@ -66,9 +66,9 @@ The OPM objects share the initial object-space model but not the following table
 
 | Input | Current support | Important boundary |
 |---|---|---|
-| QSYS SAVF | 528-byte records, 32/64-bit counts, header-length selection, per-record checksums, 128-bit `sandbox_rotl29_shuffle_128` global checksum (`--verify-global`), logical-stream backup restoration, and bounded item walking | Real `qzrdu0mm.sav` carries an all-zero global trailer (`status=not_present` by default; `--verify-global` requires a non-zero matching digest) |
-| Uncompressed saved items | `FFFFFFFF` marker, EBCDIC names, object type codes, raw offsets/lengths, hashes, and exclusive raw extraction | Raw item includes its descriptor; program sections are recovered only for the layouts below |
-| Packed items | Detected from the packed-length field | Rejected until a verified decompressor exists |
+| QSYS SAVF | 528-byte records, 32/64-bit counts, header-length selection, per-record checksums, 128-bit `sandbox_rotl29_shuffle_128` global checksum (`--verify-global`), logical-stream backup restoration, bounded item walking, and constant-memory `O(1)` streaming inspection/extraction (`stream_savf`, `savf-stream-info`, `savf-stream-extract`) | `qzrdu0mm.sav` carries an all-zero global trailer (`status=not_present`); real OS/400 V5R2 `wmv8fp13` (`87.8 MB`) and `wm82` (`177.5 MB`) verify 128/128-bit global checksums (`status=verified`) when `rec0[0x40:0x50]` is hashed in place (`zero_backup_slot=False`) |
+| Uncompressed saved items | `FFFFFFFF` marker, EBCDIC names, object type codes (including `0x190A` `*DTAARA`), raw offsets/lengths, hashes, and exclusive raw extraction | Raw item includes its descriptor; program sections are recovered only for the layouts below |
+| Packed items | Detected from the packed-length field (`stream_savf` reports packed items in metadata without aborting inventory) | In-memory `parse_savf` rejects packed items until a verified decompressor exists |
 | Legacy catalogue in `qzrdu0mm.sav` | `0x19DB` / `*SRDS`, save command `2`, target release byte `0x34`, library `QZRDPACK`, and eleven 151-byte descriptors at metadata offset `0x50` | Only this observed layout is corpus-verified; trailing metadata and alternate-release descriptor branches are not |
 | Legacy non-CL `*PGM` | Object header, object-space pointer, version/segment/activation tables, PEP/procedure interval separation (`3` procedures in `QZRDPDSP`, `13` in `QZRDPEXT`), and big-endian PowerPC Book I decoding (`ppc-disasm`) | V2/early target releases include `mod 4 == 2` trailing halfwords; unmapped words and trailing halfwords are left explicit (`known=False`) |
 | OPM CL `*PGM` | Three serialized sections, second-section OPM template, bounded instruction/ODV/OES components, full ODV+OES parsing (`opm-odt`), linear stream disassembly (`opm-disasm`), and PCO/SEPT call-target annotation | Verified for `QZRDPDSPCL` and `QZRDPEXTCL`; indices `{277, 312, 313, 314, 316, 334}` carry grounded CL runtime roles marked `confidence=unverified` absent a primary IBM QINSEPT table |
@@ -89,6 +89,8 @@ Run from the Ablation repository root. No package installation or external RE to
 ```bash
 python3 -m ablation.ibm_timi savf-info INPUT.savf --summary [--verify-global]
 python3 -m ablation.ibm_timi savf-extract INPUT.savf OUTPUT_DIR [--verify-global]
+python3 -m ablation.ibm_timi savf-stream-info INPUT.savf [--verify-records none|sample|all] [--sample-count 64] [--verify-global] [--hash-items] [--no-file-hash]
+python3 -m ablation.ibm_timi savf-stream-extract INPUT.savf OUTPUT_FILE --item INDEX [--verify-records none|sample|all] [--verify-global] [--overwrite]
 python3 -m ablation.ibm_timi catalogue-info INPUT.savf
 python3 -m ablation.ibm_timi program-info ITEM.bin
 python3 -m ablation.ibm_timi program-extract ITEM.bin OUTPUT_DIR
@@ -99,7 +101,7 @@ python3 -m ablation.ibm_timi opm-disasm ITEM.bin
 python3 -m ablation.ibm_timi qzrd-info INPUT.fil
 ```
 
-`savf-info` emits the full item inventory by default. `--summary` replaces detailed item records with a compact object list. `savf-info`, `savf-extract`, and `catalogue-info` accept `--maximum`, defaulting to 512 MiB. `catalogue-info` selects the `0x19DB` item, validates the observed legacy header, and emits its catalogue entries without claiming to decode trailing metadata.
+`savf-info` emits the full item inventory by default. `--summary` replaces detailed item records with a compact object list. `savf-info`, `savf-extract`, and `catalogue-info` accept `--maximum`, defaulting to 512 MiB. For large multi-hundred-megabyte SAVF images, `savf-stream-info` and `savf-stream-extract` (backed by `stream_savf` and `GlobalChecksumHasher`) walk item descriptors via `O(item_count)` seeks and compute incremental 128-bit global checksums in constant `O(1)` memory without loading the full archive into RAM. `catalogue-info` selects the `0x19DB` item, validates the observed legacy header, and emits its catalogue entries without claiming to decode trailing metadata.
 
 `program-info` reads at most 64 MiB and dispatches between the verified non-CL and OPM layouts. Non-CL output contains pointer and segment declarations. OPM output contains three serialized sections, the template pointer and size, and all three component maps. `program-extract` reads and validates the same input bytes once, then writes exclusive output files.
 
@@ -190,6 +192,17 @@ Opcode entry `0x3042` normalizes to CPYNV `0x1042` under the documented opcode-e
 
 `C05PGM.fil` identifies as `C05MMPGM`, `DNLDLIB`, `QTEMP`, `SAVLICPGM`, `V3R7M0`, with 17 observed `0x03000080` chunks truncated inside chunk `16` (`142,601,712 / 183,076,608` uncompressed bytes declared). `a0700mm.fil` (`6` chunks, `42,675,072` B), `C05LNG24.fil` (`1` chunk, `3,476,352` B), and `navio/b1000mm.fil` (`1` chunk, `4,132,656` B) verify `complete` chunk chains with compressed payloads kept explicitly opaque.
 
+### Large Streaming SAVF Verification (`wmv8fp13` & `wm82`)
+
+`savf-stream-info --verify-records sample --verify-global` was validated on two large OS/400 `S20 9406` save files carrying IBM licensed program `5733A95 V5R2M0` inside item 9 (`QLPSVPRDDA`, `0x190A *DTAARA`, `8,192` B):
+
+| Archive | Physical Size | Records | Logical Size | Items (`packed=0`) | Record Checks (sample) | 128-Bit Global Checksum (`sandbox_rotl29_shuffle_128`) |
+|---|---:|---:|---:|---:|---|---|
+| `wmv8fp13` | `87,838,080` B | `166,360` | `0x513b000` | `10` (`QM.0002` `80.58 MB`) | `64 / 64` PASS | `verified` (`d5ba68add1b014c4a0a2785d3b13fd1d`) |
+| `wm82` | `177,454,464` B | `336,088` | `0xa41b000` | `10` (`QM.0002` `167.50 MB`) | `64 / 64` PASS | `verified` (`0980022c56dc9b9fc5a4e57cea785a01`) |
+
+Both real-corpus digests confirm that IBM i hashes `rec0[0x40:0x50]` in place (`zero_backup_slot=False`) after restoring `stream[-16:]` from `rec0[0x40:0x50]`.
+
 ---
 
 ## Validation and limitations
@@ -233,7 +246,7 @@ Earlier references include the [SAVF format description](https://try-as400.pocne
 
 | Module | Responsibility |
 |---|---|
-| `ablation/ibm_timi/savf.py` | Record checksums, 128-bit `sandbox_rotl29_shuffle_128` global checksum verification, logical streams, item inventory/extraction, and QZRDPACK header integration |
+| `ablation/ibm_timi/savf.py` | Record checksums, constant-memory `GlobalChecksumHasher` & `stream_savf`, 128-bit `sandbox_rotl29_shuffle_128` verification, logical streams, item inventory/extraction, and QZRDPACK header integration |
 | `ablation/ibm_timi/qzrdpack.py` | QZRDPACK descriptor validation, 528-byte logical record accounting, `0x03000080` chunk framing, and truncation detection with opaque payload boundary |
 | `ablation/ibm_timi/catalogue.py` | Bounded legacy catalogue location, validation, and descriptor recovery |
 | `ablation/ibm_timi/program.py` | Object headers, layout dispatch, non-CL pointers, bounded code extraction, and PowerPC AS dispatch hook |
@@ -241,7 +254,7 @@ Earlier references include the [SAVF format description](https://try-as400.pocne
 | `ablation/ibm_timi/odt.py` | Full IBM Program Object Specification ODV+OES parser (all 8 object types) and OES byte-coverage tracking |
 | `ablation/ibm_timi/opm.py` | OPM sections/templates, MI component extraction, 15-opcode TIMI decoder, linear disassembly, and PCO/SEPT call annotation |
 | `ablation/ibm_timi/sept.py` | Grounded PCO/SEPT runtime role catalog (`{277, 312, 313, 314, 316, 334}`) and ODT pointer-chain detection |
-| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `catalogue-info`, `program-info`, `program-extract`, `ppc-disasm`, `opm-decode`, `opm-odt`, `opm-disasm`, and `qzrd-info` commands |
+| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `savf-stream-info`, `savf-stream-extract`, `catalogue-info`, `program-info`, `program-extract`, `ppc-disasm`, `opm-decode`, `opm-odt`, `opm-disasm`, and `qzrd-info` commands |
 | `ablation/ibm_timi/io_utils.py` | Exclusive/no-follow output handling |
 | `ablation/ibm_timi/errors.py` | Format, unsupported-format, and safety exceptions |
 | `tests/test_ibm_timi.py` | SAVF/QZRDPACK synthetic, negative, CLI, and corpus-golden tests |
