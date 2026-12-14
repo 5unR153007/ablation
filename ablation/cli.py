@@ -24,6 +24,7 @@ Usage:
     ablation ltx      <target>              Vivado .ltx (JSON/XML) and ChipScope .cdc debug-probe analyzer
     ablation aximap   <target>              Xilinx Vivado .bd/.tcl, IP-XACT/VHDL regmap, and DTBO UIO correlator
     ablation daq      <target>              CERN HSIO 0x8765 wire dissector and FELIX/Wupper PCIe DMA auditor
+    ablation xsa      <target>              Xilinx .xsa/.hwh/.mmi, MicroBlaze PLM/PSM ELF, and PetaLinux auditor
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -718,6 +719,21 @@ def cmd_daq(args):
     try:
         report = analyze_daq_target(target, max_stored_packets=max_pkts)
     except HsioWupperDaqError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
+
+
+def cmd_xsa(args):
+    from ablation.analyzers.xilinx_xsa import XilinxXsaError, analyze_xsa_target
+
+    target = _require_binary(args.target)
+    try:
+        report = analyze_xsa_target(target)
+    except XilinxXsaError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -2736,6 +2752,16 @@ def main():
     p_daq.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
                        help='emit JSON to stdout or write to FILE')
     p_daq.set_defaults(func=cmd_daq)
+
+    # xsa
+    p_xsa = sub.add_parser(
+        'xsa',
+        help='analyze Xilinx/AMD .xsa, .hwh, .mmi, MicroBlaze PLM/PSM .elf, and PetaLinux project-spec archives',
+    )
+    p_xsa.add_argument('target', help='.xsa, .mmi, .hwh, MicroBlaze .elf, or PetaLinux project-spec directory/.tar.gz')
+    p_xsa.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                       help='emit JSON to stdout or write to FILE')
+    p_xsa.set_defaults(func=cmd_xsa)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')

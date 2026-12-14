@@ -168,6 +168,7 @@
 | [**Xilinx AXI / UIO**](docs/reference-modules/xilinx-axi-bd.md) | [1](ablation/analyzers/xilinx_axi_bd.py) | Correlates Vivado `.bd`/`.tcl` AXI maps, IP-XACT and VHDL/Verilog register banks, DTBO `generic-uio` overlays, and userland ELF consumers (`ablation aximap`) |
 | [**Xilinx Bitfile**](docs/reference-modules/xilinx-bitfile.md) | [1](ablation/analyzers/xilinx_bitfile.py) | Parses `.bit` and raw/Bootgen/word-swapped/bit-reversed `.bit.bin` bitstreams (`from_raw`), ZynqMP IDCODEs, and `diff_payload()` |
 | [**Xilinx LTX / CDC**](docs/reference-modules/xilinx-ltx.md) | [1](ablation/analyzers/xilinx_ltx.py) | Parses Vivado JSON/XML `.ltx` and ChipScope `.cdc` debug probes, NoC apertures, VIO injection nets, and `.bit`/`.pdi` pairs (`ablation ltx`) |
+| [**Xilinx XSA / PLM**](docs/reference-modules/xilinx-xsa.md) | [1](ablation/analyzers/xilinx_xsa.py)&nbsp;[2](ablation/analyzers/versal_pdi.py)&nbsp;[3](ablation/analyzers/xilinx_npi.py) | Audits Xilinx `.xsa`/`.hwh`/`.bda` handoffs, `.mmi` BRAM placement, MicroBlaze `plm.elf`/`psm_fw.elf` CFGs, 4-SLR SSI PDIs, and PetaLinux `project-spec` configs (`ablation xsa`) |
 
 </details>
 

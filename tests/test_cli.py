@@ -978,5 +978,60 @@ def test_daq_cli_pcap_regmap_and_source_tree_modes(tmp_path, capsys):
     assert any(f['finding_id'] == 'DAQ-DRV-ARBITRARY-PHYS-MMAP' for f in adata['findings'])
 
 
+def test_xsa_cli_xsa_mmi_elf_and_project_spec_modes(tmp_path, capsys):
+    import json
+    import sys
+    from unittest.mock import patch
+    from tests.test_xilinx_xsa import (
+        SAMPLE_MMI_VERSAL_XML,
+        build_synthetic_microblaze_elf,
+        build_synthetic_project_spec_tar_bytes,
+        build_synthetic_xsa_bytes,
+    )
+
+    # 1. XSA human-readable summary mode
+    xsa_path = tmp_path / 'system.xsa'
+    xsa_path.write_bytes(build_synthetic_xsa_bytes())
+    with patch.object(sys, 'argv', ['ablation', 'xsa', str(xsa_path)]):
+        cli.main()
+    out_txt = capsys.readouterr().out
+    assert 'XilinxXsaReport: system.xsa' in out_txt
+    assert 'xcvp1802-lsvc4072-2MP-e-S' in out_txt
+    assert 'ipb_axi[Reg]' in out_txt
+
+    # 2. MMI --json stdout mode
+    mmi_path = tmp_path / 'design.mmi'
+    mmi_path.write_text(SAMPLE_MMI_VERSAL_XML, encoding='utf-8')
+    with patch.object(sys, 'argv', ['ablation', 'xsa', str(mmi_path), '--json']):
+        cli.main()
+    mdata = json.loads(capsys.readouterr().out)
+    assert mdata['report_type'] == 'xilinx_mmi'
+    assert mdata['total_bram_primitives'] == 2
+    assert mdata['total_capacity_bytes'] == 8192
+
+    # 3. MicroBlaze PLM ELF --json stdout mode
+    elf_path = tmp_path / 'plm.elf'
+    elf_path.write_bytes(build_synthetic_microblaze_elf())
+    with patch.object(sys, 'argv', ['ablation', 'xsa', str(elf_path), '--json']):
+        cli.main()
+    edata = json.loads(capsys.readouterr().out)
+    assert edata['report_type'] == 'microblaze_elf'
+    assert edata['role'] == 'versal_pmc_ppu_plm'
+    assert 'XPlmi_SsitSyncSlaves' in edata['ssit_slr_symbols']
+
+    # 4. PetaLinux project-spec.tar.gz --json FILE mode
+    tar_path = tmp_path / 'project-spec.tar.gz'
+    tar_path.write_bytes(build_synthetic_project_spec_tar_bytes())
+    out_json = tmp_path / 'xsa_report.json'
+    with patch.object(sys, 'argv', ['ablation', 'xsa', str(tar_path), '--json', str(out_json)]):
+        cli.main()
+    assert 'JSON written to' in capsys.readouterr().out
+    pdata = json.loads(out_json.read_text())
+    assert pdata['source_kind'] == 'project_spec_tar'
+    assert pdata['petalinux_audit']['ethernet_mac'] == 'e0:dd:cc:bb:aa:b5'
+    assert any(f['finding_id'] == 'XSA-ROOTFS-DEFAULT-CREDENTIALS' for f in pdata['findings'])
+
+
+
 
 
