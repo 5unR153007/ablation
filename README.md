@@ -2,30 +2,6 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
 
-**ABL∀TION** is a deterministic binary reverse-engineering, decompilation, and formal verification workbench built by [Nuclide Research](https://www.nuclide-research.com/). It unifies static lifters across **37+ instruction set architectures**, Z3 symbolic path solving, **CellGemma** zero-token boilerplate subtraction, the native **GEM (Graphics Environment Manager)** spatial investigation lab, and the **Zoe** `$0` local AI and equation-partitioned slice router (`91.26%` paid-token reduction).
-
-| Layer | Architecture & Verified Scope |
-| :--- | :--- |
-| **37+ ISA Decompilers & Lifters** | 21 CPU families (x86/x64, ARM/AArch64, MIPS/nanoMIPS, PowerPC/VLE/PPC476, RISC-V, LoongArch64, PA-RISC, Alpha AXP, ARC, S/390 & z/OS, IBM i TIMI, AIX XCOFF, SunOS SPARC, MC88100, 8051), 6 automotive/industrial ECUs (TriCore TC1.6x, C166/C167 + CAN, M68K/CPU32, SH-2A, TI C28x, V850/RH850), Xilinx Versal CDO/WDB silicon traces, ArkTS, BEAM, Android DEX-to-JNI, and MicroPython `.mpy`. |
-| **Deterministic Pre-Filtering (`$0` Tokens)** | `BinaryContext` SHA-256 caching reloads 50 MB ARM64 targets in `< 200 ms`; `CellGemma` subtracts 20 `libc`/RTOS primitives and isolates vulnerability slices via Edmonds-Karp CFG min-cut before an LLM runs; `GoFuncTable` (`pclntab`) lifts stripped Go search from `0.20` to `0.70+`; `DTWMatcher` + STOMP matrix profiles match cross-compiler patches (`0.91` vs `0.65` 4-gram Jaccard). |
-| **GEM Native Workbench** | Embeds your own CLI agent (Claude, Codex, Gemini, Kimi, or local models) beside a live spatial investigation tree with verifiable Cairo/SVG/VDI geometry (`1e-8 px` SVD Procrustes landmark precision), live custom module synthesis (`Alt+M` via `FORGE` AST gating), and WCAG AA/AAA keyboard accessibility. |
-| **Zoe Stability & Security Net** | Wraps every local or bring-your-own-agent session in `ZoeSafetyNet` (`ablation/zoe_stem/safety_net.py`): NFKD homoglyph normalization, untrusted binary-string fencing against indirect prompt injection, `shell=False` execution, loopback SSRF checks, outbound DLP redaction, Kloster `A_tau(p)` / `K_phi(p)` uncertainty checks, and CNSA 2.0 SHA-384 Merkle receipts. |
-| **Licensing & Field Adoption** | Source licensed under `GPL-3.0-or-later` (third-party notices in [`LICENSES-AND-ATTRIBUTIONS.md`](LICENSES-AND-ATTRIBUTIONS.md); commercial distribution and licensing details at [nuclide-research.com/ablation](https://www.nuclide-research.com/ablation/)). Adopted internally by the **Cisco Product Security Incident Response Team (PSIRT)** following coordinated vulnerability disclosures across 6 published CVEs (up to **CVSS 9.0 Critical**). |
-
-### Quick Start & CLI Entry Points
-
-Constitutional runtime invariants enforced across CLI and UI: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`, `external_actions=0`.
-
-```bash
-ablation gui <binary>                          # Launch GEM Lab (left) + Zoe Stability & Security terminal (right)
-ablation headless <bin...> --sarif out.sarif   # Headless CI/CD batch triage with SARIF 2.1.0 & SHA-384 Merkle receipts
-ablation zoe --repl                            # Interactive Zoe session (/module /safety /sisters /os /autonomy)
-ablation zoe --mode zoe-partition --escalate-to agy "..." # Zoe $0 local pass + Edmonds-Karp min-cut slice escalation (91.3% token savings)
-ablation module create <name> --binary <bin> --register   # Synthesize, AST-verify & register a custom RE module live
-ablation safety --prompt "..." --json          # Run ZoeSafetyNet DLP, prompt-fencing & uncertainty audit
-ablation --accessible --no-color --help        # Screen-reader and NO_COLOR accessible CLI output
-```
-
 ![GEM native workbench demo](assets/demos/gem-workbench-demo.gif)
 
 ## Capabilities

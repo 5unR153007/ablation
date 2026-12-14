@@ -328,7 +328,8 @@ class DocsAndComplianceTests(unittest.TestCase):
         self.assertFalse((ROOT / "docs" / "reference-modules" / "binary-ninja-plugin.md").exists())
         self.assertNotIn("MCP server coming soon", claude_code_doc)
 
-        for doc_name, doc_text in (("README", readme_doc), ("safety-manual", safety_doc)):
+        agents_doc = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for doc_name, doc_text in (("AGENTS", agents_doc), ("safety-manual", safety_doc)):
             for flag in (
                 "advisory_only=True",
                 "clinical_action_authorized=False",
