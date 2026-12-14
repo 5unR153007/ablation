@@ -647,6 +647,8 @@ class BinaryContext:
 
         if len(data) >= 128 and data[:2] in (b'\x02\x0b', b'\x02\x10', b'\x02\x11', b'\x02\x14') and data[2:4] in (b'\x01\x04', b'\x01\x07', b'\x01\x08', b'\x01\x0b', b'\x01\x0d', b'\x01\x0e'):
             return cls._build_som(data, path, sha)
+        if len(data) >= 24 and data[:2] == b'\x83\x01':
+            return cls._build_alpha_ecoff(data, path, sha)
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
 
@@ -3136,6 +3138,64 @@ class BinaryContext:
                 owner = call['owner_start'] if call['owner_start'] is not None else section.va
                 label = call['name'] or f'sub_{target:08x}'
                 edges.append((owner, target, label))
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── DEC Alpha OSF/1 / Tru64 ECOFF support ─────────────────────────────────
+
+    @classmethod
+    def _build_alpha_ecoff(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.alpha import parse_alpha_ecoff
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            image = parse_alpha_ecoff(data, path)
+        except Exception:
+            return ctx
+
+        ctx.arch = 'alpha'
+        if image.aout_header:
+            ctx.base_va = image.aout_header['text_start']
+        elif image.sections:
+            ctx.base_va = min((s.vaddr for s in image.sections if s.vaddr), default=0)
+
+        for ext in image.hdrr_externals:
+            if ext.name and ext.value and ext.st in (6, 14):
+                ctx.exports.setdefault(ext.name, ext.value)
+        for sym in image.dynsym:
+            if not sym.name:
+                continue
+            if sym.is_undefined:
+                if sym.got_va:
+                    ctx.plt[sym.got_va] = sym.name
+                if sym.value:
+                    ctx.plt[sym.value] = sym.name
+            elif sym.is_function and sym.value:
+                ctx.exports.setdefault(sym.name, sym.value)
+
+        for sec in image.sections:
+            if sec.name in ('.rdata', '.rconst', '.data', '.sdata') and sec.has_file_data:
+                _extract_strings_into(data[sec.file_offset:sec.file_offset + sec.size], sec.vaddr, ctx.strings)
+
+        starts = {p.begin_va for p in image.procedures} | set(image.hdrr_pdr_addrs)
+        if image.entry:
+            starts.add(image.entry)
+        ctx.func_starts = sorted(starts)
+
+        edges: List[Tuple[int, int, str]] = []
+        text = image.section('.text')
+        if text is not None and text.has_file_data:
+            for call in image.call_sites(text.vaddr, text.end_va):
+                target = call['got_va'] if (call['got_va'] and call['resolution'] == 'got_dynsym') else call['target_va']
+                if target is None:
+                    continue
+                owner = call['owner_start'] if call['owner_start'] is not None else text.vaddr
+                label = call['name'] or f'sub_{target:012x}'
+                edges.append((owner, target, label))
+
         ctx.call_edges = edges
         ctx._build_indices()
         return ctx

@@ -9,6 +9,7 @@ Usage:
     ablation taint    <binary> --flow-sensitive        CFG MFP + interprocedural (most precise)
     ablation overflow <binary>              ARM32 integer overflow scan (MUL -> malloc without check)
     ablation hpux     info|imports|disassemble|calls|functions  HP-UX SOM / PA-RISC
+    ablation alpha    info|sections|imports|exports|procedures|disassemble|calls|inventory  DEC Alpha Tru64 ECOFF
     ablation sunos    info|calls|render|dispatch    SunOS SPARC a.out
     ablation window   <binary> <va>         annotated disassembly window around a VA
     ablation profile  <binary> <va>         full function profile: strings + call args + sinks
@@ -250,6 +251,12 @@ def cmd_hpux(args):
     from ablation.hpux.cli import main as hpux_main
 
     return hpux_main(args.arguments)
+
+
+def cmd_alpha(args):
+    from ablation.alpha.cli import main as alpha_main
+
+    return alpha_main(args.arguments)
 
 
 def cmd_sunos(args):
@@ -2590,6 +2597,11 @@ def main():
     p_hpux = sub.add_parser('hpux', help='HP-UX SOM and PA-RISC analysis')
     p_hpux.add_argument('arguments', nargs=argparse.REMAINDER, help='info, imports, disassemble, calls, or functions arguments')
     p_hpux.set_defaults(func=cmd_hpux)
+
+    # alpha
+    p_alpha = sub.add_parser('alpha', help='DEC Alpha OSF/1 and Tru64 ECOFF analysis')
+    p_alpha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, sections, libraries, imports, exports, symbols, procedures, disassemble, calls, or inventory arguments')
+    p_alpha.set_defaults(func=cmd_alpha)
 
     # sunos
     p_sunos = sub.add_parser('sunos', help='SunOS SPARC a.out analysis')

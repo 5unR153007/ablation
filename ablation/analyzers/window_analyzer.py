@@ -66,10 +66,32 @@ class _PaRiscDisassembler:
             )
 
 
+class _AlphaDisassembler:
+    def __init__(self, decoder):
+        self.decoder = decoder
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        for offset in range(0, len(data) - len(data) % 4, 4):
+            instruction = self.decoder.decode(struct.unpack_from('<I', data, offset)[0], address + offset)
+            yield SimpleNamespace(
+                address=instruction.va,
+                mnemonic=instruction.mnemonic,
+                op_str=instruction.operands.strip(),
+                bytes=instruction.raw.to_bytes(4, 'little'),
+                size=4,
+                branch_target=instruction.target_va,
+                is_call=instruction.is_call,
+            )
+
+
 def _elf_arch(data: bytes) -> str:
-    """Return arch string from ELF e_machine or XCOFF/SOM magic, respecting byte order."""
+    """Return arch string from ELF e_machine or XCOFF/SOM/ECOFF magic, respecting byte order."""
     if len(data) >= 128 and data[:2] in (b'\x02\x0b', b'\x02\x10', b'\x02\x11', b'\x02\x14') and data[2:4] in (b'\x01\x04', b'\x01\x07', b'\x01\x08', b'\x01\x0b', b'\x01\x0d', b'\x01\x0e'):
         return 'pa-risc'
+    if len(data) >= 24 and data[:2] == b'\x83\x01':
+        return 'alpha'
     if len(data) < 20:
         return 'x86_64'
     if data[:2] == b'\x01\xdf':   # XCOFF32
@@ -333,9 +355,13 @@ class WindowAnalyzer:
         self._direct_calls: List[Tuple[int, int, str]] = []
         self._sections = []
         self._som = None
+        self._alpha = None
+        self._alpha_got_calls: Dict[int, Tuple[int, str]] = {}
         self._func_starts = set()
         if self.arch == 'pa-risc' and data:
             self._load_som()
+        elif self.arch == 'alpha' and data:
+            self._load_alpha_ecoff()
         elif self.arch in ('mips32', 'mips64') and data:
             self._load_mips()
         elif _LIEF_OK and data:
@@ -383,6 +409,38 @@ class WindowAnalyzer:
         for section in self._som.subspaces:
             if section.name in ('$LIT$', '$DATA$', '$STATICDATA$', '$SHORTDATA$', '$SHORTSTATICDATA$') and section.initialized_size:
                 _extract_strings_into(self.data[section.file_offset:section.file_offset + section.initialized_size], section.va, self.strings)
+
+    def _load_alpha_ecoff(self) -> None:
+        from ablation.alpha import parse_alpha_ecoff
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        self._alpha = parse_alpha_ecoff(self.data, self.path or '<memory>')
+        self.base_va = self._alpha.aout_header['text_start'] if self._alpha.aout_header else 0
+        text = self._alpha.section('.text')
+        if text is not None:
+            self._text_start = text.vaddr
+            self._text_end = text.end_va
+        self._is_pie = self._alpha.is_shared_library
+        self._sections = [
+            (sec.vaddr, sec.file_offset, sec.size)
+            for sec in self._alpha.sections if sec.has_file_data
+        ]
+        self._func_starts = {p.begin_va for p in self._alpha.procedures} | set(self._alpha.hdrr_pdr_addrs)
+        if self._alpha.entry:
+            self._func_starts.add(self._alpha.entry)
+        for sym in self._alpha.dynsym:
+            if not sym.name:
+                continue
+            if sym.is_undefined:
+                if sym.got_va:
+                    self.plt[sym.got_va] = sym.name
+                if sym.value:
+                    self.plt[sym.value] = sym.name
+            elif sym.is_function and sym.value:
+                self.plt.setdefault(sym.value, sym.name)
+        for sec in self._alpha.sections:
+            if sec.name in ('.rdata', '.rconst', '.data', '.sdata') and sec.has_file_data:
+                _extract_strings_into(self.data[sec.file_offset:sec.file_offset + sec.size], sec.vaddr, self.strings)
 
     def _load_mips(self) -> None:
         from elftools.elf.elffile import ELFFile
@@ -895,6 +953,8 @@ class WindowAnalyzer:
         if self._md is None:
             if self.arch == 'pa-risc':
                 self._md = _PaRiscDisassembler(self._som.decoder)
+            elif self.arch == 'alpha':
+                self._md = _AlphaDisassembler(self._alpha.decoder)
             elif self.arch == 'arm32':
                 self._md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
             elif self.arch == 'arm64':
@@ -981,6 +1041,11 @@ class WindowAnalyzer:
 
         lines: List[str] = []
         self._direct_calls = []
+        alpha_calls: Dict[int, dict] = {}
+        if self.arch == 'alpha' and self._alpha is not None and start_va % 4 == 0:
+            alpha_calls = {
+                c['va']: c for c in self._alpha.call_sites(start_va, start_va + len(chunk))
+            }
         md = self._cs()
         for insn in md.disasm(chunk, start_va):
             mnemonic = insn.mnemonic
@@ -997,6 +1062,9 @@ class WindowAnalyzer:
                     annotations.append("[FUNC_START?]")
             elif self.arch == 'pa-risc' and addr in self._func_starts:
                 annotations.append("[FUNC_START?]")
+            elif self.arch == 'alpha' and addr in self._func_starts:
+                nm = self._alpha.symbol_at_va(addr) if self._alpha else None
+                annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
 
             if self.arch == 'x86_64':
                 call_mnems = {'call'}
@@ -1006,11 +1074,22 @@ class WindowAnalyzer:
                 call_mnems = {'jal', 'jalr'}
             elif self.arch == 'pa-risc':
                 call_mnems = {'b', 'bl', 'ble', 'bve'}
+            elif self.arch == 'alpha':
+                call_mnems = {'bsr', 'jsr', 'jsr_coroutine'}
             else:
                 call_mnems = {'bl', 'blx', 'blr'}
             if mnemonic.lower().split('.')[0] in call_mnems:
                 if self.arch == 'pa-risc':
                     target = insn.branch_target if insn.is_call else None
+                elif self.arch == 'alpha':
+                    target = insn.branch_target if insn.is_call else None
+                    if target is None and addr in alpha_calls:
+                        ac = alpha_calls[addr]
+                        if ac.get('got_va') and ac.get('name'):
+                            target = ac['got_va']
+                            self._direct_calls.append((addr, target, ac['name']))
+                            annotations.append(f"GOT -> {ac['name']}")
+                            target = None
                 else:
                     try:
                         target_text = op_str.strip().split(',')[0].strip().lstrip('#')
@@ -1094,7 +1173,7 @@ class WindowAnalyzer:
         """
         if self.arch in ('arm32', 'arm64'):
             return call_site_va - search_back
-        if self.arch == 'pa-risc':
+        if self.arch in ('pa-risc', 'alpha'):
             candidates = [start for start in self._func_starts if call_site_va - search_back <= start <= call_site_va]
             return max(candidates) if candidates else call_site_va - search_back
         try:
