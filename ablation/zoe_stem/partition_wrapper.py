@@ -950,7 +950,6 @@ if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrappe
         stem = dict(getattr(res, "stem_decision", None) or {})
         existing_gate = stem.get("whitebox_control_gate")
         if isinstance(existing_gate, dict) and context:
-            # Enrich with Edmonds-Karp CFG slice when gate escalated.
             if not existing_gate.get("commit_local_zero_cost") and not existing_gate.get("crux_slice"):
                 crux = _v31_edmonds_karp_crux_slice(context)
                 existing_gate = dict(existing_gate)

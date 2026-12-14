@@ -1,7 +1,7 @@
-"""White-box LLM output-distribution control gate and Edmonds-Karp CFG crux partitioner.
+"""White-box LLM output-distribution control gate and Edmonds-Karp CFG crux partitioner (v36).
 
 Zero-dependency stdlib implementation of:
-  - Exact Top-K logprob simplex reconstruction over vocabulary size N.
+  - Exact Top-K logprob simplex reconstruction over vocabulary size N (default 151,936).
   - Accessible Volume A_tau(p) with exact Pigeonhole / superlevel tail bounds.
   - Layer-cake sorted-knot quadrature kappa_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau).
   - Zero-log Schur-convex 1-Lipschitz quartic sharpness bounds [Phi_4_min, Phi_4_max].
@@ -12,7 +12,7 @@ Zero-dependency stdlib implementation of:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -175,12 +175,7 @@ def reconstruct_topk_simplex(
 
 
 def accessible_volume_bounds(simplex: SimplexSlice, tau: float = DEFAULT_TAU) -> tuple[int, int, bool]:
-    """Compute exact integer bounds [A_tau_min, A_tau_max] and exactness flag under top-K truncation.
-
-    Because probabilities are sorted p_1 >= ... >= p_K >= p_j (j > K), every hidden tail coordinate
-    satisfies p_j <= min(p_K, p_tail). Whenever min(p_K, p_tail) <= tau (guaranteed for K=16, tau=0.16
-    since p_16 <= 1/16 = 0.0625 < 0.16), zero hidden tokens can exceed tau and A_tau is exact.
-    """
+    """Compute exact integer bounds [A_tau_min, A_tau_max] and Pigeonhole exactness flag."""
     if tau < 0.0:
         return (simplex.vocab_size, simplex.vocab_size, True)
     if tau >= 1.0:
@@ -199,10 +194,8 @@ def accessible_volume_bounds(simplex: SimplexSlice, tau: float = DEFAULT_TAU) ->
     if tau == 0.0:
         return (obs + (1 if simplex.p_tail > 0.0 else 0), obs + tail_slots, False)
 
-    # Strict inequality p_j > tau allows at most ceil(p_tail / tau) - 1 coordinates.
     ratio = simplex.p_tail / tau
-    max_extra = max(0, math.ceil(ratio - 1e-15) - 1)
-    max_extra = min(tail_slots, max_extra)
+    max_extra = min(tail_slots, max(0, math.ceil(ratio - 1e-15) - 1))
     return (obs, obs + max_extra, max_extra == 0)
 
 
@@ -210,12 +203,7 @@ def layer_cake_functional(
     probs: Sequence[float],
     phi: Callable[[float], float],
 ) -> float:
-    """Evaluate kappa_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau) via exact sorted-knot quadrature.
-
-    Requires phi(0) = 0 and phi continuous on [0, 1]. Uses telescoping knot increments:
-      int_0^1 phi'(tau) A_tau(p) d(tau) = sum_{m=1}^M m * (phi(q_m) - phi(q_{m+1}))
-    for sorted non-zero probabilities q_1 >= q_2 >= ... >= q_M > q_{M+1} = 0.
-    """
+    """Evaluate kappa_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau) via exact sorted-knot quadrature."""
     pos = sorted((float(p) for p in probs if p > 0.0), reverse=True)
     if not pos:
         return 0.0
@@ -284,12 +272,7 @@ def brier_divergence_bounds(
     simplex: SimplexSlice,
     reference_probs: Mapping[str, float] | None = None,
 ) -> tuple[float, float, float, float]:
-    """Compute exact bounds on 1-Lipschitz normalized Brier divergence D_K(p, r) = 0.5 * ||p - r||_2^2.
-
-    When reference_probs is None, uses the canonical unimodal Dirac reference r = e_1 on the
-    argmax coordinate (measuring departure from sharp deterministic consensus).
-    Returns (d_k_min, d_k_max, raw_l2_sq_min, raw_l2_sq_max).
-    """
+    """Compute exact bounds on 1-Lipschitz normalized Brier divergence D_K(p, r) = 0.5 * ||p - r||_2^2."""
     tail_min_sq, tail_max_sq = _tail_l2_sq_bounds(simplex)
 
     if reference_probs is None:
@@ -320,7 +303,6 @@ def brier_divergence_bounds(
     unmatched_ref_l2 = math.sqrt(max(unmatched_ref_sq, 0.0))
     tail_max_l2 = math.sqrt(max(tail_max_sq, 0.0))
 
-    # By Cauchy-Schwarz: 0 <= sum_{i>K} p_i r_i <= ||p_tail||_2 * ||r_tail||_2
     cross_max = min(simplex.p_tail * ref_tail_mass, tail_max_l2 * max(unmatched_ref_l2, ref_tail_mass))
     raw_min = max(0.0, head_sq + tail_min_sq + unmatched_ref_sq - 2.0 * cross_max)
     raw_max = head_sq + tail_max_sq + max(unmatched_ref_sq, ref_tail_mass * ref_tail_mass)
@@ -328,7 +310,7 @@ def brier_divergence_bounds(
 
 
 def shannon_entropy_bounds_nats(simplex: SimplexSlice) -> tuple[float, float]:
-    """Compute exact Schur-concave Shannon entropy bounds [H_min, H_max] in nats under top-K truncation."""
+    """Compute exact Schur-concave Shannon entropy bounds [H_min, H_max] in nats."""
     head_h = -sum(p * math.log(p) for p in simplex.probs if p > 0.0)
     tail_slots = max(0, simplex.vocab_size - simplex.k_observed)
     p_tail = simplex.p_tail
@@ -434,7 +416,6 @@ def edmonds_karp_crux_slice(context: Mapping[str, Any] | None) -> CruxSliceResul
                 v = u_prev
             max_flow += bottleneck
 
-    # Residual reachability from entry defines the exact min-cut partition (S, V \ S).
     s_side: set[str] = {entry}
     q_res: deque[str] = deque([entry])
     while q_res:
@@ -451,7 +432,6 @@ def edmonds_karp_crux_slice(context: Mapping[str, Any] | None) -> CruxSliceResul
             if u in s_side and v not in s_side and (u, v) not in min_cut_edges:
                 min_cut_edges.append((u, v))
 
-    # Intersect forward-reachable from entry with backward-co-reachable to sink, pruning pure CRT blocks.
     fwd: set[str] = {entry}
     qf: deque[str] = deque([entry])
     while qf:
@@ -480,7 +460,6 @@ def edmonds_karp_crux_slice(context: Mapping[str, Any] | None) -> CruxSliceResul
         retained = [entry, sink] if entry != sink else [entry]
     pruned = [n for n in nodes_order if n not in retained]
 
-    # Compress disassembly: collapse NOP/alignment sleds and keep causal call/branch/sink lines.
     kept_lines: list[str] = []
     nop_run = 0
     for line in raw_disasm.splitlines():
@@ -562,17 +541,7 @@ def evaluate_whitebox_gate(
     context: Mapping[str, Any] | None = None,
     inputs_are_probs: bool = False,
 ) -> WhiteBoxGateVerdict:
-    """Evaluate the deterministic 3-invariant zero-cost gate on live top-K token distributions.
-
-    Accepts either:
-      - OpenAI / llama-server `choices[0]["logprobs"]["content"]` list of token-step dicts, or
-      - A single token step's `top_logprobs` list (`[{"token": ..., "logprob": ...}, ...]`,
-        `[(tok, logprob), ...]`, or raw logprobs/probabilities).
-
-    Gate commits locally at $0.00 cost iff:
-      A_tau_max(p) == 1  and  Phi_4_min(p) >= 0.60  and  D_K_max(p, r) <= 0.24
-    Otherwise escalates only the Edmonds-Karp min-cut residual CFG slice.
-    """
+    """Evaluate the deterministic 3-invariant zero-cost gate on live top-K token distributions."""
     cfg = config or WhiteBoxGateConfig()
     anchor_token = "step_0"
     step_count = 1
