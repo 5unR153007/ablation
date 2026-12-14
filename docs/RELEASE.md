@@ -2,9 +2,9 @@
 
 ## v3.0.0
 
-### Flat $200 perpetual release, Zoe Safety Net, Custom Module Builder, and Accessibility
+### Perpetual release, Zoe Safety Net, Custom Module Builder, and Accessibility
 
-- **Single flat `$200` one-time purchase (`ablation/tiers.py`):** One perpetual license for everyone including teams, keep forever with updates included when released. Removed all free tiers, monthly/annual subscriptions, and paid add-ons.
+- **Perpetual licensing metadata (`ablation/tiers.py`):** Unified perpetual licensing for individuals and teams with zero subscriptions and zero paid add-ons (commercial details live at `nuclide-research.com/ablation`).
 - **Zoe Stability & Security Safety Net (`ablation/zoe_stem/safety_net.py`, `ablation safety`):** Optimized Zoe for Ablation with documented safety backgrounds including Kloster's `A(S)` Autonomy Equation, Operational Metacognition `A_tau(p)` & `K_phi(p)`, Theorem 15 consensus/abstention, NFKD homoglyph & DLP firewall, and CNSA 2.0 SHA-384 Merkle receipts, along with objective safety measurements and all 7 constitutional invariants: `advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, and `l5_agi_qualified=False`.
 - **BYO any-LLM & own-agent support with zero MCP/plugin modes:** Removed all MCP (`--mode mcp` and `--mcp-cmd`) and disassembler plugin (`binja_plugin.py`) modes and docs. Users can bring any model ID, endpoint, or external AI agent CLI at their own risk while Ablation supplies the reverse-engineering utility and Zoe safety net.
 - **Live Custom Module Builder (`ablation module create`, GEM Lab `Build Custom Module`):** Analysts can scaffold, AST-validate, SHA-256 verify, and register custom `scanner`, `parser`, `taint`, and `analyzer` modules directly while reverse engineering.

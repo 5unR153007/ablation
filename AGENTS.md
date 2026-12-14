@@ -7,7 +7,7 @@ Universal operational guide for any coding agent or LLM working with Ablation (G
 Binary reverse-engineering toolkit for stripped firmware, legacy operating systems, and native executables. No symbols. No source. Works with any coding agent, any OpenAI/Anthropic/Gemini/Bedrock/local LLM endpoint, or completely offline at 0 cloud tokens via `ablation.zoe_stem`.
 
 **Version:** 3.0.0. Install: `pip install -e ~/ablation/`
-**Pricing:** Single flat **$200 one-time purchase** (teams & updates included, keep forever; zero free tier, zero subscriptions).
+**License:** `GPL-3.0-or-later` (see `LICENSE` and `LICENSES-AND-ATTRIBUTIONS.md`; commercial licensing at `https://www.nuclide-research.com/ablation/`).
 **GitHub:** `Nicholas-Michael-Kloster/ablation` (via `Ablation-Tool` `gh` CLI profile). Zero MCP or plugin modes.
 
 ---

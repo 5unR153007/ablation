@@ -512,18 +512,19 @@ def test_ablation_analyzers_fast_import_star_export_and_wheel_excludes_cerotto(t
         assert banned not in joined_deps
 
 
-def test_flat_500_perpetual_pricing_safety_and_accessibility(tmp_path: Path) -> None:
+def test_perpetual_licensing_safety_and_accessibility(tmp_path: Path) -> None:
     tiers_proc = _run_cli(["tiers", "--json"])
     tiers = _parse_json_output(tiers_proc)
     assert tiers["contract"] == "ablation-tiers/v2"
-    assert tiers["price_usd"] == 200
-    assert tiers["free_tier_available"] is False
+    assert tiers["license_model"] == "perpetual"
+    assert "price_usd" not in tiers
     assert tiers["subscriptions_available"] is False
     assert tiers["teams_included"] is True
     assert tiers["updates_included"] is True
     assert tiers["keep_forever"] is True
     assert tiers["addons"] == []
     assert len(tiers["editions"]) == 1
+    assert "price" not in tiers["editions"][0]
 
     elf_path = _write_minimal_elf64(tmp_path / "safety_fixture.elf")
     safety_proc = _run_cli(["safety", "--binary", str(elf_path), "--json"])

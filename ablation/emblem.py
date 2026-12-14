@@ -87,7 +87,7 @@ def render_terminal_emblem(
     *,
     title: str = "ABL∀TION + GEM",
     subtitle: str = "Zoe (Stability & Security)",
-    detail: str = "Perpetual $200 | 0-Cloud-Token Ready",
+    detail: str = "0-Cloud-Token Ready",
     env: Mapping[str, str] | None = None,
     is_tty: bool | None = None,
 ) -> str:

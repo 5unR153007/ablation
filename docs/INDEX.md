@@ -313,7 +313,7 @@ Analyze hardware description language source files: extract constants, compare v
 | Document | |
 |---|---|
 | [Claude Code](integrations/claude-code.md) | Using Ablation inside a Claude Code session (CLI-first, zero MCP/plugin dependencies) |
-| [Commercial & Licensing](COMMERCIAL-AND-MONETIZATION.md) | Single flat $200 one-time purchase (teams & updates included, zero free tier, zero subscriptions) |
+| [Commercial & Licensing](COMMERCIAL-AND-MONETIZATION.md) | Dual-licensing scope, perpetual commercial distribution, and third-party attributions |
 | [Safety Manual](safety-manual.md) | ISO 26262 TCL3 qualification and Zoe Stability & Security safety net |
 | [Documentation Wiki](reference-modules/documentation-wiki.md) | Automatic, validated publication of the complete documentation library into a navigable GitHub Wiki |
 

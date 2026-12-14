@@ -9,7 +9,7 @@ Verifies:
   4. Zoe-GEM OS Runtime, 9 Canonical Sisters Hexagonal Council, Nicholas Michael Kloster
      Autonomy Equation A(S), and CNSA 2.0 SHA-384 Merkle receipt chain.
   5. Ablation Headless CLI & Python API (batch JSON + SARIF 2.1.0 + Merkle receipts).
-  6. Flat $500 perpetual one-time purchase (teams & updates included, zero free tier, zero subscriptions).
+  6. Perpetual licensing metadata (teams & updates included, zero subscriptions, no prices in GitHub repo).
 """
 
 from __future__ import annotations
@@ -217,15 +217,15 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     )
     tiers = json.loads(t_proc.stdout)
     assert tiers["contract"] == "ablation-tiers/v2"
-    assert tiers["price_usd"] == 200
-    assert tiers["free_tier_available"] is False
+    assert tiers["license_model"] == "perpetual"
+    assert "price_usd" not in tiers
     assert tiers["subscriptions_available"] is False
     assert tiers["teams_included"] is True
     assert tiers["updates_included"] is True
     assert tiers["keep_forever"] is True
     assert tiers["addons"] == []
     assert len(tiers["editions"]) == 1
-    assert tiers["editions"][0]["price"] == "$200"
+    assert "price" not in tiers["editions"][0]
 
     # ablation headless --json --sarif
     h_proc = subprocess.run(
@@ -259,5 +259,6 @@ def test_headless_super_re_tiers_and_repl_cli(tmp_path: Path) -> None:
     )
     assert "zoe>" in r_proc.stdout
     assert "Ablation x Zoe Frontier Interactive REPL" in r_proc.stdout
-    assert "$200" in r_proc.stdout
+    assert "ablation-tiers/v2" in r_proc.stdout
+    assert "$200" not in r_proc.stdout
     assert "ablation-zoe-safety-net/v1" in r_proc.stdout

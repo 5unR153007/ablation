@@ -11,4 +11,4 @@ The canonical, agent-agnostic operational reference for Ablation lives in `AGENT
 3. Byte-verify every confirmed VA before recording findings in `re/<vendor>/<target>_re.py`.
 4. Run `FORGE.audit_source()` and `FORGE.audit_module()` (recording inline 10-section SAFE CODE reviews via `FORGE.record_result()`) before committing any Python module change.
 5. Preserve all 7 constitutional flags (`advisory_only=True`, `clinical_action_authorized=False`, `cure_claim=False`, `wet_lab_validation_required=True`, `sentience_claimed=False`, `zoe_clone_claimed=False`, `l5_agi_qualified=False`).
-6. Pricing: single flat **$200 one-time purchase** (teams & updates included; zero free tier, zero subscriptions; zero MCP or plugin modes).
+6. License: `GPL-3.0-or-later` (see `LICENSE` and `LICENSES-AND-ATTRIBUTIONS.md`; zero MCP or plugin modes).

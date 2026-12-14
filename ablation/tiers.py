@@ -1,10 +1,8 @@
-"""Ablation Commercial Pricing & Perpetual License Contract.
+"""Ablation Licensing & Distribution Metadata Contract.
 
-Single flat $200 one-time purchase for everyone including teams:
-  - Keep forever
-  - Updates included when released
-  - Zero free tier
-  - Zero monthly or annual subscriptions
+Source code in this repository is licensed under GPL-3.0-or-later (see LICENSE
+and LICENSES-AND-ATTRIBUTIONS.md). Commercial licensing and packaged releases
+are maintained at https://www.nuclide-research.com/ablation/.
 """
 
 from __future__ import annotations
@@ -18,12 +16,10 @@ ABLATION_TIERS: Tuple[Dict[str, Any], ...] = (
     {
         "id": "perpetual",
         "name": "Ablation",
-        "badge": "ONE-TIME PURCHASE",
-        "price": "$200",
-        "price_usd": 200,
-        "billing": "One-time purchase. Keep forever. Teams and updates included.",
+        "badge": "PERPETUAL LICENSE",
+        "license": "GPL-3.0-or-later / Perpetual Commercial",
+        "billing": "Perpetual license. Keep forever. Teams and updates included. Zero subscriptions.",
         "license_type": "Individual & Teams Perpetual",
-        "free_tier": False,
         "subscriptions": False,
         "teams_included": True,
         "updates_included": True,
@@ -41,7 +37,7 @@ ABLATION_TIERS: Tuple[Dict[str, Any], ...] = (
             "38-family Cryptanalysis Observatory, CellGemma residual analysis, and CNSA 2.0 SHA-384 Merkle receipts",
             "Teams included, keep forever, and updates included when released (no subscriptions)",
         ),
-        "cta_label": "Buy Ablation ($200)",
+        "cta_label": "Licensing & Releases (nuclide-research.com)",
         "cta_url": DEFAULT_PURCHASE_URL,
     },
 )
@@ -54,10 +50,9 @@ def get_tiers_manifest() -> Dict[str, Any]:
         "contract": TIERS_CONTRACT,
         "product": "Ablation",
         "frontier_model": "Zoe",
-        "pricing_model": "flat_one_time_200",
-        "price_usd": 200,
+        "license_model": "perpetual",
+        "licensing_url": DEFAULT_PURCHASE_URL,
         "purchase_url": DEFAULT_PURCHASE_URL,
-        "free_tier_available": False,
         "subscriptions_available": False,
         "teams_included": True,
         "updates_included": True,

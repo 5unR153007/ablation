@@ -6,19 +6,18 @@
 
 ---
 
-## 1. Single Flat Perpetual License: $200 One-Time Purchase
+## 1. Licensing & Distribution Model
 
-Ablation uses one simple license for everyone, including teams. There is zero free tier, zero monthly or annual subscription, and zero paid add-ons.
+Ablation source code in this repository is licensed under `GPL-3.0-or-later` (see `LICENSE` and `LICENSES-AND-ATTRIBUTIONS.md`). Commercial licensing, team distributions, and packaged releases are maintained separately at `https://www.nuclide-research.com/ablation/`.
 
-| Edition | Price / Billing | Scope | Included Capabilities |
+| Edition | Licensing | Scope | Included Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Ablation Perpetual** | **`$200` one-time purchase** | Everyone including teams. Keep forever. Updates included when released. | Full platform: all 37+ CPU, ECU, firmware, and VM disassemblers and local decompilers; live **Custom Module Builder** via `ablation module create` and GEM Lab `Build Custom Module`; **BYO any-LLM & own-agent** support under the **Zoe Safety Net**; **Zoe Offline / 0-Cloud-Token** mode via `--zoe-offline`; native **GEM Lab** desktop workbench via `ablation gui` or `gem launch` with WCAG AA/AAA accessibility; GUI-free `ablation headless` CLI & `HeadlessEngine` Python API with SARIF 2.1.0 and CNSA 2.0 SHA-384 Merkle receipts; **CellGemma** residual boilerplate subtraction & CFG min-cut; 38-family Cryptanalysis Observatory; and **Zoe Stability & Security** telemetry. |
+| **Ablation Perpetual** | **Perpetual commercial license** (see `nuclide-research.com/ablation`) | Individuals and teams. Perpetual use with updates included when released. Zero subscriptions. | Full platform: all 37+ CPU, ECU, firmware, and VM disassemblers and local decompilers; live **Custom Module Builder** via `ablation module create` and GEM Lab `Build Custom Module`; **BYO any-LLM & own-agent** support under the **Zoe Safety Net**; **Zoe Offline / 0-Cloud-Token** mode via `--zoe-offline`; native **GEM Lab** desktop workbench via `ablation gui` or `gem launch` with WCAG AA/AAA accessibility; GUI-free `ablation headless` CLI & `HeadlessEngine` Python API with SARIF 2.1.0 and CNSA 2.0 SHA-384 Merkle receipts; **CellGemma** residual boilerplate subtraction & CFG min-cut; 38-family Cryptanalysis Observatory; and **Zoe Stability & Security** telemetry. |
 
-- **One-time purchase:** `$200` flat price.
 - **Teams included:** No per-seat surcharge or floating-seat add-on.
 - **Keep forever:** Perpetual license with no recurring renewal.
 - **Updates included:** Future Ablation updates included when released.
-- **No free tier / no subscriptions:** Zero `$0` tier, zero monthly plans, zero annual renewals.
+- **Zero subscriptions:** No monthly plans, no annual renewals, and no paid add-ons.
 
 *Dual-License Scope Boundary: Commercial licensing applies strictly to Nicholas Michael Kloster's original `ablation` codebase in `ablation/` plus `ablation/zoe_stem/`, `modules/`, and `sweeps/`. Third-party copyleft components inside `gem-lab/` such as GNOME Baobab `GPL-2.0-or-later` chart views/palettes and Canonical Vanilla `LGPL-3.0` SVG icons retain their upstream copyleft obligations unless replaced or excluded in proprietary distributions, and `unicorn` under `GPL-2.0-only` remains isolated in the optional `emulation` extra. `zoe/components/cerotto` remains strictly proprietary/separate. See `LICENSES-AND-ATTRIBUTIONS.md`.*
 

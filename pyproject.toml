@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ablation-tool"
 version = "3.0.0"
-description = "ABLATION + GEM binary reverse-engineering, decompilation, and formal verification platform ($200 perpetual license at nuclide-research.com) with 37+ ISA engines, Z3 symbolic path solving, GEM Spatial IR, and Zoe local AI."
+description = "ABLATION + GEM binary reverse-engineering, decompilation, and formal verification platform with 37+ ISA engines, Z3 symbolic path solving, GEM Spatial IR, and Zoe local AI."
 readme = "README.md"
 requires-python = ">=3.10"
 license-files = ["LICENSE", "LICENSES-AND-ATTRIBUTIONS.md"]
@@ -33,7 +33,6 @@ byo-agent = [
 ]
 gui = ["pyte>=0.8.1,<1"]
 emulation = ["unicorn>=2.0.0"]
-font = ["fonttools>=4.0", "brotli>=1.0"]
 yaml = ["pyyaml>=6.0"]
 finetune = ["sentence-transformers>=2.7.0"]
 binary = ["lief>=0.16.0"]

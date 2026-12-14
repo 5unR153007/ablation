@@ -187,15 +187,15 @@ def test_tiers_reports_flat_500_perpetual_only(capsys):
         cli.main()
     data = json.loads(capsys.readouterr().out)
     assert data['contract'] == 'ablation-tiers/v2'
-    assert data['price_usd'] == 200
-    assert data['free_tier_available'] is False
+    assert data['license_model'] == 'perpetual'
+    assert 'price_usd' not in data
     assert data['subscriptions_available'] is False
     assert data['teams_included'] is True
     assert data['updates_included'] is True
     assert data['keep_forever'] is True
     assert data['addons'] == []
     assert len(data['editions']) == 1
-    assert data['editions'][0]['price'] == '$200'
+    assert 'price' not in data['editions'][0]
 
 
 def test_safety_subcommand_json_and_accessible(capsys):
