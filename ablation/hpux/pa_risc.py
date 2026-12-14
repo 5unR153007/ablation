@@ -125,10 +125,31 @@ class Instruction:
     branch_target: Optional[int] = None
     is_call: bool = False
     is_return: bool = False
+    link_register: Optional[int] = None
 
     @property
     def known(self) -> bool:
         return self.mnemonic != ".word"
+
+    @property
+    def is_unconditional_branch(self) -> bool:
+        return self.mnemonic == "b" and self.link_register == 0
+
+    @property
+    def is_pic_pc_read(self) -> bool:
+        return (
+            self.is_call
+            and self.link_register not in (None, 0)
+            and self.branch_target == self.address + 8
+        )
+
+    @property
+    def is_true_call(self) -> bool:
+        return (
+            self.is_call
+            and not self.is_unconditional_branch
+            and not self.is_pic_pc_read
+        )
 
     def text(self) -> str:
         if not self.operands:
@@ -154,8 +175,15 @@ class PaRiscDecoder:
             elif "X" in args:
                 target = address + 8 + extract_22(word)
             is_call = name in {"bl", "ble"} or (name in {"b", "bve"} and ("L" in args or "cl" in args or "cp" in args))
+            link_register: Optional[int] = None
+            if name == "ble":
+                link_register = 31
+            elif name in {"b", "bl"} and ("cl" in args or name == "bl"):
+                link_register = field(word, 6, 10)
+            elif name == "bve" and ("L" in args or "cl" in args or "cp" in args):
+                link_register = 2
             is_return = name == "bv" and field(word, 6, 10) == 2
-            return Instruction(address, word, name, operands, arch, target, is_call, is_return)
+            return Instruction(address, word, name, operands, arch, target, is_call, is_return, link_register)
         return Instruction(address, word, ".word", f"0x{word:08x}")
 
     def decode_bytes(self, data: bytes, address: int = 0) -> Iterator[Instruction]:
