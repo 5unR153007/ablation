@@ -187,6 +187,14 @@ class NetdataFile:
         }
 
 
+def _has_copyr1_signature(record):
+    if len(record) < 56:
+        return False
+    if int.from_bytes(record[1:4], "big") == 0xCA6D0F:
+        return True
+    return len(record) >= 64 and int.from_bytes(record[9:12], "big") == 0xCA6D0F
+
+
 def _parse_copyr1(record):
     if len(record) < 56:
         raise FormatError("short COPYR1")
@@ -340,7 +348,14 @@ def _dataset_from_candidate(candidate, descriptors, records):
         name, number, utility, dsorg(organization_value), recfm(record_format_value.to_bytes(2, "big")),
         lrecl, "PS", {"descriptor": descriptor, "transport": candidate["units"]}, records,
     )
-    if utility == "IEBCOPY":
+    embedded_iebcopy = (
+        utility != "IEBCOPY"
+        and len(records) >= 3
+        and dataset.organization.startswith("PS")
+        and dataset.record_format.startswith("V")
+        and _has_copyr1_signature(records[0])
+    )
+    if utility == "IEBCOPY" or embedded_iebcopy:
         if len(records) < 3:
             raise FormatError("IEBCOPY stream is too short")
         copyr1 = _parse_copyr1(records[0])
@@ -349,6 +364,8 @@ def _dataset_from_candidate(candidate, descriptors, records):
         dataset.logical_record_length = copyr1["lrecl"]
         dataset.metadata["copyr1"] = copyr1
         dataset.metadata["copyr2_sha256"] = hashlib.sha256(records[1]).hexdigest()
+        if embedded_iebcopy:
+            dataset.metadata["embedded_iebcopy"] = True
         index = 2
         complete = False
         directory = bytearray()

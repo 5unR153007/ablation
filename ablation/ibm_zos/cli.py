@@ -11,9 +11,11 @@ from .inventory import instruction_inventory
 from .io_utils import ensure_directory, write_bytes, write_text
 from .loadmodule import parse_load_image, read_load_image
 from .netdata import extract_dataset, read_netdata
+from .objdeck import read_object_decks
 from .relocation import relocate_image
 from .s390 import S390Decoder
 from .sid import correlate_functions, read_side_deck
+from .smpe import extract_smpe, is_smpe_stream, parse_smpe, read_smpe
 
 
 def _print(value):
@@ -195,6 +197,129 @@ def _opcode_inventory(args):
     return 0
 
 
+def _smpe_inspect(args):
+    package = read_smpe(args.input, parse_objects=not args.no_objects)
+    payload = package.to_dict(include_objects=not args.summary_only)
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    if args.summary_only:
+        summary = {key: value for key, value in payload.items() if key != "sysmods"}
+        summary["sysmod_ids"] = [sm["sysmod_id"] for sm in payload["sysmods"]]
+        _print(summary)
+    else:
+        _print(payload)
+    return 0
+
+
+def _smpe_extract(args):
+    package = read_smpe(args.input, parse_objects=True)
+    root = extract_smpe(package, args.output, overwrite=args.overwrite)
+    payload = package.to_dict(include_objects=False)
+    _print({
+        "output": str(root),
+        "sysmod_count": payload["sysmod_count"],
+        "element_count": payload["element_count"],
+        "mod_count": payload["mod_count"],
+        "object_module_count": payload["object_module_count"],
+        "parse_error_count": payload["parse_error_count"],
+    })
+    return 0
+
+
+def _load_omf_modules(input_path, mod_name=None):
+    raw = Path(input_path).read_bytes()
+    if mod_name is not None or is_smpe_stream(raw):
+        package = parse_smpe(raw, str(input_path), parse_objects=True)
+        if mod_name is None:
+            modules = []
+            for sysmod in package.sysmods:
+                for element in sysmod.elements:
+                    modules.extend(element.object_modules)
+            if not modules:
+                raise ValueError("no OMF object modules found in SMP/E stream")
+            return modules
+        element = package.find_mod(mod_name)
+        if not element.object_modules:
+            raise ValueError(f"++MOD {mod_name!r} contains no parsed OMF object modules")
+        return element.object_modules
+    return read_object_decks(input_path)
+
+
+def _obj_inspect(args):
+    modules = _load_omf_modules(args.input, args.mod)
+    payload = {
+        "source": args.input,
+        "mod_filter": args.mod,
+        "module_count": len(modules),
+        "total_text_bytes": sum(len(mod.text) for mod in modules),
+        "total_esd_count": sum(len(mod.esd_entries) for mod in modules),
+        "total_txt_cards": sum(mod.txt_card_count for mod in modules),
+        "total_rld_count": sum(len(mod.relocations) for mod in modules),
+        "total_sym_cards": sum(mod.sym_card_count for mod in modules),
+        "modules": [mod.to_dict(include_entries=not args.summary_only) for mod in modules],
+    }
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
+def _obj_disasm(args):
+    modules = _load_omf_modules(args.input, args.mod)
+    if args.module < 0 or args.module >= len(modules):
+        raise ValueError(f"module index {args.module} out of range (0..{len(modules) - 1})")
+    module = modules[args.module]
+    image = module.to_load_image()
+    if args.inventory:
+        result = instruction_inventory(image, args.maximum)
+        result["primary_name"] = module.primary_name
+        result["module_index"] = module.module_index
+        if args.output:
+            write_text(args.output, json.dumps(result, indent=2) + "\n", overwrite=True)
+        _print(result)
+        return 0
+    if not image.text:
+        raise ValueError(f"OMF module {module.primary_name} has zero reconstructed text bytes")
+    start = int(args.start, 0)
+    length = len(image.text) - start if args.length is None else int(args.length, 0)
+    end = min(len(image.text), start + length)
+    if start < 0 or start >= len(image.text) or end <= start:
+        raise ValueError("disassembly range outside OMF module text")
+    decoder = S390Decoder()
+    instructions = []
+    cursor = start
+    truncated_tail_bytes = 0
+    while cursor < end and len(instructions) < args.maximum:
+        try:
+            insn = decoder.decode(image.text, cursor)
+        except (IbmZosError, ValueError):
+            truncated_tail_bytes = end - cursor
+            break
+        instructions.append(insn)
+        cursor = insn.end
+    if args.json:
+        payload = {
+            "primary_name": module.primary_name,
+            "module_index": module.module_index,
+            "text_size": len(image.text),
+            "entry_rva": image.entry_rva,
+            "start": start,
+            "end": end,
+            "instruction_count": len(instructions),
+            "known_count": sum(1 for item in instructions if item.known),
+            "unknown_count": sum(1 for item in instructions if not item.known),
+            "truncated_tail_bytes": truncated_tail_bytes,
+            "instructions": [item.to_dict() for item in instructions],
+        }
+        if args.output:
+            write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+        _print(payload)
+    else:
+        for instruction in instructions:
+            print(instruction.text())
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_zos", description="Dependency-free z/OS artifact analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -213,6 +338,10 @@ def build_parser():
         ("compare", _compare, "left right output"),
         ("sid-compare", _sid_compare, "left right output"),
         ("opcode-inventory", _opcode_inventory, "input output"),
+        ("smpe-inspect", _smpe_inspect, "input"),
+        ("smpe-extract", _smpe_extract, "input output"),
+        ("obj-inspect", _obj_inspect, "input"),
+        ("obj-disasm", _obj_disasm, "input"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
@@ -222,7 +351,7 @@ def build_parser():
             else:
                 sub.add_argument(argument)
         sub.set_defaults(handler=handler)
-    for name in ("netdata-extract", "pipeline"):
+    for name in ("netdata-extract", "pipeline", "smpe-extract"):
         sub = subparsers.choices[name]
         sub.add_argument("--overwrite", action="store_true")
     subparsers.choices["netdata-extract"].add_argument("--dataset")
@@ -243,6 +372,23 @@ def build_parser():
     subparsers.choices["decompile"].add_argument("--sid", nargs="*", default=[])
     subparsers.choices["decompile"].add_argument("--function")
     subparsers.choices["pipeline"].add_argument("--deep", action="store_true")
+    smpe_insp = subparsers.choices["smpe-inspect"]
+    smpe_insp.add_argument("--summary-only", action="store_true")
+    smpe_insp.add_argument("--no-objects", action="store_true")
+    smpe_insp.add_argument("--output")
+    obj_insp = subparsers.choices["obj-inspect"]
+    obj_insp.add_argument("--mod")
+    obj_insp.add_argument("--summary-only", action="store_true")
+    obj_insp.add_argument("--output")
+    obj_dis = subparsers.choices["obj-disasm"]
+    obj_dis.add_argument("--mod")
+    obj_dis.add_argument("--module", type=int, default=0)
+    obj_dis.add_argument("--start", default="0")
+    obj_dis.add_argument("--length")
+    obj_dis.add_argument("--maximum", type=int, default=1000)
+    obj_dis.add_argument("--json", action="store_true")
+    obj_dis.add_argument("--inventory", action="store_true")
+    obj_dis.add_argument("--output")
     return parser
 
 

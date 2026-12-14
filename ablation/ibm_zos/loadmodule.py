@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .errors import FormatError
 from .image import LoadImage, Symbol, TextChunk
+from .objdeck import is_object_deck, parse_object_decks
 from .relocation import parse_rld
 
 
@@ -268,6 +269,13 @@ def parse_load_image(data, source_name="<memory>"):
         return _program_object(data, source_name)
     if data and data[0] == 0x20:
         return _pds_load_module(data, source_name)
+    if is_object_deck(data):
+        modules = parse_object_decks(data, source_name)
+        if len(modules) != 1:
+            raise FormatError(
+                f"concatenated OMF object deck contains {len(modules)} modules; use obj-inspect or obj-disasm"
+            )
+        return modules[0].to_load_image()
     raise FormatError("unsupported z/OS executable format")
 
 

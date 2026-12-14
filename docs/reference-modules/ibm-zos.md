@@ -1,7 +1,7 @@
 <a id="ibm-zos-artifact-analysis"></a>
 # IBM z/OS Artifact Analysis
 
-Extract and analyze IBM NETDATA transfers, IEBCOPY PDS/PDSE members, traditional PDS load modules, `IEWPLMH` program objects, and FB80 Binder definition side-decks with `ablation.ibm_zos`. Reconstruct executable images, parse and apply RLD relocations, recover native S/390 functions and call graphs, emit pseudo-C, normalize IBM C++ symbols, and compare builds without external RE tools.
+Extract and analyze IBM NETDATA transfers, IEBCOPY PDS/PDSE members (including embedded `0xCA6D0F` IEBCOPY streams inside `INMCOPY` sequential transfers), traditional PDS load modules, `IEWPLMH` program objects, 80-byte S/390 Object Module Format (`OMF` `0x02 ESD`/`TXT`/`RLD`/`SYM`/`END`) decks, IBM SMP/E MCS (`++PTF`/`++APAR`/`++MOD`) decks, and FB80 Binder definition side-decks with `ablation.ibm_zos`. Reconstruct executable images, parse and apply RLD relocations, recover native S/390 functions and call graphs, emit pseudo-C, normalize IBM C++ symbols, and compare builds without external RE tools.
 
 The toolchain is offline and Python-standard-library-only. It does not import or invoke Capstone, Ghidra, Radare2, `xmi`, or another extractor, disassembler, or decompiler.
 
@@ -66,8 +66,10 @@ flowchart TD
 |---|---|---|
 | NETDATA transfer | Segmented INMR01/02/03/06 streams with text units and reassembled records | INMR06 is required; encrypted `AMSCIPHR` is rejected |
 | Sequential dataset | Dataset content exposed as a `DATA` member | No executable structure is inferred without a supported loader |
-| IEBCOPY PDS/PDSE | Directories, primary reconstruction, TTR aliases, and raw extraction | Bounds are checked; aliases need one primary target |
+| IEBCOPY PDS/PDSE | Direct `INMUTILN=IEBCOPY` and embedded `0xCA6D0F` `COPYR1` streams inside `INMCOPY` `PS/VS` transfers, primary reconstruction, TTR aliases, and raw extraction | Bounds are checked; aliases need one primary target |
 | Traditional PDS load module | CESD, IDR, TEXT, control/RLD records, EOM, symbols, and mappings | Text is preserved; RLD application is a separate optional operation |
+| S/390 80-byte OMF object deck | Single or concatenated `0x02` `ESD`/`TXT`/`RLD`/`SYM`/`END` decks (`SD`/`LD`/`ER`/`PC`/`CM`/`PR`/`WX`, `END` `len28` CSECT override, IDR compiler stamps, binder control cards) | Multi-module concatenated streams require `obj-inspect`/`obj-disasm`; single decks convert directly to `LoadImage` (`OMF_OBJ`) |
+| IBM SMP/E MCS (`++PTF`/`++APAR`) | 80-byte CP037 MCS headers (`++VER`, `++IF`, `++HOLD`, nested `/* ... */` comments) and inline elements (`++MOD`, `++MAC`, `++DATA*`, `++JCLIN`, `++SAMP`, `++SRCUPD`) | Non-OMF `++DATA` payloads (such as DB2 DBRMs) are preserved as raw bytes without forced decoding |
 | RLD entries | Full eight-byte and repeated-pointer four-byte entries, including continuation across records | External targets and invalid ranges remain explicit |
 | `IEWPLMH` program object | `IEWPSEGM`, LMH type-7 fallback, and `IEWBXLF NAME` inventories | Fallback entry is `null`; name records do not imply addresses |
 | FB80 definition side-deck | CP1140 CODE/DATA imports, two syntaxes, and continuations | Input must be nonempty complete 80-byte records with imports |
@@ -101,6 +103,10 @@ Run from the Ablation repository root. No package installation or external RE to
 | Correlate names with side-decks | `python3 -m ablation.ibm_zos correlate PROGRAM.bin MATCHES.json SID1.bin SID2.bin` |
 | Inventory opcode coverage | `python3 -m ablation.ibm_zos opcode-inventory PROGRAM.bin REPORT.json` |
 | Run extraction and analysis together | `python3 -m ablation.ibm_zos pipeline INPUT.xmit OUTPUT_DIR --deep --cfg` |
+| Inspect an SMP/E PTF/APAR deck | `python3 -m ablation.ibm_zos smpe-inspect INPUT.ptf --summary-only` |
+| Extract SMP/E elements and `++MOD` decks | `python3 -m ablation.ibm_zos smpe-extract INPUT.ptf OUTPUT_DIR` |
+| Inspect standalone or `++MOD` OMF decks | `python3 -m ablation.ibm_zos obj-inspect INPUT [--mod NAME]` |
+| Disassemble or inventory an OMF module | `python3 -m ablation.ibm_zos obj-disasm INPUT [--mod NAME] [--module 0] [--inventory]` |
 
 Use `python3 -m ablation.ibm_zos COMMAND --help` for authoritative options. Executable commands accept an extracted member or standalone load image, not the enclosing `.xmit` file. Analysis commands that decode functions accept `--maximum`, defaulting to 20,000 instructions per function.
 
@@ -254,13 +260,13 @@ Whole-image reconstruction, relocation reports, and JSON materialization occur i
 Run focused tests with:
 
 ```bash
-python3 -m pytest -q tests/test_ibm_zos.py
+python3 -m pytest -q tests/test_ibm_zos.py tests/test_ibm_zos_smpe_omf.py
 ```
 
-The suite covers synthetic formats, malformed/truncated inputs, RLD continuation and signed adcons, IEWPLMH names, call graphs, decompiler expressions and loops, demangling, comparison, every CLI command, output safety, and IOC corpus golden tests. Corpus tests skip when `IBM_RE` is unavailable:
+The suite covers synthetic formats, malformed/truncated inputs, RLD continuation and signed adcons, IEWPLMH names, SMP/E MCS decks, 80-byte OMF object decks (`ESD`/`TXT`/`RLD`/`SYM`/`END`), embedded `INMCOPY` IEBCOPY streams, call graphs, decompiler expressions and loops, demangling, comparison, every CLI command, output safety, and IBM-RE corpus golden tests. Corpus tests skip when `IBM_RE` is unavailable:
 
 ```bash
-IBM_RE=/path/to/IBM-RE python3 -m pytest -q tests/test_ibm_zos.py
+IBM_RE=/path/to/IBM-RE python3 -m pytest -q tests/test_ibm_zos.py tests/test_ibm_zos_smpe_omf.py
 ```
 
 Before committing modified Python files, run FORGE on each one:
@@ -292,8 +298,10 @@ Current boundaries:
 
 | Module | Responsibility |
 |---|---|
-| `ablation/ibm_zos/netdata.py` | NETDATA, IEBCOPY, PDS/PDSE, aliases, and safe extraction |
-| `ablation/ibm_zos/loadmodule.py` | PDS and IEWPLMH loaders, RLD layout, and name inventories |
+| `ablation/ibm_zos/netdata.py` | NETDATA, direct and embedded `0xCA6D0F` IEBCOPY PDS/PDSE, aliases, and safe extraction |
+| `ablation/ibm_zos/loadmodule.py` | PDS, `IEWPLMH`, and single-deck `OMF_OBJ` loaders, RLD layout, and name inventories |
+| `ablation/ibm_zos/objdeck.py` | 80-byte S/390 OMF (`0x02 ESD`/`TXT`/`RLD`/`SYM`/`END`) single and concatenated object-deck parser |
+| `ablation/ibm_zos/smpe.py` | 80-byte EBCDIC SMP/E MCS (`++PTF`/`++APAR`/`++VER`/`++HOLD`/`++MOD`/`++DATA*`) parser and extractor |
 | `ablation/ibm_zos/relocation.py` | RLD entries and preferred-base relocation |
 | `ablation/ibm_zos/image.py` | Load-image model, mappings, hashes, output, and strings |
 | `ablation/ibm_zos/s390.py` | Native instruction and linkage-flow decoding |
@@ -304,6 +312,7 @@ Current boundaries:
 | `ablation/ibm_zos/compare.py` | Function and raw/semantic side-deck comparison |
 | `ablation/ibm_zos/inventory.py` | Opcode and CFG inventory |
 | `ablation/ibm_zos/io_utils.py` | Exclusive/no-follow output handling |
-| `ablation/ibm_zos/cli.py` | All analysis commands and the pipeline |
+| `ablation/ibm_zos/cli.py` | All analysis commands, SMP/E and OMF CLIs, and the pipeline |
 | `ablation/ibm_zos/errors.py` | Format and output-safety exceptions |
-| `tests/test_ibm_zos.py` | Synthetic, negative, CLI, safety, and corpus-golden tests |
+| `tests/test_ibm_zos.py` | Synthetic, negative, CLI, safety, and IOC corpus-golden tests |
+| `tests/test_ibm_zos_smpe_omf.py` | SMP/E, OMF object-deck, embedded IEBCOPY, CLI, and IBM-RE corpus tests |
