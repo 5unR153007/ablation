@@ -78,6 +78,11 @@
       "reason": "Defensive syscall anomaly detector comment/descriptions."
     },
     {
+      "path": "tests/test_ibm_zos_smpe_omf.py",
+      "category": "malware",
+      "reason": "Synthetic 16-byte S/390 STM/LR/L/BR function prologue fixture for OMF object-deck parser unit test (no shellcode)."
+    },
+    {
       "path": "tests/test_llm_analyst.py",
       "category": "credentials",
       "reason": "Synthetic offline unit-test placeholder api_key strings ('sk-ant-test-key', 'sk-ant-test')."

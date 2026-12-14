@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-labelledby="t5 d5">
+  <title id="t5">Ablation 4-SLR Versal XSA, MicroBlaze PLM, CDO v2.0, and PetaLinux Audit Demo</title>
+  <desc id="d5">Animated terminal cast showing ablation xsa auditing a 4-SLR Versal xcvp1802 hardware handoff with 64-bit NoC apertures, SLR0 RAMB36 placement, MicroBlaze plm.elf CFG at 0xF0200000, CDO v2.0 SsitSyncSlaves barriers, and PetaLinux inetd telnetd exposure.</desc>
+  <rect x="1" y="1" width="878" height="438" rx="12" ry="12" fill="#0B0F17" stroke="#253146" stroke-width="2"/>
+  <path d="M 1 39 L 1 13 Q 1 1 13 1 L 867 1 Q 879 1 879 13 L 879 39 Z" fill="#131B2B"/>
+  <line x1="2" y1="39" x2="878" y2="39" stroke="#253146" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#E05A5A"/>
+  <circle cx="40" cy="20" r="5.5" fill="#D9A441"/>
+  <circle cx="58" cy="20" r="5.5" fill="#3FB97A"/>
+  <text x="440" y="24" text-anchor="middle" fill="#9FB0C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="bold">ablation :: 05_versal_4slr_xsa (Versal xcvp1802 4-SLR XSA + PLM ELF + PetaLinux)</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;1;1" keyTimes="0;0.03;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="68" fill="#58C4DC" font-weight="bold">$</text>
+      <text x="40" y="68" fill="#F2F6FC">ablation xsa examples/cyber-physical-mini-lab/_targets/05_versal_4slr_xsa</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.10;0.12;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="94" fill="#94A3B8">[XilinxXsaReport] part=xcvp1802-lsvc4072-2MP-e-S | arch=versal | SSIT=True (4 SLRs: SLR0..SLR3)</text>
+      <text x="24" y="116" fill="#7DD3FC">  HWH NOC MAP   :</text>
+      <text x="164" y="116" fill="#E2E8F0">0x201_0000_0000 ipb_axi (64 KiB)  |  0x201_8000_0000 axi_bram_ctrl_1 (8 KiB)</text>
+      <text x="24" y="138" fill="#7DD3FC">  MMI PLACEMENT :</text>
+      <text x="164" y="138" fill="#E2E8F0">2x RAMB36 tiles (X2Y48 [31:16], X2Y49 [15:0]) pinned in SLR0 (8,192 B total)</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.24;0.26;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="168" fill="#7DD3FC">  MICROBLAZE    :</text>
+      <text x="164" y="168" fill="#E2E8F0">plm.elf (EM_MICROBLAZE=189 LE) @ PMC PPU RAM 0xF0200000 | 8/8 valid insns | 2 CFG fns</text>
+      <text x="24" y="190" fill="#7DD3FC">  PLM SYMBOLS   :</text>
+      <text x="164" y="190" fill="#E2E8F0">XPlm_Init, XLoader_LoadPdi, XPlmi_SsitSyncMaster, XPlmi_SsitSyncSlaves</text>
+      <text x="24" y="212" fill="#7DD3FC">  4-SLR CDO v2  :</text>
+      <text x="164" y="212" fill="#E2E8F0">versal_4slr_master.pdi + pmc_data_slr_{0..3}.cdo | SsitSyncSlaves barriers OK</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.37;0.39;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="244" fill="#F87171">  FINDING [1]   :</text>
+      <text x="164" y="244" fill="#FCA5A5">HIGH XSA-INETD-CLEARTEXT-ROOT-DAEMONS (busybox/inetd.conf root telnetd -i)</text>
+      <text x="24" y="266" fill="#FBBF24">  FINDING [2]   :</text>
+      <text x="164" y="266" fill="#FDE68A">HIGH XSA-BIF-UNAUTH-UNENC (bootloader plm.elf lacks RSA/ECDSA signature + AES)</text>
+      <text x="24" y="288" fill="#FBBF24">  FINDING [3]   :</text>
+      <text x="164" y="288" fill="#FDE68A">HIGH XSA-ROOTFS-DEBUG-SURFACE (CONFIG_tcf-agent=y + imagefeature-debug-tweaks=y)</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.49;0.51;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="24" y="322" width="832" height="88" rx="6" ry="6" fill="#111A27" stroke="#244B3C" stroke-width="1"/>
+      <text x="40" y="348" fill="#4ADE80" font-weight="bold">4-SLR VERSAL SILICON-TO-ROOTFS HANDOFF : PASS (3.1 ms)</text>
+      <text x="40" y="372" fill="#CBD5E1">Reconciled xcvp1802 64-bit NoC apertures, SLR0 BRAM tiles, PLM MicroBlaze CFG, and SSIT barriers</text>
+      <text x="40" y="394" fill="#CBD5E1">Flagged unauthenticated BIF boot chain and root telnetd daemon in PetaLinux project-spec</text>
+    </g>
+
+    <rect x="24" y="422" width="8" height="3" fill="#58C4DC">
+      <animate attributeName="opacity" values="1;0;1" dur="1.1s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+</svg>

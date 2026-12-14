@@ -146,6 +146,7 @@
 | [**bFLT Loader**](docs/reference-modules/bflt.md) | [1](ablation/parsers/bflt.py)&nbsp;[2](ablation/analyzers/bflt_arm32.py)&nbsp;[3](ablation/analyzers/bflt_context.py) | Loads bFLT executables and applies ARM32 relocations |
 | [**C166 Toolkit**](docs/reference-modules/c166-cfg.md) | [1](ablation/analyzers/c166_cfg.py)&nbsp;[2](ablation/analyzers/c166_execution.py) | Analyzes C166 control flow and CAN updates |
 | [**CAEN Containers**](docs/reference-modules/caen-ascii-hex.md) | [1](ablation/parsers/caen_hex.py) | Decodes CAEN firmware and verifies additive checksums |
+| [**Cyber-Physical Mini-Lab**](examples/cyber-physical-mini-lab/README.md) | [1](examples/cyber-physical-mini-lab/run_mini_lab.py)&nbsp;[2](examples/cyber-physical-mini-lab/build_synthetic_targets.py) | Synthesizes clean-room PLC, LabVIEW, Vivado LTX, ZynqMP AXI/UIO, HSIO PCAP/Wupper DMA, and 4-SLR Versal XSA targets and verifies all six layers in under one second |
 | [**ECU Calibration**](docs/reference-modules/calibration-parsers.md) | [1](ablation/analyzers/ecu_xdf_parser.py)&nbsp;[2](ablation/analyzers/ecu_a2l_parser.py) | Parses ECU calibration and scaling metadata |
 | [**ECU Security**](docs/reference-modules/ecu-security-access-scanner.md) | [1](ablation/analyzers/ecu_security_access_scanner.py)&nbsp;[2](ablation/analyzers/taint_tracker_tricore.py) | Detects predictable seeds and traces diagnostic writes |
 | [**Embedded Decoding**](docs/reference-modules/c166-c167-decoding.md) | [1](ablation/analyzers/ecu_c166_decoder.py)&nbsp;[2](ablation/analyzers/ecu_c28x_decoder.py) | Decodes C166 and C28x instructions |
@@ -362,6 +363,24 @@ Following coordinated disclosure, the **Cisco Product Security Incident Response
 
 <details>
 <summary>Demonstrations</summary>
+
+### 30-Second Cyber-Physical Mini-Lab
+
+Run `python3 examples/cyber-physical-mini-lab/run_mini_lab.py` or follow the [Cyber-Physical Mini-Lab guide](examples/cyber-physical-mini-lab/README.md) to synthesize clean-room PLC, LabVIEW, Vivado LTX, ZynqMP AXI/UIO, HSIO PCAP/Wupper DMA, and 4-SLR Versal XSA targets and verify all six cross-layer invariants locally.
+
+<table>
+  <tr>
+    <td><a href="docs/assets/demos/demo-step7-labview.svg"><img src="docs/assets/demos/demo-step7-labview.svg" alt="Siemens STEP 7 MC7 and NI LabVIEW RFC 1006 closed-loop terminal cast" width="600"></a></td>
+    <td><a href="docs/assets/demos/demo-ltx-debug-hub.svg"><img src="docs/assets/demos/demo-ltx-debug-hub.svg" alt="Vivado LTX v4.0 AXI Debug Hub and VIO signal-injection terminal cast" width="600"></a></td>
+  </tr>
+  <tr>
+    <td><a href="docs/assets/demos/demo-aximap-uio.svg"><img src="docs/assets/demos/demo-aximap-uio.svg" alt="Four-layer ZynqMP AXI and DTBO UIO correlation with ARM64 ELF bus mapping" width="600"></a></td>
+    <td><a href="docs/assets/demos/demo-daq-pcap-race.svg"><img src="docs/assets/demos/demo-daq-pcap-race.svg" alt="HSIO 0x8765 77 us FIFO race dissection and Wupper PCIe DMA driver audit" width="600"></a></td>
+  </tr>
+  <tr>
+    <td><a href="docs/assets/demos/demo-xsa-versal-4slr.svg"><img src="docs/assets/demos/demo-xsa-versal-4slr.svg" alt="Four-SLR Versal xcvp1802 XSA and MicroBlaze PLM handoff with PetaLinux audit" width="600"></a></td>
+  </tr>
+</table>
 
 ### Ablation + GEM (Graphics Environment Manager) architecture notes
 

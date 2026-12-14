@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-labelledby="t4 d4">
+  <title id="t4">Ablation HSIO 0x8765 77 us FIFO Race and Wupper PCIe DMA Audit Demo</title>
+  <desc id="d4">Animated terminal cast showing ablation daq dissecting a 24-packet EtherType 0x8765 PCAP with a 77 microsecond pre-ACK 0xd000 FIFO flush race and auditing a Wupper PCIe DMA driver for unvalidated remap_pfn_range on a 0666 device.</desc>
+  <rect x="1" y="1" width="878" height="438" rx="12" ry="12" fill="#0B0F17" stroke="#253146" stroke-width="2"/>
+  <path d="M 1 39 L 1 13 Q 1 1 13 1 L 867 1 Q 879 1 879 13 L 879 39 Z" fill="#131B2B"/>
+  <line x1="2" y1="39" x2="878" y2="39" stroke="#253146" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#E05A5A"/>
+  <circle cx="40" cy="20" r="5.5" fill="#D9A441"/>
+  <circle cx="58" cy="20" r="5.5" fill="#3FB97A"/>
+  <text x="440" y="24" text-anchor="middle" fill="#9FB0C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="bold">ablation :: 04_daq_pcap_wupper (HSIO 0x8765 Wire Race + Wupper PCIe DMA Driver)</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;1;1" keyTimes="0;0.03;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="68" fill="#58C4DC" font-weight="bold">$</text>
+      <text x="40" y="68" fill="#F2F6FC">ablation daq examples/cyber-physical-mini-lab/_targets/04_daq_pcap_wupper/hsio_fifo_race_24pkt.pcap</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.10;0.12;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="94" fill="#94A3B8">[HsioCaptureReport] 24/24 pkts EtherType 0x8765 | FPGA MAC e0:dd:cc:bb:aa:00 | CRC16 errors: 0</text>
+      <text x="24" y="116" fill="#FBBF24">  PKT #9 -&gt; #10 :</text>
+      <text x="164" y="116" fill="#FDE68A">+77 us UNSOLICITED_PRE_ACK_DATA: 0xd000 FIFO flush emitted before 0xaacc ACK (seq 713)</text>
+      <text x="24" y="138" fill="#F87171">  PKT #12..#24  :</text>
+      <text x="164" y="138" fill="#FCA5A5">STREAM_SEQ_DESYNC: Stream 0x01 op_seq shifted +1 ahead of Stream 0x02 (206 vs 205)</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.24;0.26;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="174" fill="#58C4DC" font-weight="bold">$</text>
+      <text x="40" y="174" fill="#F2F6FC">ablation daq examples/cyber-physical-mini-lab/_targets/04_daq_pcap_wupper/wupper_driver</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.33;0.35;1" dur="12s" repeatCount="indefinite"/>
+      <text x="24" y="200" fill="#94A3B8">[WupperDmaAudit] regmap v5.5 (8 BAR0 DMA rings, 8 MSI-X) | PCI IDs: 10dc:0427, 10ee:7038</text>
+      <text x="24" y="222" fill="#7DD3FC">  IOCTL ABI     :</text>
+      <text x="164" y="222" fill="#E2E8F0">GETCARDS=0x40047901  SETCARD=0x80087902 (card_params_t leaks struct pci_dev*)</text>
+      <text x="24" y="244" fill="#F87171">  CRITICAL [1]  :</text>
+      <text x="164" y="244" fill="#FCA5A5">DAQ-DRV-ARBITRARY-PHYS-MMAP: wupper_mmap() unvalidated vm_pgoff -&gt; remap_pfn_range()</text>
+      <text x="24" y="266" fill="#F87171">  CRITICAL [2]  :</text>
+      <text x="164" y="266" fill="#FCA5A5">DAQ-DEV-WORLD-WRITABLE-DMA : chmod 666 on /dev/flx0 and /dev/cmem_rcc</text>
+      <text x="24" y="288" fill="#FBBF24">  HIGH     [3]  :</text>
+      <text x="164" y="288" fill="#FDE68A">DAQ-DRV-KASLR-PCIDEV-LEAK  + DAQ-DMA-NO-IOMMU-RING (raw 64-bit host physical DMA)</text>
+    </g>
+
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.48;0.50;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="24" y="322" width="832" height="88" rx="6" ry="6" fill="#111A27" stroke="#244B3C" stroke-width="1"/>
+      <text x="40" y="348" fill="#4ADE80" font-weight="bold">WIRE-TO-KERNEL DAQ AUDIT : PASS (3.0 ms)</text>
+      <text x="40" y="372" fill="#CBD5E1">Pinpointed 77 us pre-ACK 0xd000 FIFO race causing permanent +1 stream op_seq skew on 0x8765</text>
+      <text x="40" y="394" fill="#CBD5E1">Audited BAR0 physical DMA rings and unvalidated remap_pfn_range() on world-writable /dev/flx0</text>
+    </g>
+
+    <rect x="24" y="422" width="8" height="3" fill="#58C4DC">
+      <animate attributeName="opacity" values="1;0;1" dur="1.1s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+</svg>

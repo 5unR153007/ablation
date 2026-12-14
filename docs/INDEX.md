@@ -9,6 +9,7 @@ Semantic firmware analysis for vulnerability researchers.
 | Document | Description |
 |---|---|
 | [Getting Started](getting-started.md) | Install, first binary, first sweep -- 15 minutes |
+| [30-Second Cyber-Physical Mini-Lab](../examples/cyber-physical-mini-lab/README.md) | Synthesize 18 clean-room PLC, LabVIEW, FPGA LTX, ZynqMP AXI/UIO, HSIO PCAP/Wupper DMA, and 4-SLR Versal XSA artifacts and verify six cross-layer invariants in under one second |
 | [Understanding Ablation](overview.md) | Architecture, analysis model, static vs dynamic, CFG vs taint, intraprocedural vs interprocedural, slicing, taint vs PathSolver |
 | [Capability Documentation Standard](documentation-standard.md) | Purpose, concepts, mechanism, rationale, examples, user value, architectural role, limitations, navigation, and evidence rules for every listed capability |
 | [Capability Documentation Audit](capability-audit/CAPABILITY_DOCUMENTATION.md) | Review ledger for all 115 README-linked capability documents, revisions, example-evidence status, and remaining uncertainty |
@@ -96,6 +97,7 @@ Step-by-step guides for common research tasks.
 | [Go Binary RE](workflows/go-binaries.md) | Stripped Go binaries: pclntab recovery, garbled builds |
 | [Android Cross-Layer Analysis](workflows/android-reverse-engineering.md) | End-to-end APK/XAPK → manifest → DEX → JNI → native taint tutorial, with confirmation and reporting guidance |
 | [CERN Reverse-Engineering Toolchain](workflows/cern-reverse-engineering-toolchain.md) | SPECS exhaustive RTL, C166 CFG/execution, mixed VHDL/SystemVerilog VPI, and streaming WDB evidence with reproduction commands |
+| [Cyber-Physical Mini-Lab & Terminal Demos](../examples/cyber-physical-mini-lab/README.md) | Clean-room reproduction commands and five animated SVG terminal casts in `assets/demos/demo-step7-labview.svg` through `assets/demos/demo-xsa-versal-4slr.svg` |
 | [Crypto Analysis](workflows/crypto.md) | Encrypted firmware, XOR key recovery, JWT cracking |
 | [Source Code Audit](workflows/source-code-audit.md) | Compress a repo → rank files → confirm findings; full worked example |
 | [KASAN-Oracle](workflows/kasan-oracle.md) | Scan KASAN debug build first; verify candidates in stripped production build |
