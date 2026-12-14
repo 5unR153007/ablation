@@ -839,3 +839,86 @@ def test_ltx_cli_single_paired_and_directory_modes(tmp_path, capsys):
     assert drep['summary_counts']['paired_image_count'] == 1
 
 
+def test_aximap_cli_bd_dtbo_dir_and_tar_modes(tmp_path, capsys):
+    import io
+    import json
+    import sys
+    import tarfile
+    from unittest.mock import patch
+    from tests.test_xilinx_axi_bd import (
+        SAMPLE_AIRHDL_VHDL,
+        SAMPLE_BD_JSON,
+        _build_minimal_arm64_uio_elf,
+        _build_sample_dtbo,
+    )
+
+    fw_dir = tmp_path / 'emp_fw'
+    fw_dir.mkdir()
+    bd_path = fw_dir / 'emp_firmware_TE0807.bd'
+    vhd_path = fw_dir / 'emp_itkspp2_interface_regs_pkg.vhd'
+    dtbo_path = tmp_path / 'emp_firmware_TE0807_wrapper.dtbo'
+    elf_path = tmp_path / 'PeekPokeUio'
+
+    bd_path.write_text(json.dumps(SAMPLE_BD_JSON), encoding='utf-8')
+    vhd_path.write_text(SAMPLE_AIRHDL_VHDL, encoding='utf-8')
+    dtbo_path.write_bytes(_build_sample_dtbo())
+    elf_path.write_bytes(
+        _build_minimal_arm64_uio_elf(['libuio.so', 'uio_find_by_uio_name', 'emp_lpgbt_0'])
+    )
+
+    # Single .bd + --dtbo + --binary text summary
+    with patch.object(
+        sys,
+        'argv',
+        ['ablation', 'aximap', str(bd_path), '--dtbo', str(dtbo_path), '--binary', str(elf_path)],
+    ):
+        cli.main()
+    out_txt = capsys.readouterr().out
+    assert 'XilinxAxiDesign: emp_firmware_TE0807' in out_txt
+    assert 'RENAMED_INSTANCE_MATCH' in out_txt
+
+    # Directory --json stdout
+    with patch.object(
+        sys,
+        'argv',
+        ['ablation', 'aximap', str(fw_dir), '--dtbo', str(dtbo_path), '--json'],
+    ):
+        cli.main()
+    ddata = json.loads(capsys.readouterr().out)
+    assert ddata['segment_count'] == 2
+    assert ddata['register_map_count'] == 1
+    assert len(ddata['dtbo_correlation']['matches']) == 2
+
+    # Tar --prefix --json FILE
+    tar_path = tmp_path / 'emp.tar'
+    with tarfile.open(tar_path, 'w') as tf:
+        for arc, raw in (
+            ('mnt/ROOTFSPART/home/dummyuser/emp-firmware/emp_firmware_TE0807.bd', bd_path.read_bytes()),
+            ('mnt/ROOTFSPART/usr/lib/firmware/emp_firmware_TE0807_wrapper.dtbo', dtbo_path.read_bytes()),
+        ):
+            ti = tarfile.TarInfo(arc)
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+
+    out_json = tmp_path / 'aximap_tar.json'
+    with patch.object(
+        sys,
+        'argv',
+        [
+            'ablation',
+            'aximap',
+            str(tar_path),
+            '--prefix',
+            'home/dummyuser/emp-firmware',
+            '--json',
+            str(out_json),
+        ],
+    ):
+        cli.main()
+    assert 'JSON written to' in capsys.readouterr().out
+    trep = json.loads(out_json.read_text())
+    assert trep['source_format'] == 'tar'
+    assert len(trep['dtbo_correlation']['uio_nodes']) == 2
+
+
+

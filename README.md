@@ -41,7 +41,7 @@
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Pseudo-C |
 | [**x86**](docs/reference-modules/x86.md) | x86-32 · x86-64 |
-| [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) · [Bitstreams](docs/reference-modules/xilinx-bitfile.md) |
+| [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) · [Bitstreams](docs/reference-modules/xilinx-bitfile.md) · [AXI / DTBO UIO](docs/reference-modules/xilinx-axi-bd.md) |
 
 **Automotive ECUs**
 
@@ -164,6 +164,7 @@
 | [**TIMI Saves**](docs/reference-modules/ibm-timi.md) | [1](ablation/ibm_timi/savf.py)&nbsp;[2](ablation/ibm_timi/catalogue.py)&nbsp;[3](ablation/ibm_timi/program.py)&nbsp;[4](ablation/ibm_timi/cli.py) | Verifies QSYS SAVF records and extracts objects |
 | [**U-Boot FIT / DTBO**](docs/reference-modules/uboot-fit.md) | [1](ablation/analyzers/uboot_fit.py) | Verifies legacy `uImage`/`boot.scr` CRC32, FIT `hash@*`/`signature@*`, and DTBO overlays (`ablation fit`) |
 | [**WDB Reader**](docs/reference-modules/xilinx-wdb.md) | [1](ablation/analyzers/xilinx_wdb.py) | Streams Xilinx waveform events with bounded memory |
+| [**Xilinx AXI / UIO**](docs/reference-modules/xilinx-axi-bd.md) | [1](ablation/analyzers/xilinx_axi_bd.py) | Correlates Vivado `.bd`/`.tcl` AXI maps, IP-XACT and VHDL/Verilog register banks, DTBO `generic-uio` overlays, and userland ELF consumers (`ablation aximap`) |
 | [**Xilinx Bitfile**](docs/reference-modules/xilinx-bitfile.md) | [1](ablation/analyzers/xilinx_bitfile.py) | Parses `.bit` and raw/Bootgen/word-swapped/bit-reversed `.bit.bin` bitstreams (`from_raw`), ZynqMP IDCODEs, and `diff_payload()` |
 | [**Xilinx LTX / CDC**](docs/reference-modules/xilinx-ltx.md) | [1](ablation/analyzers/xilinx_ltx.py) | Parses Vivado JSON/XML `.ltx` and ChipScope `.cdc` debug probes, NoC apertures, VIO injection nets, and `.bit`/`.pdi` pairs (`ablation ltx`) |
 

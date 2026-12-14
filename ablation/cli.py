@@ -22,6 +22,7 @@ Usage:
     ablation step7    <target>              Siemens SIMATIC STEP 7 project, zip, or DBF analyzer
     ablation labview  <target>              NI LabVIEW .vi/.ctl/.llb, PE .exe, .lvproj, or zip analyzer
     ablation ltx      <target>              Vivado .ltx (JSON/XML) and ChipScope .cdc debug-probe analyzer
+    ablation aximap   <target>              Xilinx Vivado .bd/.tcl, IP-XACT/VHDL regmap, and DTBO UIO correlator
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -669,6 +670,37 @@ def cmd_ltx(args):
         else:
             report = XilinxLtx.from_target(target, auto_pair=auto_pair)
     except XilinxLtxError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
+
+
+def cmd_aximap(args):
+    from ablation.analyzers.xilinx_axi_bd import XilinxAxiDesign, XilinxAxiError
+
+    target = _require_binary(args.target)
+    dtbo_arg = getattr(args, 'dtbo', None)
+    binaries_arg = getattr(args, 'binary', None) or []
+    prefix_arg = getattr(args, 'prefix', None)
+    try:
+        low_name = target.name.lower()
+        if target.is_file() and low_name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz')):
+            report = XilinxAxiDesign.from_tar(
+                target,
+                prefix_filter=prefix_arg,
+                dtbo=dtbo_arg,
+                binaries=binaries_arg or None,
+            )
+        else:
+            report = XilinxAxiDesign.from_file(
+                target,
+                dtbo=dtbo_arg,
+                binaries=binaries_arg or None,
+            )
+    except XilinxAxiError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -2659,6 +2691,22 @@ def main():
     p_ltx.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
                        help='emit JSON to stdout or write to FILE')
     p_ltx.set_defaults(func=cmd_ltx)
+
+    # aximap
+    p_aximap = sub.add_parser(
+        'aximap',
+        help='correlate Xilinx/AMD Vivado .bd/.tcl AXI address maps, IP-XACT/VHDL register banks, and DTBO generic-uio overlays',
+    )
+    p_aximap.add_argument('target', help='Vivado .bd, .tcl, component.xml, HDL regs pkg, directory, or .tar/.tar.gz archive')
+    p_aximap.add_argument('--dtbo', metavar='FILE', default=None,
+                          help='explicit Linux .dtbo or .dtb overlay to correlate against AXI segments')
+    p_aximap.add_argument('--binary', metavar='FILE', action='append', default=None,
+                          help='optional userland ELF binary or shared library to correlate UIO consumers (repeatable)')
+    p_aximap.add_argument('--prefix', metavar='SUBPATH', default=None,
+                          help='optional archive subpath filter when streaming a large rootfs .tar')
+    p_aximap.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                          help='emit JSON to stdout or write to FILE')
+    p_aximap.set_defaults(func=cmd_aximap)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')
