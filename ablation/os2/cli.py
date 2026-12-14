@@ -6,9 +6,16 @@ import json
 from pathlib import Path
 import struct
 
-from .lx import LxError, read_lx
-from .ne import NeError, read_ne, resolve_cross_module_imports
-from .savedskf import SaveDskFError, read_savedskf
+from .lx import LxError, parse_lx, read_lx
+from .ne import NeError, parse_ne, read_ne, resolve_cross_module_imports
+from .ordinals import Os2ExportIndex, resolve_lx_imports
+from .savedskf import (
+    SaveDskFError,
+    extract_savedskf_files,
+    inspect_embedded_binaries,
+    read_file_bytes,
+    read_savedskf,
+)
 
 
 def _print(value) -> None:
@@ -23,13 +30,44 @@ def _ne_info(args) -> int:
 
 def _lx_info(args) -> int:
     img = read_lx(args.input)
-    _print(img.to_dict(include_fixups=args.fixups))
+    payload = img.to_dict(include_fixups=args.fixups)
+    if args.resolve_ordinals:
+        index = Os2ExportIndex(include_system_tables=True)
+        for dsk_path in args.savedskf:
+            dsk = read_savedskf(dsk_path)
+            if not dsk.compressed:
+                for entry in dsk.files:
+                    if entry.embedded_magic in ("LX", "LE"):
+                        try:
+                            index.add_lx(parse_lx(read_file_bytes(dsk, entry), f"{dsk_path}:{entry.path}"))
+                        except LxError:
+                            pass
+                    elif entry.embedded_magic == "NE":
+                        try:
+                            index.add_ne(parse_ne(read_file_bytes(dsk, entry), f"{dsk_path}:{entry.path}"))
+                        except NeError:
+                            pass
+        payload["ordinal_resolution"] = resolve_lx_imports(img, index)
+    _print(payload)
     return 0
 
 
 def _dsk_info(args) -> int:
     img = read_savedskf(args.input)
     _print(img.to_dict(include_files=not args.no_files))
+    return 0
+
+
+def _dsk_extract(args) -> int:
+    img = read_savedskf(args.input)
+    manifest = extract_savedskf_files(img, args.output, overwrite=args.overwrite)
+    _print(manifest)
+    return 0
+
+
+def _dsk_binaries(args) -> int:
+    img = read_savedskf(args.input)
+    _print(inspect_embedded_binaries(img, resolve_system=not args.no_system_ordinals))
     return 0
 
 
@@ -139,12 +177,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_lx = sub.add_parser("lx-info")
     p_lx.add_argument("input")
     p_lx.add_argument("--fixups", action="store_true")
+    p_lx.add_argument("--resolve-ordinals", action="store_true")
+    p_lx.add_argument("--savedskf", nargs="*", default=[])
     p_lx.set_defaults(handler=_lx_info)
 
     p_dsk = sub.add_parser("dsk-info")
     p_dsk.add_argument("input")
     p_dsk.add_argument("--no-files", action="store_true")
     p_dsk.set_defaults(handler=_dsk_info)
+
+    p_dsk_ex = sub.add_parser("dsk-extract")
+    p_dsk_ex.add_argument("input")
+    p_dsk_ex.add_argument("output")
+    p_dsk_ex.add_argument("--overwrite", action="store_true")
+    p_dsk_ex.set_defaults(handler=_dsk_extract)
+
+    p_dsk_bin = sub.add_parser("dsk-binaries")
+    p_dsk_bin.add_argument("input")
+    p_dsk_bin.add_argument("--no-system-ordinals", action="store_true")
+    p_dsk_bin.set_defaults(handler=_dsk_binaries)
 
     p_scan = sub.add_parser("scan-dir")
     p_scan.add_argument("directory")

@@ -7,9 +7,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from ablation.analyzers.binary_context import BinaryContext
-from ablation.hpux import PaRiscDecoder, SomError, read_som
+from ablation.hpux import PaRiscDecoder, SomError, parse_som_debug, read_som
 from ablation.hpux.cli import main
-from ablation.hpux.som import SomImage, Subspace, parse_som
+from ablation.hpux.debug import _resolve_type
+from ablation.hpux.som import SomImage, Space, Subspace, parse_som
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
 SOM = IBM_RE / "analysis/Lotus123/42bdf512ad55cd70/20261106T195800Z-motif-som/input/123_motif"
@@ -209,6 +210,72 @@ class SomSharedLibraryTests(unittest.TestCase):
             self.assertEqual(main(["symbols", str(LDAP_SHL), "--type", "MILLICODE", "--json"]), 0)
             self.assertEqual(main(["compilers", str(LDAP_SHL), "--json"]), 0)
             self.assertEqual(main(["calls", str(LDAP_SHL), "0x4d950", "--length", "0x40", "--true-calls", "--json"]), 0)
+            self.assertEqual(main(["debug", str(LDAP_SHL)]), 0)
+            self.assertEqual(main(["debug", str(LDAP_SHL), "--addr", "0x1fd04"]), 0)
+
+    def test_shl_debug_pxdb_dntt_slt_vt(self):
+        dbg = parse_som_debug(self.image)
+        self.assertTrue(dbg.has_debug)
+        self.assertEqual(dbg.total_debug_bytes, 314769)
+        self.assertAlmostEqual(dbg.debug_pct_of_file, 33.25, places=2)
+        self.assertIsNotNone(dbg.header)
+        self.assertTrue(dbg.header.pxdbed)
+        self.assertEqual(dbg.header.version, 6)
+        self.assertEqual(dbg.header.gntt_bytes_accounted, 22200)
+        self.assertEqual(dbg.header.gntt_bytes_total, 22200)
+        self.assertEqual(len(dbg.procedures), 475)
+        self.assertEqual(len(dbg.files), 35)
+        self.assertEqual(len(dbg.modules), 35)
+        self.assertEqual(len(dbg.classes), 62)
+        self.assertEqual(dbg.lntt_slot_count, 13886)
+        self.assertEqual(dbg.slt_entry_count, 11968)
+        self.assertEqual(len(dbg.line_entries), 8957)
+        self.assertEqual(len(dbg.functions), 475)
+        self.assertEqual(len(dbg.structs), 63)
+
+        by_fn = {fn.name: fn for fn in dbg.functions}
+        lb = by_fn["ldap_bind"]
+        self.assertEqual(lb.signature, "int ldap_bind(struct ldap * ld, const char * dn, const char * passwd, int authmethod)")
+        self.assertEqual(lb.source_file, "../../../../../src/libraries/libldap/bind.c")
+        self.assertEqual((lb.first_line, lb.last_line), (132, 144))
+        for fn in dbg.functions:
+            self.assertNotIn("prim_", fn.signature)
+
+        by_st = {st.name: st for st in dbg.structs}
+        ll = by_st["ldap_linked_list"]
+        self.assertEqual(ll.bit_length, 128)
+        self.assertEqual([f.name for f in ll.fields], ["tail", "next", "prev", "data_ptr"])
+        for st in dbg.structs:
+            for fld in st.fields:
+                self.assertNotIn("prim_", fld.type_name)
+
+        hit = dbg.lookup_address(0x1FD04)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.line, 134)
+        self.assertEqual(hit.function_name, "ldap_bind")
+        self.assertEqual(hit.source_file, "../../../../../src/libraries/libldap/bind.c")
+
+
+class SomDebugUnitTests(unittest.TestCase):
+    def test_cyclic_dntt_pointer_type_terminates(self):
+        # Slot 0: POINTER pointing back to slot 0 (0x80000000)
+        lntt = struct.pack(">3I", (15 << 21), 0x80000000, 32)
+        resolved = _resolve_type(lntt, b"\x00", 0x80000000, {})
+        self.assertTrue(resolved.startswith("..."))
+        self.assertIn("*", resolved)
+
+    def test_malformed_lntt_alignment_rejected(self):
+        data = b"\x00" * 10
+        img = SomImage(
+            data=data, source="<synth>", header={}, exec_header={}, aux_headers=[],
+            spaces=[Space(0, "$DEBUG$", 0, 0, 0, 1, 0, 0, 0, 0)],
+            subspaces=[Subspace(0, "$LNTT$", 0, 0, 0, 10, 0, 10, 4, 0, 0)],
+            symbols=[], compilation_units=[], dynamic_header={},
+            shared_libraries=[], imports=[], exports=[], dlt=[], plt=[],
+            dynamic_relocations=[], unwind=[],
+        )
+        with self.assertRaises(SomError):
+            parse_som_debug(img)
 
 
 if __name__ == "__main__":

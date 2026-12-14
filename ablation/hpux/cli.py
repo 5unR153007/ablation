@@ -1,6 +1,7 @@
 import argparse
 import json
 
+from .debug import parse_som_debug
 from .som import SomError, read_som
 
 
@@ -130,6 +131,26 @@ def _inventory(args):
     return 0
 
 
+def _debug(args):
+    image = read_som(args.input)
+    info = parse_som_debug(image)
+    if args.addr is not None:
+        va = int(args.addr, 0)
+        hit = info.lookup_address(va)
+        _print({
+            "source": image.source,
+            "address": va,
+            "match": hit.to_dict() if hit is not None else None,
+        })
+        return 0
+    _print(info.to_dict(
+        include_functions=args.functions,
+        include_structs=args.structs,
+        include_lines=args.lines,
+    ))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.hpux", description="Dependency-free HP-UX SOM and PA-RISC analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -174,6 +195,13 @@ def build_parser():
     inventory = subparsers.add_parser("inventory")
     inventory.add_argument("input")
     inventory.set_defaults(handler=_inventory)
+    debug = subparsers.add_parser("debug")
+    debug.add_argument("input")
+    debug.add_argument("--functions", action="store_true")
+    debug.add_argument("--structs", action="store_true")
+    debug.add_argument("--lines", action="store_true")
+    debug.add_argument("--addr", default=None)
+    debug.set_defaults(handler=_debug)
     return parser
 
 

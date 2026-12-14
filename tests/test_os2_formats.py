@@ -2,24 +2,32 @@ import io
 import json
 import os
 import struct
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
 from ablation.os2 import (
+    LxEntry,
     LxError,
+    LxImage,
     NeError,
+    Os2ExportIndex,
     SaveDskFError,
+    extract_savedskf_files,
+    inspect_embedded_binaries,
     parse_lx,
     parse_ne,
     parse_savedskf,
+    read_file_bytes,
     read_lx,
     read_ne,
     read_savedskf,
     resolve_cross_module_imports,
+    resolve_lx_imports,
 )
 from ablation.os2.cli import main
-from ablation.os2.savedskf import _read_cluster_chain, savedskf_sum16_checksum
+from ablation.os2.savedskf import _read_cluster_chain, _safe_dos_relpath, savedskf_sum16_checksum
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
 LN_BASE = IBM_RE / "analysis/LotusNotes/cd9f50ab0aebb908"
@@ -191,7 +199,89 @@ class Os2CorpusTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(main(["ne-info", str(ATALK_DLL), "--relocs"]), 0)
             self.assertEqual(main(["lx-info", str(IDESK)]), 0)
+            self.assertEqual(main(["lx-info", str(IDESK), "--resolve-ordinals", "--savedskf", str(WARP2)]), 0)
             self.assertEqual(main(["dsk-info", str(WARP1)]), 0)
+            self.assertEqual(main(["dsk-binaries", str(WARP1)]), 0)
+
+    def test_savedskf_embedded_binaries_and_extraction(self):
+        w1 = read_savedskf(WARP1)
+        rep1 = inspect_embedded_binaries(w1)
+        self.assertEqual(rep1["totals"]["lx_files"], 1)
+        self.assertEqual(rep1["totals"]["ne_files"], 2)
+        self.assertEqual(rep1["totals"]["mz_only_files"], 1)
+        self.assertEqual(rep1["totals"]["errors"], 0)
+        self.assertEqual(rep1["lx"][0]["path"], "OS2KRNLI")
+        self.assertEqual(rep1["lx"][0]["size"], 555972)
+        self.assertEqual(rep1["lx"][0]["counts"]["fixup_records"], 670)
+
+        w2 = read_savedskf(WARP2)
+        rep2 = inspect_embedded_binaries(w2)
+        self.assertEqual(rep2["totals"]["lx_files"], 19)
+        self.assertEqual(rep2["totals"]["ne_files"], 27)
+        self.assertEqual(rep2["totals"]["mz_only_files"], 3)
+        self.assertEqual(rep2["totals"]["errors"], 0)
+        self.assertEqual(rep2["totals"]["lx_entries"], 799)
+        self.assertEqual(rep2["totals"]["lx_named_entries"], 252)
+
+        xr = read_savedskf(XRW003)
+        rep_xr = inspect_embedded_binaries(xr)
+        self.assertTrue(rep_xr["compressed"])
+        self.assertEqual(rep_xr["payload_disposition"], "opaque_compressed_bytes")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "warp1"
+            manifest = extract_savedskf_files(w1, out_dir)
+            self.assertEqual(manifest["extracted_count"], 51)
+            self.assertTrue((out_dir / "OS2KRNLI").is_file())
+            self.assertEqual((out_dir / "OS2KRNLI").stat().st_size, 555972)
+            with self.assertRaises(SaveDskFError):
+                extract_savedskf_files(w1, out_dir, overwrite=False)
+            with self.assertRaises(SaveDskFError):
+                extract_savedskf_files(xr, Path(td) / "xr")
+
+    def test_idesk_system_ordinal_resolution_and_forwarders(self):
+        w2 = read_savedskf(WARP2)
+        idx = Os2ExportIndex(include_system_tables=True)
+        for entry in w2.files:
+            if entry.embedded_magic == "LX":
+                idx.add_lx(parse_lx(read_file_bytes(w2, entry), entry.path))
+        idesk = read_lx(IDESK)
+        res = resolve_lx_imports(idesk, idx)
+        self.assertEqual(res["resolved_ordinal_unique"], 103)
+        self.assertEqual(res["resolved_ordinal_sites"], 3936)
+        by_key = {(r["module"], r["ordinal"]): r for r in res["imports"]}
+        self.assertEqual(by_key[("DOSCALLS", 299)]["resolved_name"], "DosAllocMem")
+        self.assertEqual(by_key[("PMWIN", 920)]["resolved_name"], "WinSendMsg")
+        self.assertEqual(by_key[("PMGPI", 355)]["resolved_name"], "GpiBitBlt")
+        self.assertEqual(by_key[("PMDRAG", 32)]["resolved_name"], "DrgAccessDraginfo")
+        self.assertEqual(by_key[("NLS", 6)]["resolved_name"], "DosMapCase")
+        self.assertEqual(by_key[("NLS", 6)]["forwarded_to"], "DOSCALLS.@396")
+        self.assertEqual(by_key[("MSG", 6)]["resolved_name"], "DosGetMessage")
+        self.assertEqual(by_key[("MSG", 6)]["forwarded_to"], "DOSCALLS.@388")
+
+
+class Os2OrdinalAndSafetyUnitTests(unittest.TestCase):
+    def test_safe_dos_relpath_rejects_traversal(self):
+        self.assertEqual(_safe_dos_relpath("SUB/OS2KRNLI"), Path("SUB/OS2KRNLI"))
+        with self.assertRaises(SaveDskFError):
+            _safe_dos_relpath("../EVIL.DLL")
+        with self.assertRaises(SaveDskFError):
+            _safe_dos_relpath("A/../B")
+        with self.assertRaises(SaveDskFError):
+            _safe_dos_relpath("")
+
+    def test_cyclic_forwarder_chain_terminates_safely(self):
+        idx = Os2ExportIndex(include_system_tables=False)
+        img_a = LxImage(b"", "a", 0, "LX", {"module_flags": 0x8000}, "MODA", "", [], [], [
+            LxEntry(1, "forwarder", 0, 1, 1, None, None, "MODB", "@1"),
+        ], ["MODB"], [], 0, 0, 0)
+        img_b = LxImage(b"", "b", 0, "LX", {"module_flags": 0x8000}, "MODB", "", [], [], [
+            LxEntry(1, "forwarder", 0, 1, 1, None, None, "MODA", "@1"),
+        ], ["MODA"], [], 0, 0, 0)
+        idx.add_lx(img_a)
+        idx.add_lx(img_b)
+        res = idx.resolve("MODA", 1)
+        self.assertIsNone(res.name)
 
 
 if __name__ == "__main__":

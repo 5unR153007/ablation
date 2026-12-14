@@ -1,7 +1,7 @@
 <a id="hpux-som"></a>
 # HP-UX SOM and PA-RISC Analysis
 
-`ablation.hpux` parses 32-bit big-endian HP-UX System Object Model (SOM) executables and shared libraries (`SHL_MAGIC` `0x010E`) and decodes PA-RISC 1.0/1.1 instructions using only the Python standard library. It verifies SOM header XOR checksums and recovers auxiliary header chains, spaces, subspaces, 20-byte SOM symbol dictionaries, 36-byte compilation units, dynamic imports and exports, DLT/PLT linkage, DL initializers, dynamic relocations, 16-byte unwind records, 24-byte export stubs, and 16-byte PIC long-branch trampolines. Direct calls can be attributed to import stubs, SOM symbols, PIC trampolines, and unwind owners, and the same data can populate `BinaryContext`.
+`ablation.hpux` parses 32-bit big-endian HP-UX System Object Model (SOM) executables and shared libraries (`SHL_MAGIC` `0x010E`) and decodes PA-RISC 1.0/1.1 instructions using only the Python standard library. It verifies SOM header XOR checksums and recovers auxiliary header chains, spaces, subspaces, 20-byte SOM symbol dictionaries, 36-byte compilation units, dynamic imports and exports, DLT/PLT linkage, DL initializers, dynamic relocations, 16-byte unwind records, 24-byte export stubs, 16-byte PIC long-branch trampolines, and `$DEBUG$` (`$HEADER$`/`$GNTT$`/`$LNTT$`/`$SLT$`/`$VT$`) PXDB/DNTT/SLT/VT debug records (source files, function parameter signatures, struct/class field layouts, and line-to-address tables). Direct calls can be attributed to import stubs, SOM symbols, PIC trampolines, and unwind owners, and the same data can populate `BinaryContext`.
 
 ## Why this exists
 
@@ -9,6 +9,7 @@
 2. **Both stripped executables and unstripped HP-UX 10/11 shared libraries must remain usable.** SOM imports are indexed through DLT and PLT tables (`0..dlt_count-1` through the DLT and the remaining imports one-for-one through the PLT). Shared libraries built for HP-UX 10.x/11.x use `HDR_VERSION = 0x058C7910` (`93092112`), 24-byte export stubs, `+z` PIC PC-materialization (`b,l .+8, rp`), and 16-byte PIC long-branch trampolines (`b,l .+8,r1; addil; ldo; bv[,n] r0(r1)`).
 3. **Instruction recovery must be native and explicit.** `PaRiscDecoder` uses ordered opcode masks and operand encodings for PA-RISC 1.0/1.1, distinguishing unconditional `r0` branches and `b,l .+8` PIC PC-reads from true calls (`Instruction.is_true_call`). Unsupported words remain `.word`; they are never silently skipped or assigned guessed semantics.
 4. **Function and call evidence must stay bounded.** Sixteen-byte unwind records provide candidate ranges that correlate against SOM `CODE`/`ENTRY`/`MILLICODE` symbols (masking PA-RISC privilege bits `raw_value & ~3`). All table counts and extents are bounds-checked (`MAX_TABLE_ENTRIES`) and PIC trampoline resolution is cycle-guarded (`_depth < 1`).
+5. **HP-UX `$DEBUG$` symbols are native SOM tables, not ELF DWARF.** `ablation.hpux.debug` (`parse_som_debug`) parses the 48-byte `$HEADER$` (`PXDB_header_t`), `$GNTT$` PXDB quick-lookup tables (`40` B `PD`, `28` B `FD`, `28` B `MD`, `20` B `CD`), 12-byte `$LNTT$` `DNTT` slots with bounded cycle-guarded type/chain decoding (`MAX_TYPE_DEPTH = 16`, `MAX_CHAIN_STEPS = 4096`), 8-byte `$SLT$` source-line records with address lookup (`SomDebugInfo.lookup_address`), and `$VT$` string tables, while returning `has_debug=False` cleanly on stripped SOM binaries.
 
 This workflow does not use a third-party disassembler, decompiler, loader, or emulator.
 
@@ -43,6 +44,7 @@ ablation hpux imports INPUT --external-code --json
 ablation hpux imports INPUT --code --json
 ablation hpux symbols INPUT --type CODE --json
 ablation hpux compilers INPUT --json
+ablation hpux debug INPUT [--functions] [--structs] [--lines] [--addr 0xVA]
 ablation hpux disassemble INPUT 0xSTART --length 0x80 --json
 ablation hpux calls INPUT 0xSTART --length 0x80 --true-calls --json
 ablation hpux functions INPUT --json
@@ -51,7 +53,7 @@ ablation window INPUT 0xSTART --calls --funcs
 
 The equivalent module entry point is `python3 -m ablation.hpux`. Zoe users can launch the same CLI with `zoe launch ablation -- hpux ...`.
 
-Python callers can use `read_som(path)` or `parse_som(data)`. `SomImage.instructions(start, end)` yields typed `Instruction` objects; `call_sites(start, end, true_calls_only=True)` adds symbol/PLT/trampoline names and unwind owners; `code_inventory()` sweeps all executable subspaces (`$MILLICODE$`, `$CODE$`, `$STUBS$`). `BinaryContext.load_or_build(path)` detects SOM before attempting ELF parsing.
+Python callers can use `read_som(path)` or `parse_som(data)` plus `parse_som_debug(image)` from `ablation.hpux`. `SomImage.instructions(start, end)` yields typed `Instruction` objects; `call_sites(start, end, true_calls_only=True)` adds symbol/PLT/trampoline names and unwind owners; `code_inventory()` sweeps all executable subspaces (`$MILLICODE$`, `$CODE$`, `$STUBS$`); `SomDebugInfo.lookup_address(va)` maps PA-RISC virtual addresses to `(source_file, function_name, line)`. `BinaryContext.load_or_build(path)` detects SOM before attempting ELF parsing.
 
 ## Validated evidence
 
@@ -69,7 +71,8 @@ For the WebSphere PQ73937 HP-UX 11.00 shared library `mod_ibm_ldap.so` (SHA256 `
 - Valid SOM header checksum (`0x4703adf6`), `SHL_MAGIC` (`0x010E`), `HDR_VERSION` `0x058C7910` (`93092112`), 5 auxiliary headers, 4 spaces, 23 subspaces, 4,492 SOM symbols, 53 compilation units (`36` ANSI C++, `11` HPC, `6` PA-RISC 2.0 Assembler), 1 initializer (`__shlinit`), 745 imports (`447` CODE, `443` bypassable), 535 exports (`462/462` CODE exports detected as 24-byte export stubs), 253 DLT entries, 492 PLT entries, and 305 dynamic relocations;
 - 78,944 decoded PA-RISC 1.1 words with zero unknown encodings across `$MILLICODE$` and three `$CODE$` subspaces;
 - 662 of 665 unwind entries named via SOM symbol correlation (`100%` of all 656 `$CODE$` unwind entries);
-- 3,692 of 3,692 (`100.0%`) true direct calls resolved (`2,643` `plt`, `805` `symbol`, `161` via `37` unique 16-byte PIC long-branch trampolines, `83` `stub`), after filtering `3,208` unconditional `r0` branches and `964` `b,l .+8` PIC PC-reads.
+- 3,692 of 3,692 (`100.0%`) true direct calls resolved (`2,643` `plt`, `805` `symbol`, `161` via `37` unique 16-byte PIC long-branch trampolines, `83` `stub`), after filtering `3,208` unconditional `r0` branches and `964` `b,l .+8` PIC PC-reads;
+- Full `$DEBUG$` (`314,769` B, `33.25%` of file: `$HEADER$` `48` B, `$GNTT$` `22,200` B, `$LNTT$` `166,632` B, `$SLT$` `95,744` B, `$VT$` `30,145` B) recovery via `parse_som_debug`: `PXDB` v6 (`22,200 / 22,200` B exact across `475` `PD`, `35` `FD`, `35` `MD`, `62` `CD`), `13,886` `$LNTT$` slots (`0` unknown primitive codes), `11,968` `$SLT$` records (`8,957` `SLT_NORMAL` line-to-address entries), `2,101` `$VT$` strings, `475` typed function signatures (e.g., `int ldap_bind(struct ldap * ld, const char * dn, const char * passwd, int authmethod)` in `bind.c:132-144` with `0x1fd04 -> bind.c:134`), `63` C/C++ struct/class layouts (e.g., `struct ldap` `312` B / `51` fields, `struct berval` `8` B / `2` fields, `struct ldapmsg` `24` B / `6` fields, `struct ldap_linked_list` `16` B / `4` fields), and `35` unique source paths. Stripped `123_motif` cleanly reports `has_debug=False`.
 
 These are format and structural observations, not a vulnerability verdict or proof of complete application coverage.
 
@@ -77,6 +80,6 @@ These are format and structural observations, not a vulnerability verdict or pro
 
 - Only PA-RISC 1.0/1.1 instruction variants are selected. PA2.0 and wide encodings are not claimed.
 - Unwind ranges are candidates, not complete function-boundary proof; indirect calls and dynamically relocated targets remain unresolved.
-- `$DEBUG$` subspaces (`$GNTT$`, `$LNTT$`, `$SLT$`, `$VT$`) are mapped in the subspace dictionary but HP-UX STABS/debug records are not yet parsed.
+- `$DEBUG$` parsing covers `PXDB` quick-lookup headers (`$HEADER$`/`$GNTT$`), `$LNTT$` `DNTT` function signatures and `STRUCT`/`UNION`/`CLASS_STRUCT` field layouts, `$SLT$` line-to-address records, and `$VT$` strings. Local variable live-range expressions (`DVAR`/`SVAR`), macro tables, and non-PXDB pre-linked `$GNTT$` tables are inventoried in `lntt_kind_counts` rather than reconstructed as full ASTs.
 - `BinaryContext` gains architecture, symbols, strings, function candidates, and direct call edges. `WindowAnalyzer` uses the native decoder for mapped instruction windows, direct calls, and unwind-based alignment. Generic ELF-only analyzers and pseudo-C backends are not implied to support PA-RISC.
 - `ablation.hpux` itself provides no dynamic HP-UX execution, loader simulation, or complete ABI emulator.

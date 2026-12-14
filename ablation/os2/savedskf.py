@@ -3,9 +3,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
+import re
 import struct
 from typing import Optional
+
+from .lx import LxError, parse_lx
+from .ne import NeError, parse_ne, resolve_cross_module_imports
+from .ordinals import Os2ExportIndex, resolve_lx_imports
+
+SAFE_DOS_SEGMENT = re.compile(r"^[A-Za-z0-9 ._$!~#@^&()-]+$")
 
 SAVEDSKF_SIGNATURES = {
     0x59AA: ("savedskf_uncompressed", False),
@@ -331,3 +339,216 @@ def parse_savedskf(data: bytes, source: str = "<bytes>") -> SaveDskFImage:
 def read_savedskf(path: str | Path) -> SaveDskFImage:
     input_path = Path(path)
     return parse_savedskf(input_path.read_bytes(), str(input_path))
+
+
+def _active_payload_and_fat(image: SaveDskFImage) -> tuple[bytes, bytes]:
+    if image.compressed:
+        raise SaveDskFError(
+            f"cannot extract FAT12 files from compressed SaveDskF variant {image.header['variant']}"
+        )
+    hdr = image.header
+    data_off = hdr["data_offset"]
+    expected = hdr["expected_uncompressed_bytes"]
+    payload = image.data[data_off:data_off + expected]
+    ss = hdr["bytes_per_sector"]
+    fat_off = hdr["reserved_sectors"] * ss
+    fat_len = hdr["sectors_per_fat"] * ss
+    _bounded(payload, fat_off, fat_len, "FAT12 table")
+    return payload, payload[fat_off:fat_off + fat_len]
+
+
+def read_file_bytes(image: SaveDskFImage, entry: Fat12Entry) -> bytes:
+    """Extract a single regular file from an uncompressed SaveDskF image in memory."""
+    if image.compressed:
+        raise SaveDskFError(
+            f"cannot extract FAT12 files from compressed SaveDskF variant {image.header['variant']}"
+        )
+    if entry.is_directory or entry.is_volume_label:
+        raise SaveDskFError(f"FAT12 entry {entry.path!r} is not a regular file")
+    if entry.size == 0 or entry.first_cluster < 2:
+        return b""
+    payload, fat = _active_payload_and_fat(image)
+    hdr = image.header
+    return _read_cluster_chain(
+        payload,
+        fat,
+        entry.first_cluster,
+        hdr["first_data_sector"],
+        hdr["bytes_per_sector"],
+        hdr["sectors_per_cluster"],
+        entry.size,
+    )
+
+
+def _safe_dos_relpath(rel_path: str) -> Path:
+    parts = [part for part in rel_path.replace("\\", "/").split("/") if part]
+    if not parts:
+        raise SaveDskFError(f"empty FAT12 path {rel_path!r}")
+    for part in parts:
+        if not part.strip() or part in (".", "..") or not SAFE_DOS_SEGMENT.fullmatch(part):
+            raise SaveDskFError(f"unsafe FAT12 path segment {part!r} in {rel_path!r}")
+    return Path(*parts)
+
+
+def extract_savedskf_files(
+    image: SaveDskFImage,
+    output_directory: str | Path,
+    overwrite: bool = False,
+) -> dict:
+    """Extract all regular FAT12 files from an uncompressed SaveDskF image safely."""
+    if image.compressed:
+        raise SaveDskFError(
+            f"cannot extract FAT12 files from compressed SaveDskF variant {image.header['variant']}"
+        )
+    root = Path(output_directory)
+    root.mkdir(parents=True, exist_ok=True)
+    resolved_root = root.resolve()
+    extracted: list[dict] = []
+    for entry in image.files:
+        if entry.is_directory or entry.is_volume_label:
+            continue
+        rel = _safe_dos_relpath(entry.path)
+        dest = (root / rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        resolved_dest = dest.resolve()
+        if resolved_root not in resolved_dest.parents:
+            raise SaveDskFError(f"FAT12 extraction escaped output root: {entry.path!r}")
+        if dest.is_symlink():
+            raise SaveDskFError(f"refusing to follow symlink destination: {dest}")
+        if dest.exists() and not overwrite:
+            raise SaveDskFError(f"destination already exists: {dest}")
+        blob = read_file_bytes(image, entry)
+        dest.write_bytes(blob)
+        extracted.append({
+            "path": entry.path,
+            "output_relpath": str(rel),
+            "size": len(blob),
+            "declared_size": entry.size,
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "embedded_magic": entry.embedded_magic,
+        })
+    manifest = {
+        "source": image.source,
+        "sha256": image.sha256,
+        "checksum_status": image.checksum_status,
+        "extracted_count": len(extracted),
+        "files": extracted,
+    }
+    manifest_path = root / "savedskf-extract.json"
+    if manifest_path.is_symlink():
+        raise SaveDskFError(f"refusing to follow symlink destination: {manifest_path}")
+    if manifest_path.exists() and not overwrite:
+        raise SaveDskFError(f"destination already exists: {manifest_path}")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def inspect_embedded_binaries(
+    image: SaveDskFImage,
+    resolve_system: bool = True,
+) -> dict:
+    """Extract and statically parse all embedded LX and NE binaries inside a SaveDskF image."""
+    if image.compressed:
+        return {
+            "source": image.source,
+            "sha256": image.sha256,
+            "variant": image.header["variant"],
+            "compressed": True,
+            "payload_disposition": "opaque_compressed_bytes",
+            "totals": {"lx_files": 0, "ne_files": 0, "mz_only_files": 0, "errors": 0},
+            "lx": [],
+            "ne": [],
+            "errors": [],
+        }
+
+    lx_images = []
+    ne_images = []
+    mz_only = []
+    errors = []
+    index = Os2ExportIndex(include_system_tables=resolve_system)
+
+    for entry in image.files:
+        if entry.is_directory or entry.is_volume_label or not entry.embedded_magic:
+            continue
+        blob = read_file_bytes(image, entry)
+        label = f"{image.source}:{entry.path}"
+        if entry.embedded_magic in ("LX", "LE"):
+            try:
+                parsed = parse_lx(blob, label)
+                lx_images.append((entry, parsed))
+                index.add_lx(parsed)
+            except LxError as err:
+                errors.append({"path": entry.path, "format": entry.embedded_magic, "error": str(err)})
+        elif entry.embedded_magic == "NE":
+            try:
+                parsed = parse_ne(blob, label)
+                ne_images.append((entry, parsed))
+                index.add_ne(parsed)
+            except NeError as err:
+                errors.append({"path": entry.path, "format": "NE", "error": str(err)})
+        else:
+            mz_only.append({
+                "path": entry.path,
+                "size": len(blob),
+                "sha256": hashlib.sha256(blob).hexdigest(),
+            })
+
+    lx_reports = []
+    for entry, parsed in lx_images:
+        d = parsed.to_dict(include_fixups=False)
+        imp_res = resolve_lx_imports(parsed, index)
+        lx_reports.append({
+            "path": entry.path,
+            "size": entry.size,
+            "sha256": parsed.sha256,
+            "module_name": parsed.module_name,
+            "is_library": parsed.is_library,
+            "import_modules": parsed.import_modules,
+            "counts": d["counts"],
+            "resolved_ordinal_unique": imp_res["resolved_ordinal_unique"],
+            "total_ordinal_unique": imp_res["total_ordinal_unique"],
+            "resolved_ordinal_sites": imp_res["resolved_ordinal_sites"],
+            "total_ordinal_sites": imp_res["total_ordinal_sites"],
+        })
+
+    ne_reports = []
+    for entry, parsed in ne_images:
+        d = parsed.to_dict(include_relocations=False)
+        ne_reports.append({
+            "path": entry.path,
+            "size": entry.size,
+            "sha256": parsed.sha256,
+            "module_name": parsed.module_name,
+            "is_library": parsed.is_library,
+            "target_os": parsed.header["target_os"],
+            "imported_modules": parsed.imported_modules,
+            "counts": d["counts"],
+        })
+
+    cross_ne = resolve_cross_module_imports([p for _, p in ne_images])
+    return {
+        "source": image.source,
+        "sha256": image.sha256,
+        "variant": image.header["variant"],
+        "checksum_status": image.checksum_status,
+        "compressed": False,
+        "totals": {
+            "lx_files": len(lx_reports),
+            "ne_files": len(ne_reports),
+            "mz_only_files": len(mz_only),
+            "errors": len(errors),
+            "lx_entries": sum(x["counts"]["entries"] for x in lx_reports),
+            "lx_named_entries": sum(x["counts"]["named_entries"] for x in lx_reports),
+            "lx_fixup_records": sum(x["counts"]["fixup_records"] for x in lx_reports),
+            "lx_fixup_sites": sum(x["counts"]["fixup_sites"] for x in lx_reports),
+            "ne_segments": sum(x["counts"]["segments"] for x in ne_reports),
+            "ne_exports": sum(x["counts"]["exports"] for x in ne_reports),
+            "ne_relocations": sum(x["counts"]["relocations"] for x in ne_reports),
+            "cross_module_ne_resolved": cross_ne["resolved_count"],
+        },
+        "lx": lx_reports,
+        "ne": ne_reports,
+        "mz_only": mz_only,
+        "cross_module_ne_resolution": cross_ne,
+        "errors": errors,
+    }

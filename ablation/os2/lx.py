@@ -408,12 +408,11 @@ def parse_lx(data: bytes, source: str = "<bytes>") -> LxImage:
             if btype == 0:
                 ordinal += count
             elif btype in (1, 2, 3, 4):
-                if btype in (1, 2, 3):
-                    if pos + 2 > end:
-                        raise LxError(f"truncated LX entry object index at {pos:#x}")
-                    obj_idx = struct.unpack_from("<H", data, pos)[0]
-                    pos += 2
-                else:
+                if pos + 2 > end:
+                    raise LxError(f"truncated LX entry object/reserved word at {pos:#x}")
+                obj_idx = struct.unpack_from("<H", data, pos)[0]
+                pos += 2
+                if btype == 4:
                     obj_idx = 0
                 for _ in range(count):
                     nm = res_names.get(ordinal) or nres_names.get(ordinal)
