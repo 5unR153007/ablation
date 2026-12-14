@@ -9,14 +9,19 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import Mapping, Optional
 
 _NODE_HEADER = struct.Struct("<HHII")
+_NODE_HEADER_BE = struct.Struct(">HHII")
 _DIRENT = struct.Struct("<4IBB2x2I")
 _INODE = struct.Struct("<3I2H7I2BH2I")
 _MAGIC = 0x1985
 _DIRENT_TYPE = 0xE001
 _INODE_TYPE = 0xE002
+_VALID_NODETYPES = frozenset({0xE001, 0xE002, 0x2003, 0x2004, 0x2006, 0xE008, 0xE009})
+_VALID_NODETYPE_BASES = frozenset({1, 2, 3, 4, 6, 8, 9})
+_VALID_COMPAT_MASKS = frozenset({0x2000, 0x4000, 0x8000, 0xC000, 0xE000})
+_MAX_NODE_BYTES = 16 * 1024 * 1024
 _INODE_HEADER_SIZE = _NODE_HEADER.size + _INODE.size
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
 _MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -345,6 +350,67 @@ def _decompress(payload: bytes, expected_size: int, compression: int) -> bytes:
     if len(plain) != expected_size:
         raise Jffs2Error("inode data length does not match dsize")
     return plain
+
+
+def validate_jffs2_node_header(
+    data: bytes,
+    offset: int = 0,
+    *,
+    endian: str = "auto",
+) -> Optional[str]:
+    """Validate a 12-byte JFFS2 unknown-node header and its CRC32 at *offset*.
+
+    Returns ``'JFFS2_LE'`` or ``'JFFS2_BE'`` if valid, otherwise ``None``.
+    """
+    if endian not in ("auto", "little", "big"):
+        raise ValueError(f"unsupported endian mode: {endian!r}")
+    if offset < 0 or offset + _NODE_HEADER.size > len(data):
+        return None
+
+    prefix = data[offset : offset + 2]
+    if endian in ("auto", "little") and prefix == b"\x85\x19":
+        magic, nodetype, totlen, hdr_crc = _NODE_HEADER.unpack_from(data, offset)
+        kind = "JFFS2_LE"
+    elif endian in ("auto", "big") and prefix == b"\x19\x85":
+        magic, nodetype, totlen, hdr_crc = _NODE_HEADER_BE.unpack_from(data, offset)
+        kind = "JFFS2_BE"
+    else:
+        return None
+
+    if magic != _MAGIC:
+        return None
+
+    base_type = nodetype & 0x0FFF
+    compat_mask = nodetype & 0xF000
+    if nodetype not in _VALID_NODETYPES and (
+        base_type not in _VALID_NODETYPE_BASES or compat_mask not in _VALID_COMPAT_MASKS
+    ):
+        return None
+
+    if totlen < _NODE_HEADER.size or totlen > _MAX_NODE_BYTES:
+        return None
+    if offset + totlen > len(data):
+        return None
+    if base_type == 1 and totlen < 40:
+        return None
+    if base_type == 2 and totlen < 68:
+        return None
+    if base_type == 3 and totlen != 12:
+        return None
+
+    if _crc(data[offset : offset + 8]) != hdr_crc:
+        return None
+    return kind
+
+
+def is_valid_jffs2_node_header(
+    data: bytes,
+    offset: int = 0,
+    *,
+    endian: str = "auto",
+) -> bool:
+    """Return True if *data* at *offset* holds a CRC-valid JFFS2 node header."""
+    return validate_jffs2_node_header(data, offset, endian=endian) is not None
 
 
 def _crc(data: bytes) -> int:

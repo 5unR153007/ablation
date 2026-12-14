@@ -16,6 +16,9 @@ Usage:
     ablation crypto   <binary>              entropy scan + XOR/AES key search
     ablation corpus   <binary>              build or rebuild the semantic function corpus
     ablation sweep    <binary>              run all registered patterns against a binary
+    ablation fit      <target>              U-Boot legacy uImage/boot.scr, FIT, FDT, DTBO analyzer
+    ablation rootfs   <target>              embedded Linux rootfs scanner (dir, tar, cpio, WIC/img)
+    ablation hwmap    <binary>              hardware bus, ioctl, and MMIO mmap mapper
     ablation findings                       list confirmed findings in ~/.ablation/findings.db
     ablation driver   <binary.sys>          Windows kernel driver: IOCTL, callbacks, dangerous patterns
     ablation byovd    <binary.sys>          BYOVD risk score: signed driver + IOCTL surface + dangerous primitive
@@ -389,8 +392,9 @@ def cmd_corpus(args):
 
 def cmd_sweep(args):
     import json as _json
-    from ablation.analyzers.semantic_search import SemanticSearcher
+    from ablation.analyzers.binary_context import BinaryContext
     from ablation.analyzers.pattern_library import PatternLibrary
+    from ablation.analyzers.semantic_search import SemanticSearcher, _DEFAULT_DB as _SEARCHER_DEFAULT_DB
 
     p = str(_require_binary(args.binary))
     db = Path(args.db).expanduser()
@@ -398,12 +402,24 @@ def cmd_sweep(args):
     print(f"Building corpus for {Path(p).name} ...")
     _build_corpus_for(p, db)
 
-    searcher = SemanticSearcher(str(db))
-    n = searcher.build_corpus()
-    print(f"Corpus: {n} functions. Running pattern sweep ...")
+    if getattr(args, 'all_db', False):
+        searcher = SemanticSearcher(str(db))
+        n = searcher.build_corpus()
+        print(f"Corpus: {n} functions. Running pattern sweep ...")
+    else:
+        ctx = BinaryContext.load_or_build(p)
+        if db.resolve() == Path(_SEARCHER_DEFAULT_DB).expanduser().resolve():
+            searcher = SemanticSearcher.from_context(ctx)
+        else:
+            searcher = SemanticSearcher.from_context(ctx, db_path=str(db))
+        n = len(searcher._meta) if searcher._meta is not None else searcher.build_corpus()
+        print(f"Corpus: {n} scoped functions. Running pattern sweep ...")
 
     pl = PatternLibrary()
-    results = pl.sweep(searcher, top_k=args.top_k, min_score=args.min_score)
+    if n == 0 and not getattr(args, 'all_db', False):
+        results = {}
+    else:
+        results = pl.sweep(searcher, top_k=args.top_k, min_score=args.min_score)
 
     if args.sarif:
         from ablation.export.sarif import sweep_to_sarif
@@ -417,6 +433,196 @@ def cmd_sweep(args):
         print(f"JSON written to {args.json}")
     else:
         print(pl.fmt_sweep(results, binary_name=Path(p).name))
+
+
+def _emit_flex_json(payload: dict, json_arg: str | None) -> bool:
+    """Emit JSON to stdout (when json_arg == '-') or write to file. Returns True if emitted."""
+    if json_arg is None:
+        return False
+    text = json.dumps(payload, indent=2)
+    if json_arg == '-':
+        print(text)
+    else:
+        Path(json_arg).write_text(text + '\n', encoding='utf-8')
+        print(f"JSON written to {json_arg}")
+    return True
+
+
+def cmd_fit(args):
+    from ablation.analyzers.uboot_fit import UBootFitAnalyzer, UBootFitError
+
+    target = _require_binary(args.target)
+    try:
+        analyzer = UBootFitAnalyzer.from_path(target)
+        report = analyzer.analyze()
+    except UBootFitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    json_arg = getattr(args, 'json', None)
+
+    extract_script = getattr(args, 'extract_script', None)
+    if extract_script:
+        script_text = analyzer.extract_script()
+        if script_text is None:
+            print("error: target does not contain a U-Boot legacy script", file=sys.stderr)
+            sys.exit(1)
+        Path(extract_script).write_text(script_text, encoding='utf-8')
+        if json_arg != '-':
+            print(f"Script extracted to {extract_script}")
+
+    extract_dir = getattr(args, 'extract_dir', None)
+    if extract_dir:
+        try:
+            written = analyzer.extract_images(extract_dir)
+        except UBootFitError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if json_arg != '-':
+            print(f"Extracted {len(written)} image(s) to {extract_dir}")
+
+    if _emit_flex_json(report.to_dict(), json_arg):
+        return
+
+    print(report.summary())
+
+
+def _detect_rootfs_source(target: Path) -> str:
+    """Auto-detect rootfs source type: 'dir', 'tar', 'cpio', or 'image'."""
+    import bz2
+    import gzip
+    import lzma
+
+    if target.is_dir():
+        return 'dir'
+
+    lower = target.name.lower()
+    if lower.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz', '.tar.zst')):
+        return 'tar'
+    if lower.endswith(('.cpio', '.cpio.gz', '.cpio.xz', '.cpio.bz2', '.cpgz')):
+        return 'cpio'
+    if lower.endswith(('.wic', '.img', '.ext2', '.ext3', '.ext4')):
+        return 'image'
+
+    try:
+        with target.open('rb') as fh:
+            head = fh.read(512)
+    except OSError:
+        return 'image'
+
+    if head[:6] in (b'070701', b'070702', b'070707'):
+        return 'cpio'
+    if len(head) >= 263 and head[257:262] == b'ustar':
+        return 'tar'
+
+    decompressed = b''
+    try:
+        if head[:2] == b'\x1f\x8b':
+            with gzip.open(target, 'rb') as gz:
+                decompressed = gz.read(512)
+        elif head[:6] == b'\xfd7zXZ\x00':
+            with lzma.open(target, 'rb') as xz:
+                decompressed = xz.read(512)
+        elif head[:3] == b'BZh':
+            with bz2.BZ2File(target, 'rb') as bz:
+                decompressed = bz.read(512)
+    except Exception:
+        decompressed = b''
+
+    if decompressed[:6] in (b'070701', b'070702', b'070707'):
+        return 'cpio'
+    if len(decompressed) >= 263 and decompressed[257:262] == b'ustar':
+        return 'tar'
+
+    return 'image'
+
+
+def cmd_rootfs(args):
+    from ablation.analyzers.embedded_rootfs_scanner import EmbeddedRootfsScanner
+
+    target = _require_binary(args.target)
+    source_type = _detect_rootfs_source(target)
+    strip_prefix = getattr(args, 'strip_prefix', None)
+    partition = getattr(args, 'partition', 1)
+
+    try:
+        if source_type == 'dir':
+            scanner = EmbeddedRootfsScanner.from_dir(str(target))
+        elif source_type == 'tar':
+            scanner = EmbeddedRootfsScanner.from_tar(str(target), strip_prefix=strip_prefix)
+        elif source_type == 'cpio':
+            scanner = EmbeddedRootfsScanner.from_cpio(str(target), strip_prefix=strip_prefix)
+        else:
+            scanner = EmbeddedRootfsScanner.from_image(str(target), partition_index=partition)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    findings = scanner.scan()
+    include_inventory = bool(getattr(args, 'inventory', False))
+    json_arg = getattr(args, 'json', None)
+
+    if json_arg is not None:
+        payload = {
+            'target': str(target),
+            'metadata': scanner.metadata(),
+            'findings': [
+                {
+                    'severity': f.severity,
+                    'category': f.category,
+                    'title': f.title,
+                    'detail': f.detail,
+                }
+                for f in findings
+            ],
+            'inventory': scanner.inventory(),
+        }
+        _emit_flex_json(payload, json_arg)
+        return
+
+    print(scanner.report(findings), end='')
+    if include_inventory:
+        meta = scanner.metadata()
+        inv = scanner.inventory()
+        counts = inv.get('counts', {})
+        print("Metadata:")
+        print(f"  source_type  : {meta.get('source_type')}")
+        print(f"  strip_prefix : {meta.get('strip_prefix') or '<none>'}")
+        print(f"  entry_count  : {meta.get('entry_count')}")
+        print(f"  hostname     : {meta.get('hostname') or '<none>'}")
+        print(f"  login_users  : {', '.join(meta.get('login_users') or []) or '<none>'}")
+        print(f"  wheel_members: {', '.join(meta.get('wheel_members') or []) or '<none>'}")
+        print("Inventory:")
+        print(
+            f"  total={counts.get('total', 0)}  "
+            f"usr_local_bin={counts.get('usr_local_bin', 0)}  "
+            f"opt={counts.get('opt', 0)}  "
+            f"usr_lib_firmware={counts.get('usr_lib_firmware', 0)}  "
+            f"elf_binaries={counts.get('elf_binaries', 0)}  "
+            f"fpga_payloads={counts.get('fpga_payloads', 0)}"
+        )
+        for bucket in ('usr_local_bin', 'opt', 'usr_lib_firmware'):
+            entries = inv.get(bucket, [])
+            if not entries:
+                continue
+            print(f"  [{bucket}]")
+            for item in entries:
+                kind = item.get('type', 'file')
+                arch = item.get('elf_arch') or '-'
+                print(
+                    f"    {item['path']}  ({kind}, size={item.get('size', 0)}, "
+                    f"elf={item.get('is_elf')}, arch={arch})"
+                )
+
+
+def cmd_hwmap(args):
+    from ablation.analyzers.hw_bus_mapper import HwBusMapper
+
+    p = str(_require_binary(args.binary))
+    report = HwBusMapper.from_path(p).analyze()
+    if _emit_flex_json(report.to_dict(), getattr(args, 'json', None)):
+        return
+    print(report.summary())
 
 
 def cmd_findings(args):
@@ -2340,9 +2546,42 @@ def main():
     p_sweep.add_argument('--top-k', type=int, default=5)
     p_sweep.add_argument('--min-score', type=float, default=0.30)
     p_sweep.add_argument('--db', default=str(_DEFAULT_DB), help='func_id DB path')
+    p_sweep.add_argument('--all-db', action='store_true', default=False,
+                         help='sweep entire func_id.db instead of scoping to target binary')
     p_sweep.add_argument('--sarif', metavar='FILE', default=None, help='write SARIF 2.1.0 to FILE')
     p_sweep.add_argument('--json', metavar='FILE', default=None, help='write JSON to FILE')
     p_sweep.set_defaults(func=cmd_sweep)
+
+    # fit
+    p_fit = sub.add_parser('fit', help='analyze U-Boot legacy uImage/boot.scr, FIT, FDT, and DTBO images')
+    p_fit.add_argument('target', help='path to uImage, boot.scr, image.ub, .dtb, or .dtbo')
+    p_fit.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                       help='emit JSON to stdout or write to FILE')
+    p_fit.add_argument('--extract-script', metavar='FILE', default=None,
+                       help='extract legacy boot.scr script text to FILE')
+    p_fit.add_argument('--extract-dir', metavar='DIR', default=None,
+                       help='extract embedded image payloads into DIR')
+    p_fit.set_defaults(func=cmd_fit)
+
+    # rootfs
+    p_rootfs = sub.add_parser('rootfs', help='scan embedded Linux rootfs (directory, tar, cpio, or WIC/img)')
+    p_rootfs.add_argument('target', help='rootfs directory, .tar*, .cpio*, or .wic/.img')
+    p_rootfs.add_argument('--strip-prefix', default=None,
+                          help='mount prefix to strip from archive paths (default: auto-detect)')
+    p_rootfs.add_argument('--inventory', action='store_true',
+                          help='include /usr/local/bin, /opt, and /usr/lib/firmware inventory and metadata')
+    p_rootfs.add_argument('--partition', type=int, default=1,
+                          help='0-based partition index for disk images (default: 1)')
+    p_rootfs.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                          help='emit JSON to stdout or write to FILE')
+    p_rootfs.set_defaults(func=cmd_rootfs)
+
+    # hwmap
+    p_hwmap = sub.add_parser('hwmap', help='recover hardware bus devices (/dev/i2c, spidev, uio, mem), ioctls, and mmap ranges')
+    p_hwmap.add_argument('binary', help='target ELF binary')
+    p_hwmap.add_argument('--json', nargs='?', const='-', default=None, metavar='FILE',
+                         help='emit JSON to stdout or write to FILE')
+    p_hwmap.set_defaults(func=cmd_hwmap)
 
     # driver
     p_driver = sub.add_parser('driver', help='Windows .sys kernel driver analysis (IOCTL, callbacks, dangerous patterns)')

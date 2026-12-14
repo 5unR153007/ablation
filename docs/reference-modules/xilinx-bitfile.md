@@ -1,6 +1,6 @@
 # XilinxBitfile
 
-Parse a Xilinx .bit file header and optionally extract embedded strings or the silicon IDCODE from an uncompressed bitstream, without loading a BinaryContext.
+Parse standard Xilinx `.bit` files or raw/Bootgen-wrapped/word-swapped/bit-reversed `.bit.bin` and `BOOT.BIN` PL bitstreams, extract IDCODEs (including Zynq UltraScale+ `XCZU*`), and diff normalized payloads without loading a `BinaryContext`.
 
 ---
 
@@ -52,11 +52,27 @@ flowchart TD
 ```python
 from ablation.analyzers.xilinx_bitfile import XilinxBitfile, scan_directory
 
+# Standard .bit file
 bf = XilinxBitfile.from_path('/path/to/design.bit')
 print(bf.summary())
+
+# Raw, 32-bit word-swapped, bit-reversed, or Bootgen-wrapped .bit.bin / BOOT.BIN PL partition
+raw_bf = XilinxBitfile.from_raw('/path/to/emp_firmware_TE0807_wrapper.bit.bin')
+boot_pl = XilinxBitfile.from_raw(raw_bytes, name='01-emp_firmware_TE0807_wrapper.bit.0.bin')
+diff = raw_bf.diff_payload(boot_pl, max_regions=32)
+print(diff['identical'], diff['differing_bytes'], diff['diff_regions'][:4])
 ```
 
-No from_context() variant because this is a file-format parser that does not use BinaryContext.
+No `from_context()` variant because this is a file-format parser that does not use `BinaryContext`.
+
+### Raw normalization (`from_raw`) and `XilinxFrameDecoder` compatibility
+
+`XilinxBitfile.from_raw(source, *, name=None)` accepts `str`, `Path`, `bytes`, or `bytearray`:
+
+- If the 13-byte `.bit` `_PREAMBLE` is present, parses via `_parse_header()` and populates `_bs_cache`.
+- Otherwise probes 4 byte/word orientations (`"native"`, `"word-swapped"`, `"bit-reversed"`, `"bit-reversed+word-swapped"`) to locate the `0xAA995566` sync word.
+- Skips Bootgen width-detection headers where `0xAA995566` is immediately followed by `b"XLNX"` (`0x584C4E58`) and prefers the sync offset with valid Type1 config packets / `0x30018001` IDCODE.
+- Populates `_bs_cache` with the normalized big-endian bitstream bytes so `bitstream_bytes()`, `idcode_candidate()`, and `XilinxFrameDecoder.from_bitfile(bf)` work directly on in-memory raw images without disk reads.
 
 ---
 
@@ -73,9 +89,10 @@ No from_context() variant because this is a file-format parser that does not use
 | `bf.is_compressed()` | True if COMPRESS=TRUE in design name |
 | `bf.bitstream_bytes()` | Raw bitstream bytes, loads up to 37 MB into memory |
 | `bf.extract_strings(min_len=6)` | ASCII strings from uncompressed bitstreams only |
-| `bf.sync_word_offset()` | Byte offset of 0xAA995566 in the bitstream, or -1 |
+| `bf.sync_word_offset()` | Byte offset of 0xAA995566 in the bitstream (skipping Bootgen `XLNX` width headers), or -1 |
 | `bf.idcode_candidate()` | IDCODE from Type1 Write packet, or 0 if compressed or not found |
-| `bf.device_name()` | Device string from XILINX_IDCODES table, or lowercase prefix of part_name |
+| `bf.device_name()` | Device string from `XILINX_IDCODES` (exact match, then lower-28-bit revision-nibble fallback), or lowercase prefix of `part_name` |
+| `bf.diff_payload(other, *, max_regions=32)` | Compare normalized payloads from each image's `0xAA995566` sync word; returns `self_len`, `other_len`, `common_len`, `self_sha256`, `other_sha256`, `identical`, `differing_bytes`, `differing_words`, `first_diff_offset`, `self_idcode`, `other_idcode`, `same_idcode`, and `diff_regions` |
 
 ---
 
@@ -104,6 +121,15 @@ for bf in sorted(results, key=lambda x: x.build_datetime()):
 | 0x0363C093 | XC7K160T | Generic 7-series |
 | 0x38425093 | XCKU115 | FELIX FLX712 readout card |
 | 0x14B37093 | XC2VP30 | Virtex-2 Pro legacy |
+| 0x04A47093 | XCZU4CG/XCZU4EG/XCZU4EV | CERN EMP TE0807 (`xczu4eg-fbvb900-1-e`) PL IDCODE |
+| 0x04711093 / 0x14711093 | XCZU2CG/XCZU2EG | ZynqMP ES1 / production |
+| 0x04710093 / 0x14710093 | XCZU3CG/XCZU3EG | ZynqMP ES1 / production |
+| 0x04721093 | XCZU4CG/XCZU4EG/XCZU4EV (PS) | ZynqMP PS IDCODE |
+| 0x04720093 | XCZU5CG/XCZU5EG/XCZU5EV (PS) | ZynqMP PS IDCODE |
+| 0x14730093 | XCZU7CG/XCZU7EG/XCZU7EV (PS) | ZynqMP PS IDCODE |
+| 0x24738093 | XCZU9CG/XCZU9EG (PS) | ZynqMP PS IDCODE |
+
+`device_name()` checks exact `XILINX_IDCODES` first and falls back to matching the lower 28 bits (`idcode & 0x0FFFFFFF`) when only the silicon revision nibble `[31:28]` differs.
 
 ---
 

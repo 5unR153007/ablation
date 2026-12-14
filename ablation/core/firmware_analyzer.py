@@ -5,14 +5,17 @@ Synthesized from: Practical IoT Hacking (Ch. 9 Firmware Hacking, Ch. 7 UART/JTAG
 
 Static analysis for embedded firmware images: filesystem signature scanning,
 hardcoded credential extraction, entropy-based section classification, and
-supply chain component version detection. Pure stdlib — no external dependencies.
+supply chain component version detection. Pure stdlib - no external dependencies.
 """
 
+from bisect import bisect_right
 import re
 import math
 import struct
 import os
 from pathlib import Path
+
+from ablation.parsers.jffs2 import validate_jffs2_node_header
 
 
 # ---------------------------------------------------------------------------
@@ -24,11 +27,11 @@ FIRMWARE_MAGIC: dict[bytes, str] = {
     b'\x73\x71\x73\x68': 'SquashFS_LE',       # sqsh LE v4
     b'\x68\x73\x71\x73': 'SquashFS_BE',       # hsqs BE v4
     b'\x71\x73\x71\x73': 'SquashFS_LEv3',     # qsqs LE v3
-    b'\x73\x71\x73\x68': 'SquashFS_LE',       # duplicate guard
     b'\x55\x42\x49\x23': 'UBI',               # UBI volume image
-    b'\x31\x18\x00\x00': 'JFFS2_LE',          # JFFS2 little-endian
-    b'\x00\x00\x18\x31': 'JFFS2_BE',          # JFFS2 big-endian
-    b'\x19\x85':         'JFFS2',             # generic JFFS2 marker
+    b'\x31\x18\x00\x00': 'JFFS2_LE',          # JFFS1/early little-endian marker
+    b'\x00\x00\x18\x31': 'JFFS2_BE',          # JFFS1/early big-endian marker
+    b'\x85\x19':         'JFFS2_LE',          # JFFS2 little-endian node marker
+    b'\x19\x85':         'JFFS2',             # JFFS2 big-endian / generic marker
     b'070701':           'CPIO_newc',          # CPIO new ASCII (newc)
     b'070707':           'CPIO_odc',           # CPIO old ASCII
     b'070702':           'CPIO_newcCRC',       # CPIO newc with CRC
@@ -63,6 +66,144 @@ _EXTRACTABLE_FS = frozenset({
 _MAGIC_SORTED = sorted(FIRMWARE_MAGIC.items(), key=lambda kv: len(kv[0]), reverse=True)
 _MAX_KEY_LEN = max(len(k) for k in FIRMWARE_MAGIC)
 
+_ELF_NON_FS_SECTIONS = frozenset({
+    '.text', '.init', '.fini', '.plt', '.plt.got', '.plt.sec',
+    '.got', '.got.plt', '.eh_frame', '.eh_frame_hdr', '.gcc_except_table',
+    '.symtab', '.strtab', '.shstrtab', '.dynsym', '.dynstr',
+    '.gnu.hash', '.hash', '.gnu.version', '.gnu.version_r', '.comment',
+})
+_ELF_NON_FS_PREFIXES = ('.debug_', '.zdebug_', '.rela', '.rel.', '.note')
+_SHT_NOBITS = 8
+_PT_LOAD = 1
+_JFFS2_NODE_MAGICS = frozenset({b'\x19\x85', b'\x85\x19'})
+_JFFS1_LEGACY_MAGICS = frozenset({b'\x31\x18\x00\x00', b'\x00\x00\x18\x31'})
+
+
+def _is_non_fs_elf_section(name: str) -> bool:
+    return name in _ELF_NON_FS_SECTIONS or name.startswith(_ELF_NON_FS_PREFIXES)
+
+
+def _elf_header_meta(data: bytes) -> tuple[int, str, int, int, int, int, int, int, int] | None:
+    """Parse ELF32/ELF64 header fields with strict bounds checks."""
+    n = len(data)
+    if n < 52 or data[:4] != b'\x7fELF':
+        return None
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return None
+    endian = '<' if ei_data == 1 else '>'
+    if ei_class == 1:
+        e_phoff, e_shoff = struct.unpack_from(f'{endian}II', data, 28)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            f'{endian}5H', data, 42
+        )
+    else:
+        if n < 64:
+            return None
+        e_phoff, e_shoff = struct.unpack_from(f'{endian}QQ', data, 32)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            f'{endian}5H', data, 54
+        )
+    return (
+        ei_class, endian,
+        e_phoff, e_phentsize, e_phnum,
+        e_shoff, e_shentsize, e_shnum, e_shstrndx,
+    )
+
+
+def _elf_section_ranges(data: bytes) -> list[tuple[str, int, int]]:
+    """Return [(section_name, start_off, end_off), ...] for ELF32/ELF64 file sections."""
+    meta = _elf_header_meta(data)
+    if meta is None:
+        return []
+    ei_class, endian, _, _, _, e_shoff, e_shentsize, e_shnum, e_shstrndx = meta
+    n = len(data)
+    min_shent = 40 if ei_class == 1 else 64
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < min_shent or e_shoff >= n:
+        return []
+
+    raw_sections: list[tuple[int, int, int, int]] = []
+    max_entries = min(e_shnum, (n - e_shoff) // e_shentsize)
+    fmt = f'{endian}6I' if ei_class == 1 else f'{endian}IIQQQQ'
+    for idx in range(max_entries):
+        off = e_shoff + idx * e_shentsize
+        sh_name, sh_type, _, _, sh_offset, sh_size = struct.unpack_from(fmt, data, off)
+        raw_sections.append((sh_name, sh_type, sh_offset, sh_size))
+
+    shstrtab = b''
+    if 0 <= e_shstrndx < len(raw_sections):
+        _, st_type, st_off, st_size = raw_sections[e_shstrndx]
+        if st_type != _SHT_NOBITS and 0 <= st_off < n and st_size > 0:
+            shstrtab = data[st_off:min(n, st_off + st_size)]
+
+    ranges: list[tuple[str, int, int]] = []
+    for sh_name, sh_type, sh_offset, sh_size in raw_sections:
+        if sh_type == _SHT_NOBITS or sh_size == 0:
+            continue
+        if sh_offset < 0 or sh_offset >= n:
+            continue
+        end = min(n, sh_offset + sh_size)
+        if end <= sh_offset:
+            continue
+        name = ''
+        if shstrtab and 0 <= sh_name < len(shstrtab):
+            nul = shstrtab.find(b'\x00', sh_name)
+            raw_name = shstrtab[sh_name:] if nul == -1 else shstrtab[sh_name:nul]
+            name = raw_name.decode('utf-8', errors='replace')
+        ranges.append((name, sh_offset, end))
+    return ranges
+
+
+def _elf_segment_ranges(data: bytes) -> list[tuple[int, int]]:
+    """Return [(start_off, end_off), ...] for ELF32/ELF64 PT_LOAD segments."""
+    meta = _elf_header_meta(data)
+    if meta is None:
+        return []
+    ei_class, endian, e_phoff, e_phentsize, e_phnum, _, _, _, _ = meta
+    n = len(data)
+    min_phent = 32 if ei_class == 1 else 56
+    if e_phoff == 0 or e_phnum == 0 or e_phentsize < min_phent or e_phoff >= n:
+        return []
+
+    ranges: list[tuple[int, int]] = []
+    max_entries = min(e_phnum, (n - e_phoff) // e_phentsize)
+    for idx in range(max_entries):
+        off = e_phoff + idx * e_phentsize
+        if ei_class == 1:
+            p_type, p_offset, _, _, p_filesz = struct.unpack_from(f'{endian}5I', data, off)
+        else:
+            p_type, _, p_offset, _, _, p_filesz = struct.unpack_from(f'{endian}IIQQQQ', data, off)
+        if p_type != _PT_LOAD or p_filesz == 0:
+            continue
+        if p_offset < 0 or p_offset >= n:
+            continue
+        end = min(n, p_offset + p_filesz)
+        if end > p_offset:
+            ranges.append((p_offset, end))
+    return ranges
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], list[int]]:
+    if not ranges:
+        return [], []
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged, [s for s, _ in merged]
+
+
+def _offset_in_ranges(offset: int, merged: list[tuple[int, int]], starts: list[int]) -> bool:
+    if not merged:
+        return False
+    idx = bisect_right(starts, offset) - 1
+    return idx >= 0 and offset < merged[idx][1]
+
 
 # ---------------------------------------------------------------------------
 # 1. Signature scanning
@@ -81,6 +222,20 @@ def scan_firmware_signatures(data: bytes) -> list:
     hits = []
     seen_offsets: set[int] = set()
     limit = len(data)
+    is_elf = data[:4] == b'\x7fELF'
+    non_fs_merged: list[tuple[int, int]] = []
+    non_fs_starts: list[int] = []
+    all_elf_merged: list[tuple[int, int]] = []
+    all_elf_starts: list[int] = []
+    if is_elf:
+        sec_ranges = _elf_section_ranges(data)
+        seg_ranges = _elf_segment_ranges(data)
+        non_fs_merged, non_fs_starts = _merge_ranges(
+            [(s, e) for name, s, e in sec_ranges if _is_non_fs_elf_section(name)]
+        )
+        all_elf_merged, all_elf_starts = _merge_ranges(
+            [(s, e) for _, s, e in sec_ranges] + seg_ranges
+        )
 
     for offset in range(limit):
         if offset in seen_offsets:
@@ -89,6 +244,15 @@ def scan_firmware_signatures(data: bytes) -> list:
         for magic, fs_type in _MAGIC_SORTED:
             mlen = len(magic)
             if window[:mlen] == magic:
+                if magic in _JFFS2_NODE_MAGICS:
+                    if validate_jffs2_node_header(data, offset) is None:
+                        continue
+                if is_elf and magic in _JFFS1_LEGACY_MAGICS:
+                    if _offset_in_ranges(offset, all_elf_merged, all_elf_starts):
+                        continue
+                if is_elf and fs_type in _EXTRACTABLE_FS:
+                    if _offset_in_ranges(offset, non_fs_merged, non_fs_starts):
+                        continue
                 severity = 'HIGH' if fs_type in _EXTRACTABLE_FS else 'LOW'
                 hits.append({
                     'offset': offset,
@@ -110,7 +274,7 @@ def scan_firmware_signatures(data: bytes) -> list:
 # 2. String and credential extraction
 # ---------------------------------------------------------------------------
 
-# Compiled patterns — all bytes-level where applied against raw data slices
+# Compiled patterns - all bytes-level where applied against raw data slices
 _RE_PASSWORD   = re.compile(rb'(?i)password\s*[=:]\s*(\S+)')
 _RE_API_LINE   = re.compile(rb'(?i)(?:token|key|secret|api)[^\n]{0,80}')
 _RE_TOKEN_VAL  = re.compile(rb'[A-Za-z0-9_\-]{32,64}')
@@ -242,7 +406,7 @@ def extract_firmware_strings(data: bytes, min_length: int = 8) -> dict:
                 seen_passwd.add(entry)
                 passwd_entries.append(entry)
 
-    # IP addresses — scan full data (also binary context)
+    # IP addresses - scan full data (also binary context)
     for m in _RE_IP.finditer(data):
         ip = m.group(1).decode()
         if ip not in seen_ips and not ip.startswith('0.') and ip != '255.255.255.255':
@@ -252,7 +416,7 @@ def extract_firmware_strings(data: bytes, min_length: int = 8) -> dict:
                 seen_ips.add(ip)
                 ips.append(ip)
 
-    # URLs — scan full data
+    # URLs - scan full data
     for m in _RE_URL.finditer(data):
         url = m.group(0).decode(errors='replace')
         if url not in seen_urls:

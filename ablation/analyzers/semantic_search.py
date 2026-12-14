@@ -6,7 +6,7 @@ large immediates) so the encoder focuses on structural behavior.
 
 Opcode categorization follows BinFuse (Chang et al., TrustCom 2025): 11 semantic
 categories (DATA_TRANSFER_OP, ARITHMETIC_OP, etc.) make the encoding
-cross-architecture — x86 'mov' and ARM64 'ldr' both become DATA_TRANSFER_OP.
+cross-architecture - x86 'mov' and ARM64 'ldr' both become DATA_TRANSFER_OP.
 Markov transitions over these categories capture behavioral structure invariant
 to register allocation and optimization level.
 
@@ -256,10 +256,14 @@ class WhiteningTransform:
 
     @property
     def is_fitted(self) -> bool:
-        return self._mu is not None
+        return self._mu is not None and self._W is not None
 
     def fit(self, embeddings: np.ndarray) -> 'WhiteningTransform':
         """Compute whitening parameters from a reference embedding matrix (N×D)."""
+        if embeddings.ndim < 2 or embeddings.shape[0] < 2:
+            self._mu = None
+            self._W = None
+            return self
         self._mu = embeddings.mean(axis=0)
         cov      = np.cov(embeddings.T)
         vals, vecs = np.linalg.eigh(cov)
@@ -298,7 +302,7 @@ class SemanticSearcher:
 
     Corpus is cached as a pickle keyed on a hash of the db file.  Repeated
     queries after the first corpus build cost only a dot-product over the
-    cached numpy matrix — ~1ms for 23 functions, ~50ms for 10k.
+    cached numpy matrix - ~1ms for 23 functions, ~50ms for 10k.
 
     Performance notes
     -----------------
@@ -325,27 +329,36 @@ class SemanticSearcher:
         self._whitener = WhiteningTransform()
 
     @classmethod
-    def from_context(cls, ctx, cache_dir: Optional[Path] = None) -> 'SemanticSearcher':
+    def from_context(
+        cls,
+        ctx,
+        cache_dir: Optional[Path] = None,
+        db_path: Optional[str] = None,
+    ) -> 'SemanticSearcher':
         """Create a SemanticSearcher scoped to the binary described by ctx.
 
         Resolves binary_id via ctx.sha256 and collects CONFIRMED/ANGR_INFERRED
         VAs for that binary.  If the sha256 is not yet in func_id.db the binary
         is ingested automatically via ingest_binary(ctx) before building the
-        corpus — no global fallback.
+        corpus - no global fallback.
         """
         import sqlite3
-        searcher = cls(str(_DEFAULT_DB), cache_dir)
+        resolved_db = Path(db_path).expanduser() if db_path is not None else _DEFAULT_DB
+        searcher = cls(str(resolved_db), cache_dir)
 
-        with sqlite3.connect(_DEFAULT_DB) as con:
+        with sqlite3.connect(resolved_db) as con:
             row = con.execute(
                 'SELECT id FROM binaries WHERE sha256=?', (ctx.sha256,)
             ).fetchone()
 
         if row is None:
-            binary_id, live_addrs = cls.ingest_binary(ctx)
+            if db_path is not None:
+                binary_id, live_addrs = cls.ingest_binary(ctx, db_path=db_path)
+            else:
+                binary_id, live_addrs = cls.ingest_binary(ctx)
         else:
             binary_id = int(row[0])
-            with sqlite3.connect(_DEFAULT_DB) as con:
+            with sqlite3.connect(resolved_db) as con:
                 live_addrs = {
                     int(r[0]) for r in con.execute(
                         "SELECT va FROM functions WHERE binary_id=? "
@@ -356,7 +369,10 @@ class SemanticSearcher:
             # Re-ingest if the binary was registered with 0 functions (prior empty ingestion)
             # and new names are now available via ctx.exports or overlay.
             if not live_addrs:
-                _, live_addrs = cls.ingest_binary(ctx)
+                if db_path is not None:
+                    _, live_addrs = cls.ingest_binary(ctx, db_path=db_path)
+                else:
+                    _, live_addrs = cls.ingest_binary(ctx)
 
         searcher._binary_id  = binary_id
         searcher._live_addrs = live_addrs
@@ -371,11 +387,12 @@ class SemanticSearcher:
         arch: str = '',
         version: str = '',
         path_hint: str = '',
+        db_path: Optional[str] = None,
     ) -> 'tuple[int, set[int]]':
         """Register ctx's named functions in func_id.db and return (binary_id, live_addrs).
 
         Uses BinaryContext.names_map() to populate name and call_targets for
-        each function (confidence=CONFIRMED, role=UNKNOWN).  Idempotent —
+        each function (confidence=CONFIRMED, role=UNKNOWN).  Idempotent -
         re-running on an already-registered binary is a no-op.  Called
         automatically by from_context() on a cache miss.
 
@@ -384,6 +401,7 @@ class SemanticSearcher:
         """
         import sqlite3, json as _json, warnings as _w
 
+        resolved_db = Path(db_path).expanduser() if db_path is not None else _DEFAULT_DB
         resolved_arch = arch or getattr(ctx, 'arch', '') or 'x86-64'
         names = ctx.names_map()  # {va: name}
 
@@ -400,11 +418,11 @@ class SemanticSearcher:
         if not names:
             _w.warn(
                 f'SemanticSearcher.ingest_binary: sha256={ctx.sha256[:16]} has no named '
-                f'functions — SemanticSearcher queries will return no results.',
+                f'functions - SemanticSearcher queries will return no results.',
                 stacklevel=2,
             )
 
-        with sqlite3.connect(_DEFAULT_DB) as con:
+        with sqlite3.connect(resolved_db) as con:
             con.execute(
                 '''INSERT INTO binaries (sha256, path_hint, product, arch, version)
                    VALUES (?, ?, ?, ?, ?)
@@ -478,7 +496,7 @@ class SemanticSearcher:
             live_addrs = self._live_addrs
         if live_addrs is None:
             _w.warn(
-                'SemanticSearcher.build_corpus: no live_addrs scope — encoding ALL '
+                'SemanticSearcher.build_corpus: no live_addrs scope - encoding ALL '
                 'functions in func_id.db. Use from_context(ctx) to scope to a binary.',
                 stacklevel=2,
             )
@@ -499,7 +517,7 @@ class SemanticSearcher:
                 self._vectors = cached['vectors']
                 self._meta    = cached['meta']
                 whitening = cached.get('whitening')
-                if whitening:
+                if whitening and whitening.get('mu') is not None and whitening.get('W') is not None:
                     self._whitener._mu = whitening['mu']
                     self._whitener._W = whitening['W']
                 else:
@@ -595,7 +613,7 @@ class SemanticSearcher:
         asm_lines: Optional[list[str]] = None,
         top_k: int = 5,
     ) -> list[SimilarFunction]:
-        """Convenience wrapper — builds description then calls query()."""
+        """Convenience wrapper - builds description then calls query()."""
         desc = describe_function(name, role, call_targets, strings, vuln_notes, asm_lines)
         return self.query(desc, top_k=top_k)
 
@@ -625,7 +643,7 @@ KNOWN_QUERIES: dict[str, str] = {
     'sign_extension_packet': (
         "function that reads a signed char or short field from a network packet "
         "buffer and widens it to int or long before using it as a buffer length "
-        "or array index — sign extension producing a large value from a negative input"
+        "or array index - sign extension producing a large value from a negative input"
     ),
     'hallucinated_dependency': (
         "function or string literal referencing an npm, pip, or cargo package name "
@@ -635,7 +653,7 @@ KNOWN_QUERIES: dict[str, str] = {
     'float_to_int_narrowing': (
         "function using VCVT, CVTTSS2SI, CVTTSD2SI, or CVTSS2SI instructions "
         "to convert a floating-point value to integer, then using the result "
-        "as a buffer size or allocation length — float truncation producing a "
+        "as a buffer size or allocation length - float truncation producing a "
         "wrong or negative integer size"
     ),
     'auth_bypass_framing': (

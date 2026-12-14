@@ -196,3 +196,71 @@ def test_limits_and_path_loading(tmp_path):
         )
     with pytest.raises(ValueError, match="nonnegative"):
         Jffs2Image.from_bytes(b"", max_input_bytes=-1)
+
+
+def _be_node(kind, body):
+    hdr_be = struct.Struct(">HHII")
+    header = hdr_be.pack(0x1985, kind, hdr_be.size + len(body), 0)
+    header = header[:8] + struct.pack(">I", crc(header[:8]))
+    result = header + body
+    return result + b"\xff" * ((-len(result)) % 4)
+
+
+def test_validate_jffs2_node_header_valid_le_and_be():
+    from ablation.parsers.jffs2 import is_valid_jffs2_node_header, validate_jffs2_node_header
+
+    le_dirent = dirent("hello")
+    le_inode = inode(b"payload")
+    le_clean = node(0x2003, b"")
+    le_pad = node(0x2004, b"\x00" * 8)
+    for blob in (le_dirent, le_inode, le_clean, le_pad):
+        assert validate_jffs2_node_header(blob, 0) == "JFFS2_LE"
+        assert is_valid_jffs2_node_header(blob, 0) is True
+
+    # Non-zero offset
+    prefixed = b"\x00\x01\x02\x03" + le_inode
+    assert validate_jffs2_node_header(prefixed, 4) == "JFFS2_LE"
+    assert validate_jffs2_node_header(prefixed, 4, endian="little") == "JFFS2_LE"
+    assert validate_jffs2_node_header(prefixed, 4, endian="big") is None
+
+    # Big-endian valid nodes
+    be_clean = _be_node(0x2003, b"")
+    be_dirent = _be_node(0xE001, b"\x00" * 32)
+    be_inode = _be_node(0xE002, b"\x00" * 56)
+    for blob in (be_clean, be_dirent, be_inode):
+        assert validate_jffs2_node_header(blob, 0) == "JFFS2_BE"
+        assert validate_jffs2_node_header(blob, 0, endian="big") == "JFFS2_BE"
+        assert validate_jffs2_node_header(blob, 0, endian="little") is None
+        assert is_valid_jffs2_node_header(blob, 0) is True
+
+
+def test_validate_jffs2_node_header_rejects_invalid():
+    from ablation.parsers.jffs2 import is_valid_jffs2_node_header, validate_jffs2_node_header
+
+    valid = bytearray(inode(b"hello"))
+    # Corrupted CRC
+    bad_crc = bytearray(valid)
+    bad_crc[8] ^= 0x01
+    assert validate_jffs2_node_header(bytes(bad_crc), 0) is None
+    assert is_valid_jffs2_node_header(bytes(bad_crc), 0) is False
+
+    # Bad nodetype with recomputed CRC
+    bad_type = bytearray(NODE_HEADER.pack(0x1985, 0x1234, 40, 0))
+    bad_type[8:12] = struct.pack("<I", crc(bytes(bad_type[:8])))
+    bad_type.extend(b"\x00" * 28)
+    assert validate_jffs2_node_header(bytes(bad_type), 0) is None
+
+    # Truncated buffer (< 12 bytes or offset + totlen > len)
+    assert validate_jffs2_node_header(bytes(valid[:11]), 0) is None
+    totlen = NODE_HEADER.unpack_from(valid, 0)[2]
+    assert validate_jffs2_node_header(bytes(valid[: totlen - 1]), 0) is None
+    assert validate_jffs2_node_header(bytes(valid), -1) is None
+
+    # Implausible totlen for INODE (< 68), DIRENT (< 40), CLEANMARKER (!= 12)
+    for ntype, bad_len in ((0xE002, 40), (0xE001, 20), (0x2003, 16)):
+        hdr = bytearray(NODE_HEADER.pack(0x1985, ntype, bad_len, 0))
+        hdr[8:12] = struct.pack("<I", crc(bytes(hdr[:8])))
+        assert validate_jffs2_node_header(bytes(hdr) + b"\x00" * bad_len, 0) is None
+
+    with pytest.raises(ValueError):
+        validate_jffs2_node_header(bytes(valid), 0, endian="mixed")

@@ -193,7 +193,7 @@ for f in [x for x in heap_findings if x.severity == 'HIGH']:
     )
     alloc_sinks = [s for s in sinks if s.sink_type == 'alloc_size']
     if alloc_sinks:
-        print(f"CONFIRMED: 0x{f.func_va:x} — tainted size reaches allocator")
+        print(f"CONFIRMED: 0x{f.func_va:x} - tainted size reaches allocator")
         for s in alloc_sinks:
             print(f"  {s}")
 ```
@@ -212,6 +212,33 @@ for va, name in ctx.plt.items():
     if 'pool_alloc' in name or 'zone_alloc' in name:
         tt.ALLOC_FUNCS.add(va)
 ```
+
+---
+
+## ARM64TaintTracker <sup>[↑](#tainttracker)</sup>
+
+**File:** `ablation/analyzers/taint_tracker_arm64.py` · **CLI:** `ablation taint <binary> [--interprocedural] [--depth N]`
+
+`ARM64TaintTracker` tracks taint across AArch64 registers (`x0`..`x30`, `w0`..`w30`, and stack slots) with CFG `TaintState.join()` merges and `run_interprocedural(depth=4)` BFS propagation across `bl` call boundaries.
+
+```python
+from ablation.analyzers.binary_context import BinaryContext
+from ablation.analyzers.taint_tracker_arm64 import ARM64TaintTracker
+
+ctx = BinaryContext.load_or_build('/path/to/arm64_bin')
+tracker = ARM64TaintTracker.from_context(ctx)
+findings = tracker.run_interprocedural(depth=4)
+print(tracker.report(findings))
+```
+
+### Constructors and stripped-binary coverage
+
+- `ARM64TaintTracker(data, base_va, text_start, text_end, symbols, custom_sinks=None, custom_sources=None, func_starts=None)`: accepts optional `func_starts` iterable alongside symbol table entries.
+- `ARM64TaintTracker.from_context(ctx, custom_sinks=None, custom_sources=None)`:
+  - Loads `.text` bounds and `.symtab`/`.dynsym` symbols via `_load_elf(str(ctx.path))` when `ctx.path` is a regular file on disk, honoring explicit integer `ctx.text_start` / `ctx.text_end` overrides on synthetic contexts.
+  - Merges `ctx.plt` as `Dict[int, str]` (`{va: name}`) and `ctx.exports` as `Dict[str, int]` (`{name: va}`) in their native key/value orientation.
+  - Passes `ctx.func_starts` into `_get_func_starts()`, which unions `self._syms` and `self._func_starts` within `[self._text_start, self._text_end)`. PLT stub VAs (`< text_start`) remain in `self._syms` for `_name_at()` sink/source resolution without polluting function starts, and stripped ARM64 binaries with empty exports still scan every discovered function in `ctx.func_starts`.
+- `ARM64TaintTracker.from_path(path, ...)`, `from_path_full(path, ...)` (augments with `XRefGraph`), and `from_path_ko(path, ...)` (relocatable `.ko` modules via `.rela.text` `R_AARCH64_CALL26`/`JUMP26`).
 
 ---
 

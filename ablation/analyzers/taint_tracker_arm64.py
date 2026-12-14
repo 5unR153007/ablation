@@ -820,14 +820,18 @@ class ARM64TaintTracker:
     def __init__(self, data: bytes, base_va: int, text_start: int, text_end: int,
                  symbols: Dict[int, str],
                  custom_sinks: Optional[Set[str]] = None,
-                 custom_sources: Optional[Set[str]] = None):
-        self._data        = data
-        self._base_va     = base_va
-        self._text_start  = text_start
-        self._text_end    = text_end
-        self._syms        = symbols
-        self._sink_names  = _SINK_NAMES | (custom_sinks or set())
+                 custom_sources: Optional[Set[str]] = None,
+                 func_starts: Optional[Iterable[int]] = None):
+        self._data         = data
+        self._base_va      = base_va
+        self._text_start   = text_start
+        self._text_end     = text_end
+        self._syms         = symbols
+        self._sink_names   = _SINK_NAMES | (custom_sinks or set())
         self._source_names = _SOURCE_NAMES | (custom_sources or set())
+        self._func_starts: List[int] = (
+            sorted({int(va) for va in func_starts}) if func_starts else []
+        )
 
     @classmethod
     def from_path(cls, path: str, custom_sinks: Optional[Set[str]] = None,
@@ -875,7 +879,7 @@ class ARM64TaintTracker:
         """
         Kernel module variant (.ko).
 
-        Kernel modules are relocatable objects — BL instructions targeting external
+        Kernel modules are relocatable objects - BL instructions targeting external
         symbols have displacement=0 before the kernel loader patches them.  The
         .rela.text section contains R_AARCH64_CALL26/JUMP26 entries that map
         instruction offsets to their real external symbol names.  This method injects
@@ -913,17 +917,66 @@ class ARM64TaintTracker:
         return cls(data, base_va, text_start, text_end, syms, custom_sinks, custom_sources)
 
     @classmethod
-    def from_context(cls, ctx) -> "ARM64TaintTracker":
-        data = Path(ctx.path).read_bytes() if hasattr(ctx, "path") else b""
-        base_va    = getattr(ctx, "base_va", 0)
-        text_start = getattr(ctx, "text_start", 0)
-        text_end   = getattr(ctx, "text_end", len(data))
-        syms: Dict[int, str] = {}
-        if hasattr(ctx, "plt"):
-            syms.update({v: k for k, v in ctx.plt.items()})
-        if hasattr(ctx, "exports"):
-            syms.update({v: k for k, v in ctx.exports.items()})
-        return cls(data, base_va, text_start, text_end, syms)
+    def from_context(
+        cls,
+        ctx,
+        custom_sinks: Optional[Set[str]] = None,
+        custom_sources: Optional[Set[str]] = None,
+    ) -> "ARM64TaintTracker":
+        ctx_path = getattr(ctx, "path", None)
+        base_va = getattr(ctx, "base_va", 0)
+        if not isinstance(base_va, int) or isinstance(base_va, bool):
+            base_va = 0
+
+        data = b""
+        text_start = base_va
+        text_end = base_va
+        elf_syms: Dict[int, str] = {}
+
+        if ctx_path:
+            p = Path(str(ctx_path))
+            if p.is_file():
+                try:
+                    data, base_va, text_start, text_end, elf_syms = _load_elf(str(p))
+                except Exception:
+                    data = p.read_bytes()
+                    text_start = base_va
+                    text_end = base_va + len(data)
+
+        ctx_ts = getattr(ctx, "text_start", None)
+        if isinstance(ctx_ts, int) and not isinstance(ctx_ts, bool):
+            text_start = ctx_ts
+        ctx_te = getattr(ctx, "text_end", None)
+        if isinstance(ctx_te, int) and not isinstance(ctx_te, bool):
+            text_end = ctx_te
+
+        syms: Dict[int, str] = dict(elf_syms)
+        for va, name in (getattr(ctx, "plt", None) or {}).items():
+            if isinstance(va, int) and not isinstance(va, bool) and isinstance(name, str) and name:
+                syms[va] = name
+        for name, va in (getattr(ctx, "exports", None) or {}).items():
+            if isinstance(va, int) and not isinstance(va, bool) and isinstance(name, str) and name:
+                syms[va] = name
+
+        raw_func_starts = getattr(ctx, "func_starts", None)
+        func_starts = (
+            raw_func_starts
+            if raw_func_starts is not None
+            and hasattr(raw_func_starts, "__iter__")
+            and not isinstance(raw_func_starts, (str, bytes))
+            else None
+        )
+
+        return cls(
+            data,
+            base_va,
+            text_start,
+            text_end,
+            syms,
+            custom_sinks=custom_sinks,
+            custom_sources=custom_sources,
+            func_starts=func_starts,
+        )
 
     # ---- listing / objdump entry points ------------------------------------
 
@@ -944,6 +997,9 @@ class ARM64TaintTracker:
     def _get_func_starts(self) -> List[int]:
         starts: Set[int] = set()
         for va in self._syms:
+            if self._text_start <= va < self._text_end:
+                starts.add(va)
+        for va in self._func_starts:
             if self._text_start <= va < self._text_end:
                 starts.add(va)
         if not starts:

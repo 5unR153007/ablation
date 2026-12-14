@@ -385,3 +385,178 @@ def test_fmov_propagates_labels():
 def test_fmov_back_to_gpr():
     e = run("fmov d0, x0\n fmov x1, d0")
     assert T(e, "x1").tainted
+
+
+# ---------------------------------------------------------------------------
+# ARM64TaintTracker.from_context & stripped-binary func_starts (R1a)
+# ---------------------------------------------------------------------------
+
+def _make_minimal_elf64_arm64(text_bytes: bytes, text_va: int = 0x401000, base_va: int = 0x400000) -> bytes:
+    """Build a minimal valid little-endian AArch64 ELF64 with .text and .shstrtab."""
+    import struct
+    shstrtab = b"\x00.text\x00.shstrtab\x00"
+    text_off = text_va - base_va  # 0x1000
+    shstr_off = text_off + len(text_bytes)
+    shoff = (shstr_off + len(shstrtab) + 7) & ~7
+    buf = bytearray(shoff + 3 * 64)
+
+    # ELF64 header
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into(
+        "<16sHHIQQQIHHHHHH",
+        buf,
+        0,
+        e_ident,
+        2,       # ET_EXEC
+        183,     # EM_AARCH64
+        1,       # EV_CURRENT
+        text_va, # e_entry
+        0,       # e_phoff
+        shoff,   # e_shoff
+        0,       # e_flags
+        64,      # e_ehsize
+        56,      # e_phentsize
+        0,       # e_phnum
+        64,      # e_shentsize
+        3,       # e_shnum
+        2,       # e_shstrndx
+    )
+    buf[text_off : text_off + len(text_bytes)] = text_bytes
+    buf[shstr_off : shstr_off + len(shstrtab)] = shstrtab
+
+    # Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    struct.pack_into(
+        "<IIQQQQIIQQ",
+        buf,
+        shoff + 64,
+        1,              # sh_name ".text"
+        1,              # SHT_PROGBITS
+        6,              # SHF_ALLOC | SHF_EXECINSTR
+        text_va,        # sh_addr
+        text_off,       # sh_offset
+        len(text_bytes),# sh_size
+        0, 0, 4, 0,
+    )
+    # Section 2: .shstrtab (SHT_STRTAB=3)
+    struct.pack_into(
+        "<IIQQQQIIQQ",
+        buf,
+        shoff + 128,
+        7,              # sh_name ".shstrtab"
+        3,              # SHT_STRTAB
+        0,
+        0,
+        shstr_off,
+        len(shstrtab),
+        0, 0, 1, 0,
+    )
+    return bytes(buf)
+
+
+def test_from_context_plt_exports_orientation_and_bounds():
+    from types import SimpleNamespace
+    from ablation.analyzers.taint_tracker_arm64 import ARM64TaintTracker
+
+    ctx = SimpleNamespace(
+        path=None,
+        base_va=0x400000,
+        text_start=0x401000,
+        text_end=0x402000,
+        plt={0x400800: "system", 0x400810: "recv"},
+        exports={"main": 0x401000, "helper": 0x401100},
+        func_starts=[0x400800, 0x401000, 0x401200, 0x403000],
+    )
+    tracker = ARM64TaintTracker.from_context(ctx)
+    assert tracker._text_start == 0x401000
+    assert tracker._text_end == 0x402000
+    assert tracker._syms[0x400800] == "system"
+    assert tracker._syms[0x400810] == "recv"
+    assert tracker._syms[0x401000] == "main"
+    assert tracker._syms[0x401100] == "helper"
+    # PLT stubs (< text_start) and out-of-range starts (>= text_end) are excluded
+    assert tracker._get_func_starts() == [0x401000, 0x401100, 0x401200]
+
+
+def test_from_context_stripped_arm64_elf_uses_func_starts(tmp_path):
+    import struct
+    from types import SimpleNamespace
+    from ablation.analyzers.taint_tracker_arm64 import ARM64TaintTracker
+
+    # At 0x401000: bl 0x400800 (recv) ; bl 0x400810 (system) ; ret
+    code = struct.pack("<III", 0x97fffe00, 0x97fffe03, 0xd65f03c0)
+    elf_path = tmp_path / "stripped_arm64.elf"
+    elf_path.write_bytes(_make_minimal_elf64_arm64(code, text_va=0x401000, base_va=0x400000))
+
+    # Context mirrors BinaryContext: no text_start/text_end attributes, empty exports
+    ctx = SimpleNamespace(
+        path=str(elf_path),
+        base_va=0x400000,
+        plt={0x400800: "recv", 0x400810: "system"},
+        exports={},
+        func_starts=[0x400800, 0x401000],
+    )
+    tracker = ARM64TaintTracker.from_context(ctx)
+    assert tracker._text_start == 0x401000
+    assert tracker._text_end == 0x40100c
+    assert tracker._get_func_starts() == [0x401000]
+
+    findings = tracker.run()
+    assert len(findings) == 1
+    assert findings[0].func_va == 0x401000
+    assert findings[0].sink_name == "system"
+    assert findings[0].source_name == "recv"
+    assert findings[0].severity == "CRITICAL"
+    assert "x0" in findings[0].tainted_args
+
+
+def test_from_context_synthetic_text_bounds_override(tmp_path):
+    import struct
+    from types import SimpleNamespace
+    from ablation.analyzers.taint_tracker_arm64 import ARM64TaintTracker
+
+    code = struct.pack("<III", 0x97fffe00, 0x97fffe03, 0xd65f03c0)
+    elf_path = tmp_path / "override.elf"
+    elf_path.write_bytes(_make_minimal_elf64_arm64(code + b"\x00" * 16, text_va=0x401000, base_va=0x400000))
+
+    ctx = SimpleNamespace(
+        path=str(elf_path),
+        base_va=0x400000,
+        text_start=0x401000,
+        text_end=0x40100c,
+        plt={0x400800: "recv", 0x400810: "system"},
+        exports={},
+        func_starts=[0x401000, 0x401010],
+    )
+    tracker = ARM64TaintTracker.from_context(ctx)
+    assert tracker._text_start == 0x401000
+    assert tracker._text_end == 0x40100c
+    assert tracker._get_func_starts() == [0x401000]
+
+
+@pytest.mark.parametrize("bin_name,exp_start,exp_end", [
+    ("pll_cmd_line", 0x4019e0, 0x404dec),
+    ("sfp_cmd_line", 0x401950, 0x4090c4),
+])
+def test_cern_emp_arm64_taint_from_context(bin_name, exp_start, exp_end):
+    from pathlib import Path
+    from ablation.analyzers.binary_context import BinaryContext
+    from ablation.analyzers.taint_tracker_arm64 import ARM64TaintTracker
+
+    p = Path(
+        "/media/cowboy/research/CERN/Boutique/07-analysis-and-findings/analysis/"
+        f"emp-rootfs/extracted/usr/local/bin/{bin_name}"
+    )
+    if not p.is_file():
+        pytest.skip(f"CERN EMP binary not mounted: {p}")
+
+    ctx = BinaryContext.load_or_build(str(p))
+    tracker = ARM64TaintTracker.from_context(ctx)
+    assert tracker._text_start == exp_start
+    assert tracker._text_end == exp_end
+    starts = tracker._get_func_starts()
+    assert len(starts) >= 50
+    assert all(exp_start <= va < exp_end for va in starts)
+    intra = tracker.run()
+    inter = tracker.run_interprocedural()
+    assert isinstance(intra, list)
+    assert isinstance(inter, list)

@@ -168,16 +168,27 @@ Decompression limits: 8 MB per metadata block, 512 MB per file. Use as a context
 
 ---
 
-## How it works
+## How it works (`ablation/core/firmware_analyzer.py`)
 
-Loads the firmware image, maps entropy across the file using a sliding window, and classifies regions as encrypted, compressed, or plaintext. Known cryptographic constants and key derivation patterns are matched against the corpus. Partition boundaries are recovered from format signatures in the plaintext regions. Each finding includes the byte offset, the matched pattern, and the confidence level.
+Loads the firmware image in pure Python stdlib, scans for container/filesystem signatures (`scan_firmware_signatures`), extracts security-relevant strings (`extract_firmware_strings`), maps Shannon entropy transitions across the file (`analyze_firmware_entropy`), and consolidates findings (`scan_firmware_file`).
+
+### ELF-aware signature scanning and JFFS2 header validation
+
+`scan_firmware_signatures(data)` walks byte offsets against `FIRMWARE_MAGIC` (returning up to 100 hits sorted by offset) with two false-positive filters:
+
+- **JFFS2 node-header and CRC32 validation:** Every `b'\x19\x85'` (`JFFS2`) and `b'\x85\x19'` (`JFFS2_LE`) candidate is verified unconditionally via `validate_jffs2_node_header(data, offset)` in `ablation/parsers/jffs2.py`, rejecting accidental 2-byte matches whose 12-byte node header, `nodetype`, `totlen`, or header CRC32 fails.
+- **ELF32/ELF64 section & `PT_LOAD` awareness:** When `data[:4] == b'\x7fELF'`, `_elf_section_ranges` and `_elf_segment_ranges` parse ELF section headers and `PT_LOAD` program segments. Extractable filesystem (`HIGH`) hits inside `_ELF_NON_FS_SECTIONS` are suppressed: `.text`, `.init`, `.fini`, `.plt*`, `.got*`, `.eh_frame*`, `.symtab`, `.strtab`, `.shstrtab`, `.dynsym`, `.dynstr`, `.gnu.*`, `.hash`, `.comment`, `.debug_*`, `.zdebug_*`, `.rela*`, `.rel.*`, and `.note*`. Legacy JFFS1 markers `b'\x31\x18\x00\x00'` and `b'\x00\x00\x18\x31'` are suppressed inside any mapped ELF section or `PT_LOAD` segment while preserving trailing overlay hits and the `[LOW] ELF` hit at offset `0`.
 
 ---
 
 ## Usage
 
 ```python
+from ablation.core.firmware_analyzer import scan_firmware_file, scan_firmware_signatures
 from ablation.analyzers.binary_context import BinaryContext
+
+report = scan_firmware_file('/path/to/firmware.bin')
+print(report['signatures'], len(report['findings']))
 
 ctx = BinaryContext.load_or_build('/path/to/firmware.elf')
 print(ctx.summary())
@@ -225,5 +236,7 @@ Version-mismatch findings appear when a known key or certificate is present in a
 
 - [FirmwareContainers](firmware-containers.md): partition extraction from container images
 - [FirmwareContainerKeyExtractor](firmware-container-key-extractor.md): recover embedded key material
+- [JFFS2 Filesystem Reader](jffs2.md): `Jffs2Image` reconstruction and `validate_jffs2_node_header`
+- [UBootFitAnalyzer](uboot-fit.md): U-Boot legacy `uImage`/`boot.scr`, FIT, FDT, and DTBO analysis
 - [TaintAnalysis](taint-analysis.md): trace network input to sinks in extracted binaries
 - [SemanticSearch](semantic-search.md): find vulnerability candidates in extracted ELFs

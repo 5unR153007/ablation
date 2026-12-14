@@ -41,7 +41,7 @@
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Pseudo-C |
 | [**x86**](docs/reference-modules/x86.md) | x86-32 · x86-64 |
-| [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) |
+| [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) · [Bitstreams](docs/reference-modules/xilinx-bitfile.md) |
 
 **Automotive ECUs**
 
@@ -105,7 +105,7 @@
 | [**Function Identification**](docs/reference-modules/function-identity-database.md) | [1](ablation/analyzers/corpus_builder.py)&nbsp;[2](ablation/analyzers/func_id_db.py) | Names known functions and preserves analyst names |
 | [**Hypothesis Tracking**](docs/reference-modules/hypothesis-engine-2.md) | [1](ablation/analyzers/hypothesis_engine.py) | Ranks and preserves vulnerability hypotheses |
 | [**Pattern Mining**](docs/reference-modules/corpus-mining-cve-patterns.md) | [1](sweeps/corpus_miner.py)&nbsp;[2](modules/cve_byte_patterns.py) | Mines CWE patterns and scans binaries |
-| [**Semantic Search**](docs/reference-modules/semantic-code-search.md) | [1](ablation/analyzers/semantic_search.py) | Ranks functions using natural-language embeddings |
+| [**Semantic Search**](docs/reference-modules/semantic-code-search.md) | [1](ablation/analyzers/semantic_search.py) | Ranks functions via binary-scoped `SemanticSearcher.from_context(ctx)` (`ablation sweep`; `--all-db` for full corpus) |
 
 </details>
 
@@ -131,7 +131,7 @@
 | [**KASAN Validation**](docs/workflows/kasan-oracle.md) | [1](ablation/analyzers/loongarch_decoder_v2.py) | Verifies KASAN candidates in stripped binaries |
 | [**Path Validation**](docs/reference-modules/finding-validation.md) | [1](modules/path_solver.py)&nbsp;[2](ablation/analyzers/finding_registry.py) | Checks path feasibility and stores reviewed findings |
 | [**Source Analysis**](docs/reference-modules/source-code-auditing.md) | [1](ablation/analyzers/source_audit_compressor.py)&nbsp;[2](ablation/analyzers/source_taint_tracker.py) | Profiles sources and traces dangerous sinks |
-| [**Taint Analysis**](docs/reference-modules/taint-analysis.md) | [1](ablation/analyzers/taint_tracker.py)&nbsp;[2](ablation/analyzers/taint_tracker_arm64.py)&nbsp;[3](ablation/analyzers/cross_layer_taint.py) | Traces attacker-controlled data across architectures |
+| [**Taint Analysis**](docs/reference-modules/taint-analysis.md) | [1](ablation/analyzers/taint_tracker.py)&nbsp;[2](ablation/analyzers/taint_tracker_arm64.py)&nbsp;[3](ablation/analyzers/cross_layer_taint.py) | Traces attacker-controlled data across architectures (including `ARM64TaintTracker.from_context` with stripped `func_starts`) |
 | [**Unauthenticated Exposure**](docs/reference-modules/preauth-exposure.md) | [1](ablation/analyzers/preauth_route_auditor.py) | Maps unauthenticated routes and reachable sinks |
 | [**Vulnerability Sweeps**](docs/reference-modules/multi-phase-vulnerability-sweeps.md) | [1](sweeps/base_sweep.py)&nbsp;[2](sweeps/fortinet_sweep.py) | Runs resumable pre-filtering, sink classification, and taint analysis |
 
@@ -149,16 +149,20 @@
 | [**ECU Calibration**](docs/reference-modules/calibration-parsers.md) | [1](ablation/analyzers/ecu_xdf_parser.py)&nbsp;[2](ablation/analyzers/ecu_a2l_parser.py) | Parses ECU calibration and scaling metadata |
 | [**ECU Security**](docs/reference-modules/ecu-security-access-scanner.md) | [1](ablation/analyzers/ecu_security_access_scanner.py)&nbsp;[2](ablation/analyzers/taint_tracker_tricore.py) | Detects predictable seeds and traces diagnostic writes |
 | [**Embedded Decoding**](docs/reference-modules/c166-c167-decoding.md) | [1](ablation/analyzers/ecu_c166_decoder.py)&nbsp;[2](ablation/analyzers/ecu_c28x_decoder.py) | Decodes C166 and C28x instructions |
+| [**Embedded Rootfs**](docs/reference-modules/embedded-rootfs-scanner.md) | [1](ablation/analyzers/embedded_rootfs_scanner.py) | Streams directory, WIC, tar, and CPIO rootfs images with prefix stripping, security audits, and ELF/FPGA inventory (`ablation rootfs`) |
 | [**Firmware Steganography**](docs/reference-modules/proto-fsm.md) | [1](ablation/analyzers/lsb_stego_extractor.py) | Extracts cryptographic material from firmware images |
-| [**Firmware Triage**](docs/reference-modules/firmware-signature-and-secret-triage.md) | [1](ablation/core/firmware_analyzer.py)&nbsp;[2](ablation/analyzers/firmware_container.py) | Scans firmware and extracts vendor partitions |
+| [**Firmware Triage**](docs/reference-modules/firmware-signature-and-secret-triage.md) | [1](ablation/core/firmware_analyzer.py)&nbsp;[2](ablation/analyzers/firmware_container.py) | Scans firmware with ELF section filtering and JFFS2 header checks; extracts vendor partitions |
 | [**Fortinet**](docs/reference-modules/firmware-extraction.md) | [1](ablation/analyzers/fortios_firmware_extractor.py)&nbsp;[2](ablation/analyzers/firmware_container_key_extractor.py) | Recovers FortiOS keys and firmware containers |
+| [**Hardware Bus Mapper**](docs/reference-modules/hw-bus-mapper.md) | [1](ablation/analyzers/hw_bus_mapper.py) | Recovers `/dev/i2c-*`, `spidev`, `uio`, `/dev/mem`, `ioctl`, and `mmap` ranges (`ablation hwmap`) |
 | [**HP-UX SOM**](docs/reference-modules/hpux-som.md) | [1](ablation/hpux/som.py)&nbsp;[2](ablation/hpux/pa_risc.py)&nbsp;[3](ablation/hpux/cli.py) | Recovers SOM dynamic linkage, unwind ranges, and PA-RISC calls |
-| [**JFFS2 Recovery**](docs/reference-modules/jffs2.md) | [1](ablation/parsers/jffs2.py) | Reconstructs little-endian JFFS2 files with CRC and extent validation |
+| [**JFFS2 Recovery**](docs/reference-modules/jffs2.md) | [1](ablation/parsers/jffs2.py) | Reconstructs little-endian JFFS2 files with 12-byte node-header (`validate_jffs2_node_header`) and extent CRC validation |
 | [**Juniper**](docs/reference-modules/junos.md) | [1](ablation/core/junos_package.py)&nbsp;[2](ablation/core/junos_signature.py)&nbsp;[3](ablation/analyzers/junos_function_diff.py)&nbsp;[4](ablation/analyzers/gencfg.py)&nbsp;[5](ablation/analyzers/mips_ownership.py)&nbsp;[6](ablation/analyzers/gencfg_provenance.py)&nbsp;[7](ablation/analyzers/mips_message_provenance.py) | Verifies Junos packages and analyzes MIPS functions |
 | [**Legacy Formats**](docs/reference-modules/m88k-decoder.md) | [1](ablation/core/coff_m88k_parser.py)&nbsp;[2](ablation/core/elf_m88k_parser.py)&nbsp;[3](ablation/core/guardian_pak_extractor.py) | Parses M88K COFF, DG/UX ELF, and Guardian PAK archives |
 | [**Texas Instruments**](docs/reference-modules/texas-instruments-firmware.md) | [1](ablation/analyzers/ti_coff_loader.py)&nbsp;[2](ablation/analyzers/ti_nnc_scanner.py) | Parses TI COFF2 symbols and embedded models |
 | [**TIMI Saves**](docs/reference-modules/ibm-timi.md) | [1](ablation/ibm_timi/savf.py)&nbsp;[2](ablation/ibm_timi/catalogue.py)&nbsp;[3](ablation/ibm_timi/program.py)&nbsp;[4](ablation/ibm_timi/cli.py) | Verifies QSYS SAVF records and extracts objects |
+| [**U-Boot FIT / DTBO**](docs/reference-modules/uboot-fit.md) | [1](ablation/analyzers/uboot_fit.py) | Verifies legacy `uImage`/`boot.scr` CRC32, FIT `hash@*`/`signature@*`, and DTBO overlays (`ablation fit`) |
 | [**WDB Reader**](docs/reference-modules/xilinx-wdb.md) | [1](ablation/analyzers/xilinx_wdb.py) | Streams Xilinx waveform events with bounded memory |
+| [**Xilinx Bitfile**](docs/reference-modules/xilinx-bitfile.md) | [1](ablation/analyzers/xilinx_bitfile.py) | Parses `.bit` and raw/Bootgen/word-swapped/bit-reversed `.bit.bin` bitstreams (`from_raw`), ZynqMP IDCODEs, and `diff_payload()` |
 
 </details>
 

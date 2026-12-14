@@ -107,6 +107,29 @@ A later safe extraction interface or general filesystem framework could reuse th
 
 ---
 
+## Node header validation (`validate_jffs2_node_header`)
+
+In addition to full filesystem reconstruction, `ablation/parsers/jffs2.py` exports `validate_jffs2_node_header` and `is_valid_jffs2_node_header` for firmware signature scanners such as `ablation.core.firmware_analyzer.scan_firmware_signatures`:
+
+```python
+from ablation.parsers.jffs2 import validate_jffs2_node_header, is_valid_jffs2_node_header
+
+kind = validate_jffs2_node_header(data, offset=0, endian="auto")  # 'JFFS2_LE' | 'JFFS2_BE' | None
+ok = is_valid_jffs2_node_header(data, offset=0, endian="auto")
+```
+
+`validate_jffs2_node_header(data, offset=0, *, endian="auto")` verifies:
+
+1. Bounds: `offset >= 0` and `offset + 12 <= len(data)`, with `endian in ("auto", "little", "big")`.
+2. Magic: `0x1985` unpacked as `<HHII` (`b"\x85\x19"`) or `>HHII` (`b"\x19\x85"`).
+3. Valid `nodetype`: `{0xE001, 0xE002, 0x2003, 0x2004, 0x2006, 0xE008, 0xE009}` (or `(nodetype & 0x0FFF) in (1, 2, 3, 4, 6, 8, 9)` and `(nodetype & 0xF000) in (0x2000, 0x4000, 0x8000, 0xC000, 0xE000)`).
+4. Plausible `totlen`: `12 <= totlen <= 16 * 1024 * 1024`, `offset + totlen <= len(data)`, `>= 40` for dirent (`1`), `>= 68` for inode (`2`), `== 12` for cleanmarker (`3`).
+5. Header CRC32: `_crc(data[offset : offset + 8]) == hdr_crc`.
+
+This eliminates false-positive `JFFS2` / `JFFS2_LE` magic hits inside unrelated DWARF or code sections while remaining pure-stdlib.
+
+---
+
 ## See also
 
 - [Firmware Parsing: From Artifacts to Analysis](firmware-parsing.md)
