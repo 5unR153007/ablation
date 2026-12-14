@@ -1,6 +1,6 @@
 from collections import Counter
 
-from .functions import recover_functions
+from .functions import classify_data_regions, recover_functions
 
 
 def _unknown_key(raw):
@@ -51,4 +51,5 @@ def instruction_inventory(image, maximum_per_function=20000):
         "mnemonic_counts": dict(mnemonics.most_common()),
         "format_counts": dict(formats.most_common()),
         "unknown_opcodes": unknown_records,
+        "data_regions": classify_data_regions(image.text, recovery),
     }

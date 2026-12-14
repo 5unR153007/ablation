@@ -152,8 +152,9 @@ def _callgraph(args):
 def _decompile(args):
     image = read_load_image(args.input)
     recovery = recover_functions(image, True, args.maximum)
-    graph = build_call_graph(image, recovery)
-    decompiler = S390Decompiler(image, recovery, graph)
+    decks = [read_side_deck(path) for path in getattr(args, "sid", [])]
+    graph = build_call_graph(image, recovery, decks)
+    decompiler = S390Decompiler(image, recovery, graph, decks)
     output = ensure_directory(args.output)
     functions = recovery.functions
     if args.function is not None:
@@ -239,6 +240,7 @@ def build_parser():
         subparsers.choices[name].add_argument("--maximum", type=int, default=20000)
     subparsers.choices["relocate"].add_argument("--base", default="0")
     subparsers.choices["callgraph"].add_argument("--sid", nargs="*", default=[])
+    subparsers.choices["decompile"].add_argument("--sid", nargs="*", default=[])
     subparsers.choices["decompile"].add_argument("--function")
     subparsers.choices["pipeline"].add_argument("--deep", action="store_true")
     return parser

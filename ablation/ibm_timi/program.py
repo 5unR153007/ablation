@@ -132,6 +132,10 @@ class ProgramRecovery:
             "instruction_analysis": "not_decoded",
         }
 
+    def disassemble_ppc(self, data):
+        from .ppc_as import disassemble_non_cl_program
+        return disassemble_non_cl_program(data, self)
+
     def extract(self, data, output_directory):
         output = ensure_directory(output_directory)
         write_bytes(output / "code.bin", data[self.code_start:self.code_end + 1])

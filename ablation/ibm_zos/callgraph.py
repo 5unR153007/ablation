@@ -66,13 +66,20 @@ class CallGraph:
 
 def _target_names(image, recovery):
     names = {}
+    for function in recovery.functions:
+        if function.name and function.kind.startswith("PPA"):
+            names.setdefault(function.entry_rva, function.name)
+            names.setdefault(function.code_rva, function.name)
     for symbol in image.symbols:
-        if 0 <= symbol.address < len(image.text) and symbol.kind != "NAME":
+        if 0 <= symbol.address < len(image.text) and symbol.kind not in ("NAME", "SD", "SD_QUAD", "PC", "PC_QUAD"):
             names.setdefault(symbol.address, symbol.name)
     for function in recovery.functions:
         if function.name:
             names.setdefault(function.entry_rva, function.name)
             names.setdefault(function.code_rva, function.name)
+    for symbol in image.symbols:
+        if 0 <= symbol.address < len(image.text) and symbol.kind != "NAME":
+            names.setdefault(symbol.address, symbol.name)
     return names
 
 
@@ -263,6 +270,7 @@ def build_call_graph(image, recovery, decks=()):
                 target = instruction.target
                 evidence = f"direct:{instruction.mnemonic}"
                 confidence = "high"
+                resolved_external = False
                 if target is None and instruction.format == "RR":
                     register = instruction.data[1] & 15
                     if register in values:
@@ -277,9 +285,27 @@ def build_call_graph(image, recovery, decks=()):
                             function.entry_rva, function.name, instruction.address, None,
                             external.get("target_name"), f"external_rld:{address:#x}", "unresolved",
                         ))
-                if target is None and (
-                    instruction.format != "RR" or instruction.data[1] & 15 not in external_values
-                ):
+                        resolved_external = True
+                elif target is None and instruction.format == "RX":
+                    operand = _memory_operand(instruction)
+                    if operand is not None:
+                        _, index_register, base_register, _ = operand
+                        candidate = _effective_address(operand, values)
+                        source_value = values.get(base_register) or values.get(index_register)
+                        if candidate is not None and source_value is not None:
+                            _, candidate_evidence, candidate_confidence = source_value
+                            if candidate_evidence.startswith(("rld:", "larl", "summary:")) or candidate in names:
+                                target = candidate
+                                evidence = candidate_evidence
+                                confidence = candidate_confidence
+                        if target is None and not index_register and base_register in external_values:
+                            address, external = external_values[base_register]
+                            external_calls.append(CallSite(
+                                function.entry_rva, function.name, instruction.address, None,
+                                external.get("target_name"), f"external_rld:{address:#x}", "unresolved",
+                            ))
+                            resolved_external = True
+                if target is None and not resolved_external:
                     unresolved.append(CallSite(
                         function.entry_rva, function.name, instruction.address,
                         None, None, f"indirect:{instruction.mnemonic}", "unresolved",

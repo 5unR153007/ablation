@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from .callgraph import _memory_operand, _writes_register
 from .io_utils import ensure_directory, write_text
+from .sid import normalize_name, parse_demangled_signature
 
 
 @dataclass
@@ -36,6 +37,10 @@ class FunctionPointerSite:
     target_rva: int | None
     target_name: str | None
     evidence: str
+    pointer_type: str = "uintptr_t (*)(uintptr_t)"
+    call_signature: str | None = None
+    resolved_width: int | None = None
+    indirect_kind: str = "register"
 
     def to_dict(self):
         return self.__dict__.copy()
@@ -121,7 +126,7 @@ def _negate(condition):
 
 
 class S390Decompiler:
-    def __init__(self, image, recovery=None, call_graph=None):
+    def __init__(self, image, recovery=None, call_graph=None, decks=()):
         self.image = image
         self.recovery = recovery
         self.call_graph = call_graph
@@ -130,8 +135,43 @@ class S390Decompiler:
         self.function_pointers = []
         self.unknown_statements = 0
         self.call_targets = {}
+        self.external_targets = {}
+        self.binder_targets = {}
+        self.side_deck_signatures = {}
         if call_graph is not None:
             self.call_targets = {site.site_rva: site for site in call_graph.edges}
+            self.external_targets = {site.site_rva: site for site in call_graph.external_calls}
+            self.binder_targets = {link["site_rva"]: link for link in call_graph.binder_links}
+        for deck in decks:
+            for statement in deck.statements:
+                if statement.kind == "CODE" and statement.demangled:
+                    for name in (statement.symbol, statement.demangled):
+                        normalized = normalize_name(name)
+                        if normalized:
+                            self.side_deck_signatures.setdefault(normalized, statement.demangled)
+
+    def _signature_for(self, name):
+        if not name:
+            return None, None, []
+        signature = self.side_deck_signatures.get(normalize_name(name))
+        if signature is None and "(" in name and ")" in name:
+            signature = name
+        if signature is None:
+            return None, None, []
+        return_type, parameters = parse_demangled_signature(signature)
+        return signature, return_type, parameters
+
+    def _infer_pointer_type(self, target_name, enclosing_params, resolved_width):
+        signature, return_hint, parameters = self._signature_for(target_name)
+        if signature is not None:
+            ret = return_hint or ("uint64_t" if resolved_width == 64 else "uintptr_t")
+            args = ", ".join(parameters) if parameters else "void"
+            return f"{ret} (*)({args})", signature
+        callback_params = [param for param in enclosing_params if "(*)" in param or "::*)" in param]
+        if len(callback_params) == 1:
+            return callback_params[0], None
+        ret = "uint64_t" if resolved_width == 64 else "uintptr_t"
+        return f"{ret} (*)(uintptr_t)", None
 
     def _memory(self, instruction, size):
         operand = _memory_operand(instruction)
@@ -255,6 +295,12 @@ class S390Decompiler:
         if mnemonic == "larl" and instruction.target is not None:
             registers[raw[1] >> 4] = _hex(instruction.target)
             return True
+        if mnemonic == "mc":
+            return IRStatement(
+                instruction.address,
+                f"monitor_call({self._memory(instruction, 32)}, {raw[1] & 0x0F:#x});",
+                instruction.text(),
+            )
         if mnemonic == "mvi":
             return IRStatement(instruction.address, f"{self._memory(instruction, 8)} = {raw[1]:#x};", instruction.text())
         if mnemonic in ("ni", "oi", "xi"):
@@ -271,8 +317,42 @@ class S390Decompiler:
             return IRStatement(instruction.address, "", instruction.text()), ("test", f"({self._memory(instruction, 8)} & {raw[1]:#x})", None)
         return None
 
-    def _statements(self, block):
+    @staticmethod
+    def _update_widths(instruction, reg_widths):
+        mnemonic = instruction.mnemonic
+        raw = instruction.data
+        operand = _memory_operand(instruction)
+        if operand is not None:
+            dest = operand[0]
+            if mnemonic in ("lg", "lgf", "llgf", "lmg"):
+                reg_widths[dest] = 64
+            elif mnemonic in ("l", "ly", "la", "lay", "lae", "lm"):
+                reg_widths[dest] = 32
+            elif mnemonic in ("lh", "lgh"):
+                reg_widths[dest] = 16
+            elif mnemonic == "ic":
+                reg_widths[dest] = 8
+            return
+        if instruction.format in ("RR", "RRE"):
+            encoded = raw[1] if instruction.format == "RR" else raw[3]
+            dest, src = encoded >> 4, encoded & 15
+            if mnemonic in ("lgr", "ltgr", "lcgr", "lpgr", "lngr"):
+                reg_widths[dest] = 64
+            elif mnemonic in ("lr", "ltr", "lcr", "lpr", "lnr"):
+                reg_widths[dest] = reg_widths.get(src, 32)
+            elif mnemonic in ("balr", "basr") and src == 0:
+                reg_widths[dest] = 32
+            return
+        if instruction.format in ("RI", "RIL"):
+            dest = raw[1] >> 4
+            if mnemonic in ("lghi", "lgfi", "llilf", "llihf", "llill", "llilh", "llihl", "llihh"):
+                reg_widths[dest] = 64
+            elif mnemonic in ("lhi", "larl"):
+                reg_widths[dest] = 32
+
+    def _statements(self, block, enclosing_params=()):
         registers = {}
+        reg_widths = {}
         condition = None
         statements = []
 
@@ -284,29 +364,89 @@ class S390Decompiler:
                         instruction.text() + " [recovered expression]",
                     ))
             registers.clear()
+            reg_widths.clear()
 
         for instruction in block.instructions:
             if instruction.flow in ("conditional_jump", "jump", "return"):
                 continue
             if instruction.flow == "call":
-                register = instruction.data[1] & 15 if instruction.format == "RR" else None
-                pointer_expression = registers.get(register, f"r{register}") if register is not None else None
+                register = None
+                pointer_expression = None
+                width = None
+                if instruction.format == "RR":
+                    register = instruction.data[1] & 15
+                    pointer_expression = registers.get(register, f"r{register}")
+                    width = reg_widths.get(register)
+                elif instruction.format == "RX":
+                    operand = _memory_operand(instruction)
+                    if operand is not None:
+                        _, index_reg, base_reg, displacement = operand
+                        register = base_reg or index_reg or None
+                        if not index_reg and base_reg and base_reg in registers:
+                            base_expr = registers[base_reg]
+                            pointer_expression = base_expr if displacement == 0 else f"({base_expr} + {_hex(displacement)})"
+                            width = reg_widths.get(base_reg)
+                        elif base_reg or index_reg:
+                            pointer_expression = self._memory(instruction, 32)
+                            width = reg_widths.get(base_reg) if base_reg else None
                 flush(instruction)
                 site = self.call_targets.get(instruction.address)
+                ext_site = self.external_targets.get(instruction.address)
+                binder = self.binder_targets.get(instruction.address)
                 if site is not None:
                     target = f"fn_{site.target_rva:x}"
                     comment = f" /* {site.target_name} */" if site.target_name else ""
                     text = f"{target}(r1);{comment}"
+                elif ext_site is not None:
+                    comment = f" /* external:{ext_site.target_name} */" if ext_site.target_name else ""
+                    text = f"(*{pointer_expression})(r1);{comment}" if pointer_expression else f"external_call();{comment}"
                 elif instruction.target is not None:
                     text = f"fn_{instruction.target:x}(r1);"
                 else:
                     text = f"(*{pointer_expression})(r1);" if pointer_expression else "indirect_call();"
                 if register is not None:
+                    target_name = (
+                        site.target_name if site is not None
+                        else ext_site.target_name if ext_site is not None
+                        else binder.get("demangled") if binder is not None
+                        else None
+                    )
+                    if site is not None and binder is not None and binder.get("demangled"):
+                        target_name = binder["demangled"]
+                    evidence = (
+                        site.evidence if site is not None
+                        else ext_site.evidence if ext_site is not None
+                        else "unresolved"
+                    )
+                    if site is not None:
+                        if site.evidence.startswith("rld:"):
+                            indirect_kind = "rld"
+                        elif site.evidence == "larl":
+                            indirect_kind = "larl"
+                        elif site.evidence.startswith("summary:"):
+                            indirect_kind = "summary"
+                        else:
+                            indirect_kind = "resolved"
+                    elif ext_site is not None:
+                        indirect_kind = "external_rld"
+                    elif pointer_expression and (
+                        pointer_expression.startswith("MEM") or pointer_expression.startswith("stack_")
+                    ):
+                        indirect_kind = "memory_slot"
+                    else:
+                        indirect_kind = "register"
+                    pointer_type, call_signature = self._infer_pointer_type(
+                        target_name, enclosing_params, width,
+                    )
                     self.function_pointers.append(FunctionPointerSite(
                         instruction.address, register, pointer_expression,
                         site.target_rva if site else None,
-                        site.target_name if site else None,
-                        site.evidence if site else "unresolved",
+                        target_name,
+                        evidence,
+                        pointer_type=pointer_type,
+                        call_signature=call_signature,
+                        resolved_width=width,
+                        indirect_kind=indirect_kind,
                     ))
                 statements.append(IRStatement(instruction.address, text, instruction.text()))
                 continue
@@ -314,6 +454,7 @@ class S390Decompiler:
                 self.unknown_statements += 1
                 statements.append(IRStatement(instruction.address, f"UNKNOWN_0x{instruction.data.hex()}();", instruction.text()))
                 continue
+            self._update_widths(instruction, reg_widths)
             generated = self._expression(instruction, registers)
             if isinstance(generated, tuple):
                 statement, condition = generated
@@ -330,7 +471,7 @@ class S390Decompiler:
         block.condition = condition
         block.branch_mask = block.terminator.mask
 
-    def _blocks(self, function):
+    def _blocks(self, function, enclosing_params=()):
         instructions = sorted(function.instructions, key=lambda item: item.address)
         if not instructions:
             return []
@@ -359,7 +500,7 @@ class S390Decompiler:
             else:
                 successors = [terminator.end] if terminator.end in by_address else []
             block.successors = successors
-            self._statements(block)
+            self._statements(block, enclosing_params)
         return blocks
 
     def _emit_statements(self, block, indent):
@@ -605,16 +746,20 @@ class S390Decompiler:
         self.stack_types = {}
         self.function_pointers = []
         self.unknown_statements = 0
-        blocks = self._blocks(function)
+        _, return_hint, demangled_params = self._signature_for(function.name)
+        blocks = self._blocks(function, demangled_params)
         body, loop_count = self._render(function, blocks)
         arguments = []
         candidates = (1, 2, 3) if function.kind == "XPLINK_SAVE_STORE" else (1,)
         operands = "\n".join(instruction.operands for instruction in function.instructions)
-        for register in candidates:
+        for index, register in enumerate(candidates):
             if f"%r{register}" in operands:
-                arguments.append(f"uintptr_t r{register}")
+                param_type = demangled_params[index] if index < len(demangled_params) else "uintptr_t"
+                arguments.append(f"{param_type} r{register}")
         name = _identifier(function.name, function.entry_rva)
         return_type = self._return_type(function)
+        if return_type == "uintptr_t" and return_hint:
+            return_type = return_hint
         lines = [
             f"/* entry={function.entry_rva:#x} code={function.code_rva:#x} evidence={function.kind} confidence={function.confidence} */",
             "/* Prototype, expressions, and stack-shaped references are static estimates; verify linkage and types. */",

@@ -9,8 +9,8 @@ from pathlib import Path
 from ablation.ibm_timi.cli import main
 from ablation.ibm_timi.errors import FormatError, UnsupportedFormatError
 from ablation.ibm_timi.savf import (
-    QZRDPACK_MAGIC, logical_to_physical, parse_savf, read_qzrdpack_header,
-    read_savf, record_checksum,
+    QZRDPACK_MAGIC, global_checksum, logical_to_physical, parse_savf,
+    read_qzrdpack_header, read_savf, record_checksum,
 )
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
@@ -31,7 +31,7 @@ def item_bytes(name="TEST", payload=b"data", packed=0):
     return bytes(descriptor) + payload + bytes(stored - 512 - len(payload))
 
 
-def make_savf(items, header_pages=1):
+def make_savf(items, header_pages=1, global_checksum_flag=False):
     timestamp = bytes.fromhex("7b342b8ba70000e3")
     header = bytearray(header_pages * 512)
     header[:8] = timestamp
@@ -42,6 +42,12 @@ def make_savf(items, header_pages=1):
         stream.extend(item)
     count = len(stream) // 512
     stream[8:12] = count.to_bytes(4, "big")
+    if global_checksum_flag:
+        backup = bytes(stream[-16:])
+        stream[0x40:0x50] = b"\x00" * 16
+        gsum = global_checksum(bytes(stream), zero_backup_slot=True)
+        stream[0x40:0x50] = backup
+        stream[-16:] = gsum
     physical = bytearray()
     for index in range(count):
         payload = bytes(stream[index * 512:(index + 1) * 512])
@@ -78,7 +84,7 @@ class SavfTests(unittest.TestCase):
         self.assertEqual(item.name, "TEST")
         self.assertEqual(item.offset, 1024)
         self.assertEqual(item.raw[512:519], b"payload")
-        self.assertEqual(save.global_checksum["status"], "not_verified")
+        self.assertEqual(save.global_checksum["status"], "not_present")
         with tempfile.TemporaryDirectory() as temporary:
             output = save.extract(Path(temporary) / "out")
             raw = (output / "items" / "00-TEST.bin").read_bytes()
@@ -100,6 +106,52 @@ class SavfTests(unittest.TestCase):
             parse_savf(make_savf([item_bytes(packed=1)]))
         with self.assertRaises(FormatError):
             parse_savf(b"")
+
+    def test_global_checksum_verified_and_mismatch(self):
+        valid_raw = make_savf([item_bytes(payload=b"global-check")], header_pages=2, global_checksum_flag=True)
+        save = parse_savf(valid_raw, verify=True, verify_global=True)
+        self.assertEqual(save.global_checksum["algorithm"], "sandbox_rotl29_shuffle_128")
+        self.assertEqual(save.global_checksum["status"], "verified")
+        self.assertEqual(save.global_checksum["stored"], save.global_checksum["computed"])
+
+        # Corrupt the final logical payload byte (stored global checksum) while updating record checksum
+        buf = bytearray(valid_raw)
+        rec_start = (len(buf) // 528 - 1) * 528
+        buf[rec_start + 511] ^= 0xFF
+        ts = bytes(buf[:8])
+        buf[rec_start + 512:rec_start + 528] = record_checksum(
+            len(buf) // 528, bytes(buf[rec_start:rec_start + 512]), ts
+        )
+        tampered = parse_savf(bytes(buf), verify=True, verify_global=False)
+        self.assertEqual(tampered.global_checksum["status"], "mismatch")
+        self.assertNotEqual(tampered.global_checksum["stored"], tampered.global_checksum["computed"])
+        with self.assertRaises(FormatError):
+            parse_savf(bytes(buf), verify=True, verify_global=True)
+
+        zero_raw = make_savf([item_bytes(payload=b"no-global")], header_pages=2, global_checksum_flag=False)
+        with self.assertRaises(FormatError):
+            parse_savf(zero_raw, verify=True, verify_global=True)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "verified.savf"
+            path.write_bytes(valid_raw)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["savf-info", str(path), "--verify-global", "--summary"]), 0)
+
+    def test_truncated_qzrdpack_descriptor_raises_format_error(self):
+        from ablation.ibm_timi.qzrdpack import inspect_qzrdpack
+        buf = bytearray(135)
+        buf[:8] = QZRDPACK_MAGIC
+        buf[0x70:0x79] = "SAVLICPGM".encode("cp500")
+        buf[0x79:0x7A] = b"\x40"
+        buf[0x7A:0x80] = "V3R7M0".encode("cp500")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trunc.fil"
+            path.write_bytes(bytes(buf))
+            with self.assertRaises(FormatError):
+                inspect_qzrdpack(path)
+            with self.assertRaises(FormatError):
+                read_qzrdpack_header(path)
 
     def test_cli(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -125,6 +177,10 @@ class CorpusTests(unittest.TestCase):
         )
         self.assertEqual(sum(item.object_type == 0x0201 for item in save.items), 4)
         self.assertEqual(save.items[-1].offset + save.items[-1].stored_length, save.logical_size)
+        self.assertEqual(save.global_checksum["status"], "not_present")
+        self.assertEqual(save.global_checksum["stored"], "00" * 16)
+        with self.assertRaises(FormatError):
+            read_savf(SAVF_CORPUS, verify=True, verify_global=True)
         with tempfile.TemporaryDirectory() as temporary:
             output = save.extract(Path(temporary) / "out")
             for item in save.items:
@@ -141,13 +197,26 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(header["save_command"], "SAVLICPGM")
         self.assertEqual(header["release"], "V3R7M0")
         self.assertEqual(header["status"], "header_only")
+        self.assertEqual(header["container_layout"]["status"], "truncated")
+        self.assertEqual(header["container_layout"]["chunk_count"], 17)
+        self.assertTrue(header["container_layout"]["truncation_detected"])
+        self.assertEqual(header["container_layout"]["payload_encoding"], "opaque_compressed_bytes")
         other = read_qzrdpack_header(IBM_RE / "AS400-NC/a0700mm.fil")
         self.assertEqual(other["licensed_program"], "QA0700MM")
         self.assertIsNone(other["library"])
         self.assertEqual(other["release"], "V3R7M0")
+        self.assertEqual(other["container_layout"]["status"], "complete")
+        self.assertEqual(other["container_layout"]["chunk_count"], 6)
+        self.assertEqual(other["container_layout"]["observed_uncompressed_bytes"], 42675072)
         navio = read_qzrdpack_header(IBM_RE / "NC-AS400/navio/b1000mm.fil")
         self.assertEqual(navio["licensed_program"], "QB1000MM")
         self.assertEqual(navio["release"], "V3R2M0")
+        self.assertEqual(navio["container_layout"]["status"], "complete")
+        self.assertEqual(navio["container_layout"]["chunk_count"], 1)
+        self.assertEqual(navio["container_layout"]["observed_uncompressed_bytes"], 4132656)
+        lng24 = read_qzrdpack_header(IBM_RE / "AS400-NC/C05LNG24.fil")
+        self.assertEqual(lng24["container_layout"]["status"], "complete")
+        self.assertEqual(lng24["container_layout"]["observed_uncompressed_bytes"], 3476352)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(main(["qzrd-info", str(TIMI_CORPUS)]), 0)
 

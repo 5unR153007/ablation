@@ -10,6 +10,7 @@ from ablation.ibm_timi.cli import main
 from ablation.ibm_timi.errors import FormatError, UnsupportedFormatError
 from ablation.ibm_timi.opm import decode_opm_instruction
 from ablation.ibm_timi.program import recover_program
+from ablation.ibm_timi.sept import is_pco_sept_subscript, resolve_sept_entry
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
 RUN = IBM_RE / "analysis/as400-timi/6aa933fd4379d4b8/20261030T003743Z-pgm-segments"
@@ -145,6 +146,13 @@ class OpmRecoveryTests(unittest.TestCase):
                 self.assertEqual(cf["external_call_count"], ext_calls)
                 self.assertEqual(cf["internal_call_count"], int_calls)
                 self.assertEqual(len(cf["exception_descriptions"]), exc_count)
+                self.assertEqual(
+                    [entry["sept_index"] for entry in cf["pco_sept_indices"]],
+                    [277, 312, 313, 314, 316, 334],
+                )
+                self.assertTrue(all(entry["confidence"] == "unverified" and entry["api_name"] is None for entry in cf["pco_sept_indices"]))
+                self.assertTrue(all("sept_resolution" in call for call in cf["external_calls"]))
+                self.assertEqual(cf["invocation_exits"][0]["sept_resolution"]["sept_index"], 314)
                 for cmd in ("opm-odt", "opm-disasm"):
                     output = io.StringIO()
                     with redirect_stdout(output):
@@ -175,6 +183,24 @@ class OpmRecoveryTests(unittest.TestCase):
         recovery = recover_program(original)
         with self.assertRaises(FormatError):
             recovery.decode_at(original, 0xF21)
+
+    def test_sept_resolution_and_non_pco_guard(self):
+        mapped = resolve_sept_entry(312)
+        self.assertEqual(mapped["confidence"], "unverified")
+        self.assertIsNone(mapped["api_name"])
+        self.assertIn("CALL", str(mapped["cl_runtime_role"]))
+        verified = resolve_sept_entry(312, verified_table={312: {"api_name": "QCLCALL"}})
+        self.assertEqual(verified["confidence"], "verified")
+        self.assertEqual(verified["api_name"], "QCLCALL")
+        unmapped = resolve_sept_entry(9999)
+        self.assertEqual(unmapped["confidence"], "unverified")
+        self.assertEqual(unmapped["provenance"], "unmapped_sept_index")
+        odt_by_index = {
+            1: {"index": 1, "kind": "pointer", "pointer_type": "space_pointer", "addressability": "direct_automatic"},
+            2: {"index": 2, "kind": "pointer", "pointer_type": "system_pointer", "addressability": "based", "base_odt": 1},
+        }
+        operand = {"kind": "subscript", "base_index": 2, "subscript": {"kind": "immediate", "value": 312}}
+        self.assertIsNone(is_pco_sept_subscript(operand, odt_by_index, pco_base_pointers=set()))
 
 
 if __name__ == "__main__":

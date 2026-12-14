@@ -6,6 +6,7 @@ from .errors import FormatError, UnsupportedFormatError
 from .io_utils import ensure_directory, write_bytes, write_text
 from .odt import parse_odt
 from .savf import _text, _u16, _u32, _u64
+from .sept import is_pco_sept_subscript, resolve_sept_entry
 
 # Verified against IBM SC41-8226-02 (AS/400 MI Functional Reference):
 # opcode -> (mnemonic, fixed_operand_count, has_extender)
@@ -157,7 +158,7 @@ def decode_opm_instruction(data, offset=0, end=None):
     return result
 
 
-def _annotate_operand(operand, odt_by_index):
+def _annotate_operand(operand, odt_by_index, pco_base_pointers=None):
     enriched = dict(operand)
     kind = operand["kind"]
     if kind == "odt_reference":
@@ -178,7 +179,11 @@ def _annotate_operand(operand, odt_by_index):
                 enriched["resolved_targets"] = entry["resolved_targets"]
         for subkey in ("pointer", "subscript", "position", "length"):
             if subkey in operand:
-                enriched[subkey] = _annotate_operand(operand[subkey], odt_by_index)
+                enriched[subkey] = _annotate_operand(operand[subkey], odt_by_index, pco_base_pointers)
+        if kind == "subscript":
+            sept_idx = is_pco_sept_subscript(operand, odt_by_index, pco_base_pointers=pco_base_pointers)
+            if sept_idx is not None:
+                enriched["sept_resolution"] = resolve_sept_entry(sept_idx)
     return enriched
 
 
@@ -188,8 +193,13 @@ def disassemble_opm_stream(data, start, end_inclusive, odt=None):
     if first > limit or (limit - first) % 2:
         raise FormatError("OPM instruction stream bounds are invalid or unaligned")
     odt_by_index = {entry["index"]: entry for entry in odt["entries"]} if odt else {}
+    pco_base_pointers = {
+        idx for idx, entry in odt_by_index.items()
+        if entry.get("kind") == "pointer" and entry.get("addressability") == "based_pco"
+    }
 
     instructions = []
+    copied_sept_by_odt = {}
     cursor = first
     insn_number = 0
     while cursor < limit:
@@ -198,7 +208,27 @@ def disassemble_opm_stream(data, start, end_inclusive, odt=None):
         decoded["instruction_number"] = insn_number
         decoded["stream_offset"] = cursor - start
         if odt_by_index:
-            decoded["operands"] = [_annotate_operand(op, odt_by_index) for op in decoded["operands"]]
+            ops = [_annotate_operand(op, odt_by_index, pco_base_pointers) for op in decoded["operands"]]
+            mnemonic = decoded["mnemonic"]
+            if mnemonic == "CPYBWP" and len(ops) >= 2 and ops[0].get("kind") == "odt_reference":
+                dst_idx = ops[0]["index"]
+                if "sept_resolution" in ops[1]:
+                    copied = dict(ops[1]["sept_resolution"])
+                    copied["via_instruction"] = insn_number
+                    copied["via_mnemonic"] = "CPYBWP"
+                    copied_sept_by_odt[dst_idx] = copied
+                    pco_base_pointers.discard(dst_idx)
+                elif ops[1].get("kind") == "odt_reference" and ops[1]["index"] in pco_base_pointers:
+                    pco_base_pointers.add(dst_idx)
+                    copied_sept_by_odt.pop(dst_idx, None)
+                else:
+                    pco_base_pointers.discard(dst_idx)
+                    copied_sept_by_odt.pop(dst_idx, None)
+            elif mnemonic == "SETIEXIT" and ops and ops[0].get("kind") == "odt_reference":
+                copied = copied_sept_by_odt.get(ops[0]["index"])
+                if copied is not None:
+                    ops[0]["sept_resolution"] = dict(copied)
+            decoded["operands"] = ops
         instructions.append(decoded)
         cursor += decoded["length"]
 
@@ -223,6 +253,29 @@ def _build_control_flow_summary(instructions, odt):
     branches = []
     exception_mods = []
     invocation_exits = []
+    sept_buckets = {}
+
+    def _record_sept(res, insn_num, context):
+        if not res:
+            return
+        idx = res["sept_index"]
+        bucket = sept_buckets.setdefault(
+            idx,
+            {
+                "sept_index": idx,
+                "sept_hex": res["sept_hex"],
+                "api_name": res["api_name"],
+                "cl_runtime_role": res["cl_runtime_role"],
+                "confidence": res["confidence"],
+                "provenance": res["provenance"],
+                "instruction_numbers": [],
+                "contexts": [],
+            },
+        )
+        if insn_num not in bucket["instruction_numbers"]:
+            bucket["instruction_numbers"].append(insn_num)
+        if context not in bucket["contexts"]:
+            bucket["contexts"].append(context)
 
     for insn in instructions:
         m = insn["mnemonic"]
@@ -230,7 +283,12 @@ def _build_control_flow_summary(instructions, odt):
         num = insn["instruction_number"]
         ops = insn["operands"]
         if m == "CALLX":
-            calls_external.append({"instruction_number": num, "target": ops[0], "arglist": ops[1], "return_list": ops[2]})
+            entry = {"instruction_number": num, "target": ops[0], "arglist": ops[1], "return_list": ops[2]}
+            res = ops[0].get("sept_resolution")
+            if res is not None:
+                entry["sept_resolution"] = res
+                _record_sept(res, num, "CALLX")
+            calls_external.append(entry)
         elif m == "CALLI":
             calls_internal.append({"instruction_number": num, "entry_point": ops[0], "arglist": ops[1], "return_target": ops[2]})
         elif m in ("B", "CMPNVB", "CMPBLAB"):
@@ -239,7 +297,14 @@ def _build_control_flow_summary(instructions, odt):
         elif m == "MODEXCPD":
             exception_mods.append({"instruction_number": num, "exception_desc": ops[0], "attribute": ops[1], "value": ops[2]})
         elif m == "SETIEXIT":
-            invocation_exits.append({"instruction_number": num, "exit_program": ops[0], "arglist": ops[1]})
+            entry = {"instruction_number": num, "exit_program": ops[0], "arglist": ops[1]}
+            res = ops[0].get("sept_resolution")
+            if res is not None:
+                entry["sept_resolution"] = res
+                _record_sept(res, num, "SETIEXIT")
+            invocation_exits.append(entry)
+        elif m == "CPYBWP" and len(ops) >= 2 and "sept_resolution" in ops[1]:
+            _record_sept(ops[1]["sept_resolution"], num, "CPYBWP")
 
     out_of_range_targets = []
     entry_points = []
@@ -275,10 +340,13 @@ def _build_control_flow_summary(instructions, odt):
         "entry_points": entry_points,
         "exception_descriptions": exception_descriptions,
         "external_call_count": len(calls_external),
+        "external_calls": calls_external,
         "internal_call_count": len(calls_internal),
         "branch_count": len(branches),
         "exception_mod_count": len(exception_mods),
         "invocation_exit_count": len(invocation_exits),
+        "invocation_exits": invocation_exits,
+        "pco_sept_indices": [sept_buckets[k] for k in sorted(sept_buckets)],
         "out_of_range_targets": out_of_range_targets,
     }
 

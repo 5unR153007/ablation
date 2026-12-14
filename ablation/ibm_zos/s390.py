@@ -15,7 +15,7 @@ RR = {
 RX = {
     0x40: "sth", 0x41: "la", 0x42: "stc", 0x43: "ic", 0x44: "ex", 0x45: "bal",
     0x46: "bct", 0x47: "bc", 0x48: "lh", 0x49: "ch", 0x4A: "ah", 0x4B: "sh",
-    0x4C: "mh", 0x4D: "ms", 0x4E: "cvd", 0x4F: "cvb", 0x50: "st", 0x51: "lae", 0x54: "n",
+    0x4C: "mh", 0x4D: "bas", 0x4E: "cvd", 0x4F: "cvb", 0x50: "st", 0x51: "lae", 0x54: "n",
     0x55: "cl", 0x56: "o", 0x57: "x", 0x58: "l", 0x59: "c", 0x5A: "a",
     0x5B: "s", 0x5C: "m", 0x5D: "d", 0x5E: "al", 0x5F: "sl", 0x60: "std",
     0x68: "ld", 0x69: "cd", 0x6A: "ad", 0x6B: "sd", 0x6C: "md", 0x6D: "dd",
@@ -208,8 +208,9 @@ class S390Decoder:
             base, displacement = raw[2] >> 4, ((raw[2] & 15) << 8) | raw[3]
             second = f"{r3:#x}" if mnemonic in ("clm", "icm") else _reg(r3)
             operands = f"{_reg(r1)}, {second}, {_memory(base, displacement)}"
-        elif first in SI and length == 4:
-            mnemonic, fmt, known = SI[first], "SI", True
+        elif (first in SI or (first == 0xAF and raw[1] >> 4 == 0)) and length == 4:
+            mnemonic = "mc" if first == 0xAF else SI[first]
+            fmt, known = "SI", True
             base, displacement = raw[2] >> 4, ((raw[2] & 15) << 8) | raw[3]
             operands = f"{_memory(base, displacement)}, {raw[1]:#x}"
         elif first in SS and length == 6:
@@ -297,7 +298,7 @@ class S390Decoder:
                 flow = "conditional_jump"
         elif mnemonic in ("bc", "brc", "brcl", "bic"):
             flow = "jump" if mask == 15 else "conditional_jump" if mask else "next"
-        if mnemonic in ("bc", "bal", "bct", "bic") and x2 == 0 and base == 0:
+        if mnemonic in ("bc", "bal", "bas", "bct", "bic") and x2 == 0 and base == 0:
             target = displacement
         elif mnemonic in ("brxh", "brxle") and base == 0:
             target = displacement

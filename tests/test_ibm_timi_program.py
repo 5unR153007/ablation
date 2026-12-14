@@ -9,6 +9,7 @@ from pathlib import Path
 from ablation.ibm_timi.catalogue import parse_legacy_catalogue
 from ablation.ibm_timi.cli import main
 from ablation.ibm_timi.errors import FormatError, UnsupportedFormatError
+from ablation.ibm_timi.ppc_as import decode_ppc_instruction
 from ablation.ibm_timi.program import parse_object_header, recover_program
 from ablation.ibm_timi.savf import read_savf
 
@@ -79,13 +80,62 @@ class ProgramRecoveryTests(unittest.TestCase):
                     self.assertEqual((output / "code.bin").read_bytes(), data[start:end + 1])
                     report = json.loads((output / "program.json").read_text())
                     self.assertEqual(report["code_region"]["length"], end - start + 1)
+                    self.assertEqual(report["instruction_analysis"], "not_decoded")
 
     def test_powerpc_as_reference_anchors(self):
-        data = (RUN / "input/01-QZRDPDSP.bin").read_bytes()
-        anchors = {0x1000: "3007022e", 0x100C: "3007cb03", 0x1010: "3138305e"}
-        for offset, encoding in anchors.items():
+        dsp_path = RUN / "input/01-QZRDPDSP.bin"
+        data = dsp_path.read_bytes()
+        recovery = recover_program(data, str(dsp_path))
+        ppc = recovery.disassemble_ppc(data)
+        self.assertEqual(ppc["source"], str(dsp_path))
+        self.assertEqual(ppc["sha256"], recovery.source_sha256)
+        self.assertEqual(ppc["summary"]["procedure_count"], 3)
+        regs = ppc["layout"]["regions"]
+        self.assertEqual(regs[0]["start"], 0x200)
+        self.assertEqual(regs[-1]["end"], len(data))
+        self.assertTrue(all(regs[i]["end"] == regs[i + 1]["start"] for i in range(len(regs) - 1)))
+        by_offset = {
+            insn["offset"]: insn
+            for proc in ppc["procedures"]
+            for insn in proc["instructions"]
+        }
+        anchors = {
+            0x1000: ("3007022e", "addic", "r0, r7, 558"),
+            0x100C: ("3007cb03", "addic", "r0, r7, -13565"),
+            0x1010: ("3138305e", "addic", "r9, r24, 12382"),
+        }
+        for offset, (encoding, mnem, op_txt) in anchors.items():
             with self.subTest(offset=offset):
                 self.assertEqual(data[offset:offset + 4].hex(), encoding)
+                self.assertEqual(by_offset[offset]["mnemonic"], mnem)
+                self.assertEqual(by_offset[offset]["operand_text"], op_txt)
+                self.assertTrue(by_offset[offset]["known"])
+
+        ext_data = (RUN / "input/03-QZRDPEXT.bin").read_bytes()
+        ext_ppc = recover_program(ext_data).disassemble_ppc(ext_data)
+        self.assertEqual(ext_ppc["summary"]["procedure_count"], 13)
+
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["ppc-disasm", str(dsp_path)]), 0)
+        cli_ppc = json.loads(out.getvalue())
+        self.assertEqual(cli_ppc["summary"]["procedure_count"], 3)
+        self.assertEqual(cli_ppc["source"], str(dsp_path))
+        self.assertEqual(cli_ppc["sha256"], recovery.source_sha256)
+        with self.assertRaises(SystemExit):
+            main(["ppc-disasm", str(RUN / "input/02-QZRDPDSPCL.bin")])
+
+    def test_ppc_decoder_forms_and_unknowns(self):
+        self.assertEqual(decode_ppc_instruction(0x3860002A, 0x100)["mnemonic"], "li")
+        self.assertEqual(decode_ppc_instruction(0x60000000, 0x104)["mnemonic"], "nop")
+        self.assertEqual(decode_ppc_instruction(0x4E800020, 0x108)["mnemonic"], "bclr")
+        self.assertEqual(decode_ppc_instruction(0x44000002, 0x10A)["mnemonic"], "sc")
+        self.assertEqual(decode_ppc_instruction(0x7C642A14, 0x10C)["mnemonic"], "add")
+        self.assertEqual(decode_ppc_instruction(0x7C642897, 0x10E)["mnemonic"], "mulhw.")
+        self.assertEqual(decode_ppc_instruction(0xE8610010, 0x110)["mnemonic"], "ld")
+        for bad in (0x00000000, 0x10000000, 0xE8610013, 0x44000000, 0x7C642C96):
+            dec = decode_ppc_instruction(bad, 0)
+            self.assertFalse(dec["known"])
+            self.assertEqual(dec["mnemonic"], "unknown")
 
     def test_malformed_headers_and_pointers(self):
         data = bytearray((RUN / "input/01-QZRDPDSP.bin").read_bytes())

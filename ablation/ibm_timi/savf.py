@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -6,6 +7,7 @@ from pathlib import Path
 
 from .errors import FormatError, UnsupportedFormatError
 from .io_utils import ensure_directory, write_bytes, write_text
+from .qzrdpack import inspect_qzrdpack
 
 RECORD_PAYLOAD = 512
 RECORD_SIZE = 528
@@ -197,7 +199,133 @@ def _parse_items(stream, first_item_offset):
     return items
 
 
-def parse_savf(data, source_name="<memory>", verify=True):
+_SANDBOX_B64 = (
+    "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"
+)
+_SANDBOX_TABLE = base64.b64decode(_SANDBOX_B64)
+
+
+def _build_shufflepods():
+    pod1 = []
+    for idx in range(256):
+        val = 0
+        for bit in range(7, -1, -1):
+            val = ((val << 2) | ((idx >> bit) & 1)) & 0xFFFF
+        pod1.append(val)
+    return tuple(pod1), tuple((v << 1) & 0xFFFF for v in pod1)
+
+
+_SHUFFLEPOD1, _SHUFFLEPOD2 = _build_shufflepods()
+
+
+def _global_shuffle(target):
+    w0 = _SHUFFLEPOD2[target[0]] | _SHUFFLEPOD1[target[4]]
+    w1 = _SHUFFLEPOD2[target[1]] | _SHUFFLEPOD1[target[5]]
+    w2 = _SHUFFLEPOD2[target[2]] | _SHUFFLEPOD1[target[6]]
+    w3 = _SHUFFLEPOD2[target[3]] | _SHUFFLEPOD1[target[7]]
+    target[0:8] = ((w0 << 48) | (w1 << 32) | (w2 << 16) | w3).to_bytes(8, "big")
+
+
+def _rotl29(target):
+    val = int.from_bytes(target, "big")
+    target[0:8] = (((val << 29) | (val >> 35)) & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")
+
+
+def global_checksum(stream, *, zero_backup_slot=True):
+    """Compute the 16-byte IBM i SAVF global checksum over a logical 512-byte stream."""
+    if not stream or len(stream) % RECORD_PAYLOAD:
+        raise FormatError("logical SAVF stream must be a nonzero multiple of 512 bytes")
+    sandbox = _SANDBOX_TABLE
+    s0 = bytearray([0x55] * 8)
+    s8 = bytearray([0xAA] * 8)
+    c0 = 1
+    c8 = 121
+    chunk_count = len(stream) // RECORD_PAYLOAD
+    for chunk_idx in range(chunk_count):
+        base = chunk_idx * RECORD_PAYLOAD
+        if chunk_idx == 0 and zero_backup_slot:
+            chunk = bytearray(stream[base:base + RECORD_PAYLOAD])
+            chunk[0x40:0x50] = b"\x00" * 16
+        else:
+            chunk = stream[base:base + RECORD_PAYLOAD]
+        for blk_off in range(0, RECORD_PAYLOAD, 16):
+            r0 = blk_off
+            b0, b1, b2, b3, b4, b5, b6, b7 = (
+                chunk[r0], chunk[r0 + 1], chunk[r0 + 2], chunk[r0 + 3],
+                chunk[r0 + 4], chunk[r0 + 5], chunk[r0 + 6], chunk[r0 + 7],
+            )
+            s0[0] ^= sandbox[((b7 << 8) | b0) & 2047]
+            s0[1] ^= sandbox[((b0 << 8) | b1) & 2047]
+            s0[2] ^= sandbox[((b1 << 8) | b2) & 2047]
+            s0[3] ^= sandbox[((b2 << 8) | b3) & 2047]
+            s0[4] ^= sandbox[((b3 << 8) | b4) & 2047]
+            s0[5] ^= sandbox[((b4 << 8) | b5) & 2047]
+            s0[6] ^= sandbox[((b5 << 8) | b6) & 2047]
+            s0[7] ^= sandbox[((b6 << 8) | b7) & 2047]
+            _rotl29(s0)
+            if c0 == 251:
+                c0 = 0
+                _global_shuffle(s0)
+            c0 += 1
+
+            r8 = blk_off + 8
+            c0_b, c1_b, c2_b, c3_b, c4_b, c5_b, c6_b, c7_b = (
+                chunk[r8], chunk[r8 + 1], chunk[r8 + 2], chunk[r8 + 3],
+                chunk[r8 + 4], chunk[r8 + 5], chunk[r8 + 6], chunk[r8 + 7],
+            )
+            s8[0] ^= sandbox[((c7_b << 8) | c0_b) & 2047]
+            s8[1] ^= sandbox[((c0_b << 8) | c1_b) & 2047]
+            s8[2] ^= sandbox[((c1_b << 8) | c2_b) & 2047]
+            s8[3] ^= sandbox[((c2_b << 8) | c3_b) & 2047]
+            s8[4] ^= sandbox[((c3_b << 8) | c4_b) & 2047]
+            s8[5] ^= sandbox[((c4_b << 8) | c5_b) & 2047]
+            s8[6] ^= sandbox[((c5_b << 8) | c6_b) & 2047]
+            s8[7] ^= sandbox[((c6_b << 8) | c7_b) & 2047]
+            _rotl29(s8)
+            if c8 == 257:
+                c8 = 0
+                _global_shuffle(s8)
+                s0[4:8], s8[4:8] = s8[4:8], s0[4:8]
+            c8 += 1
+    return bytes(s0) + bytes(s8)
+
+
+def parse_savf(data, source_name="<memory>", verify=True, verify_global=False):
     if not data or len(data) % RECORD_SIZE:
         raise FormatError("SAVF size must be a nonzero multiple of 528 bytes")
     count = len(data) // RECORD_SIZE
@@ -227,6 +355,24 @@ def parse_savf(data, source_name="<memory>", verify=True):
     backup = bytes(stream[0x40:0x50])
     stored_global = bytes(stream[-16:])
     stream[-16:] = backup
+    computed_hex = None
+    if stored_global == b"\x00" * 16:
+        if verify_global:
+            raise FormatError("SAVF global checksum is absent (all zeros)")
+        global_status = "not_present"
+    elif not verify and not verify_global:
+        global_status = "not_verified"
+    else:
+        computed = global_checksum(stream, zero_backup_slot=True)
+        computed_hex = computed.hex()
+        if computed == stored_global:
+            global_status = "verified"
+        else:
+            global_status = "mismatch"
+            if verify_global:
+                raise FormatError(
+                    f"SAVF global checksum mismatch (stored={stored_global.hex()}, computed={computed_hex})"
+                )
     report = {
         "algorithm": "two-stage shifted folding with timestamp XOR",
         "verified_count": count - len(failures),
@@ -234,8 +380,10 @@ def parse_savf(data, source_name="<memory>", verify=True):
         "failures": failures,
     }
     global_report = {
-        "status": "not_verified",
+        "algorithm": "sandbox_rotl29_shuffle_128",
+        "status": global_status,
         "stored": stored_global.hex(),
+        "computed": computed_hex,
         "backup_restored": backup.hex(),
     }
     return SaveFile(
@@ -244,12 +392,12 @@ def parse_savf(data, source_name="<memory>", verify=True):
     )
 
 
-def read_savf(path, maximum=DEFAULT_MAXIMUM, verify=True):
+def read_savf(path, maximum=DEFAULT_MAXIMUM, verify=True, verify_global=False):
     path = Path(path)
     size = path.stat().st_size
     if maximum < 1 or size > maximum:
         raise FormatError(f"SAVF size {size} exceeds configured maximum {maximum}")
-    return parse_savf(path.read_bytes(), str(path), verify)
+    return parse_savf(path.read_bytes(), str(path), verify, verify_global=verify_global)
 
 
 def _file_sha256(path):
@@ -277,6 +425,10 @@ def read_qzrdpack_header(path):
         marker_offset in (0x60, 0x70) and header[marker_offset + 9:marker_offset + 10] == b"\x40"
         and re.fullmatch(r"V[0-9]R[0-9]M[0-9]", _text(header[marker_offset + 10:marker_offset + 16]))
     )
+    if valid_marker:
+        desc_base = marker_offset + 0x10
+        if len(header) < desc_base + 16:
+            raise FormatError("truncated QZRDPACK descriptor block")
     if valid_marker and marker_offset == 0x70:
         licensed_program = _optional_header_text(header[0x20:0x28])
         library = _optional_header_text(header[0x2A:0x34])
@@ -287,6 +439,7 @@ def read_qzrdpack_header(path):
         context = None
     else:
         licensed_program = library = context = None
+    container_layout = inspect_qzrdpack(path)
     return {
         "source": str(path),
         "sha256": _file_sha256(path),
@@ -299,4 +452,5 @@ def read_qzrdpack_header(path):
         "metadata_status": "verified_offsets" if valid_marker else "unverified_layout",
         "status": "header_only",
         "payload_status": "unmapped; no TIMI code or object boundaries inferred",
+        "container_layout": container_layout,
     }

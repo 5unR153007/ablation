@@ -11,7 +11,9 @@ from ablation.ibm_zos.cli import main
 from ablation.ibm_zos.compare import compare_images, compare_side_decks
 from ablation.ibm_zos.decompiler import S390Decompiler, _branch_parts
 from ablation.ibm_zos.errors import FormatError, SafetyError
-from ablation.ibm_zos.functions import FunctionInfo, Recovery, decode_cfg, prolog_candidates, recover_functions
+from ablation.ibm_zos.functions import (
+    FunctionInfo, Recovery, classify_data_regions, decode_cfg, prolog_candidates, recover_functions,
+)
 from ablation.ibm_zos.image import LoadImage, Symbol
 from ablation.ibm_zos.inventory import _unknown_key, instruction_inventory
 from ablation.ibm_zos.loadmodule import _program_object_symbols, parse_load_image
@@ -20,7 +22,9 @@ from ablation.ibm_zos.netdata import (
 )
 from ablation.ibm_zos.relocation import parse_rld, relocate_image
 from ablation.ibm_zos.s390 import S390Decoder
-from ablation.ibm_zos.sid import compare_inventories, demangle_ibm_cpp, parse_side_deck
+from ablation.ibm_zos.sid import (
+    compare_inventories, demangle_ibm_cpp, parse_demangled_signature, parse_side_deck,
+)
 
 
 IBM_RE = Path(os.environ.get("IBM_RE", "/media/cowboy/research/IBM-RE"))
@@ -232,6 +236,14 @@ class S390Tests(unittest.TestCase):
         self.assertFalse(self.decoder.decode(bytes.fromhex("ed00d2800119")).known)
         self.assertFalse(self.decoder.decode(bytes.fromhex("b3995160")).known)
 
+    def test_bas_and_monitor_call_opcodes(self):
+        bas = self.decoder.decode(bytes.fromhex("4de0f010"))
+        self.assertEqual((bas.mnemonic, bas.format, bas.operands, bas.flow), ("bas", "RX", "%r14, 0x10(%r15)", "call"))
+        self.assertEqual(self.decoder.decode(bytes.fromhex("7120b040")).mnemonic, "ms")
+        mc = self.decoder.decode(bytes.fromhex("af070547"))
+        self.assertEqual((mc.mnemonic, mc.format, mc.operands, mc.flow, mc.known), ("mc", "SI", "0x547, 0x7", "next", True))
+        self.assertFalse(self.decoder.decode(bytes.fromhex("af170547")).known)
+
     def test_linkage_and_never_branch_semantics(self):
         self.assertEqual(self.decoder.decode(bytes.fromhex("051e")).flow, "return")
         self.assertEqual(self.decoder.decode(bytes.fromhex("0530")).flow, "next")
@@ -268,6 +280,11 @@ class S390Tests(unittest.TestCase):
         extended = prolog_candidates(bytes.fromhex("e3e04000002407fe"), S390Decoder())
         self.assertEqual(len(extended), 1)
         self.assertEqual(extended[0].kind, "XPLINK_SAVE_STORE")
+        self.assertEqual(prolog_candidates(bytes.fromhex("50e4410607fe"), S390Decoder()), [])
+        adcon_table = bytes.fromhex("bc8d000650e0400400000003bc8d00066330400400000003")
+        self.assertEqual(prolog_candidates(adcon_table, S390Decoder()), [])
+        regions = classify_data_regions(adcon_table)
+        self.assertEqual((regions["adcon_table_region_count"], regions["adcon_table_entry_count"]), (1, 2))
 
 
 class SideDeckTests(unittest.TestCase):
@@ -335,6 +352,57 @@ class SideDeckTests(unittest.TestCase):
         self.assertEqual(
             demangle_ibm_cpp("Any__16IBagOnKeyBagImplXT25IKeyBagOnKeySortedBagImplXT27IKeySortedBagOnSequenceImplXT19ISequenceAsListImpl___CFv"),
             ("IBagOnKeyBagImpl<IKeyBagOnKeySortedBagImpl<IKeySortedBagOnSequenceImpl<ISequenceAsListImpl>>>::Any() const", "demangled"),
+        )
+
+    def test_backref_disambiguation_volatile_templates_data_and_c_identifiers(self):
+        samples = {
+            "CompareKeys__26IKeySortedSetAsAvlTreeImplCFPCvT18IArgType": (
+                "IKeySortedSetAsAvlTreeImpl::CompareKeys(const void*, const void*, IArgType) const",
+                "demangled",
+            ),
+            "CompareKeys__26IKeySortedSetAsBstTreeImplCFPCvT18IArgType": (
+                "IKeySortedSetAsBstTreeImpl::CompareKeys(const void*, const void*, IArgType) const",
+                "demangled",
+            ),
+            # Verify T1 + 8IArgType wins even when len(types) >= 18
+            "ManyArgs__3FooF" + "i" * 18 + "T18IArgType": (
+                "Foo::ManyArgs(" + ", ".join(["int"] * 18) + ", int, IArgType)",
+                "demangled",
+            ),
+            "AtomicDecrement__FPCVPv": ("AtomicDecrement(const volatile void**)", "demangled"),
+            "AtomicSwap__FPVPvPvT2": ("AtomicSwap(volatile void**, void*, void*)", "demangled"),
+            "ComparisonFunction__H5IText_RC5ITextT1_l": ("long ComparisonFunction<IText>(const IText&, const IText&)", "demangled"),
+            "baseLibrary__10IException": ("IException::baseLibrary", "demangled"),
+            "cvClassName__16IBagOnKeyBagImplXT21IKeyBagAsHshTableImpl_": (
+                "IBagOnKeyBagImpl<IKeyBagAsHshTableImpl>::cvClassName",
+                "demangled",
+            ),
+            "_Facsav__Q4_3std7_EBCDIC8_LFS_OFF8_TidyfacXTQ4_3std7_EBCDIC8_LFS_OFF5ctypeXTc__": (
+                "std::_EBCDIC::_LFS_OFF::_Tidyfac<std::_EBCDIC::_LFS_OFF::ctype<char>>::_Facsav",
+                "demangled",
+            ),
+            "__14__use_facet__Q3_3std7_EBCDIC8_LFS_OFFHQ4_3std7_EBCDIC8_LFS_OFF5ctypeXTc__RCQ4_3std7_EBCDIC8_LFS_OFF6locale_RCQ4_3std7_EBCDIC8_LFS_OFF5ctypeXTc_": (
+                "const std::_EBCDIC::_LFS_OFF::ctype<char>& std::_EBCDIC::_LFS_OFF::use_facet<std::_EBCDIC::_LFS_OFF::ctype<char>>(const std::_EBCDIC::_LFS_OFF::locale&)::local_14",
+                "demangled",
+            ),
+            "_Psave__use_facet__Q3_3std7_EBCDIC8_LFS_OFFHQ4_3std7_EBCDIC8_LFS_OFF5ctypeXTc__RCQ4_3std7_EBCDIC8_LFS_OFF6locale_RCQ4_3std7_EBCDIC8_LFS_OFF5ctypeXTc___2": (
+                "const std::_EBCDIC::_LFS_OFF::ctype<char>& std::_EBCDIC::_LFS_OFF::use_facet<std::_EBCDIC::_LFS_OFF::ctype<char>>(const std::_EBCDIC::_LFS_OFF::locale&)::_Psave",
+                "demangled",
+            ),
+            "imprintf": ("imprintf", "c_identifier"),
+            "ITLSHandle_threadTerm": ("ITLSHandle_threadTerm", "c_identifier"),
+            "default_filename": ("default_filename", "c_identifier"),
+        }
+        for symbol, expected in samples.items():
+            with self.subTest(symbol=symbol):
+                self.assertEqual(demangle_ibm_cpp(symbol), expected)
+        self.assertEqual(
+            parse_demangled_signature("long ComparisonFunction<IText>(const IText&, const IText&)"),
+            ("long", ["const IText&", "const IText&"]),
+        )
+        self.assertEqual(
+            parse_demangled_signature("IThread::IThread(void (*)(void*), void*, int)"),
+            (None, ["void (*)(void*)", "void*", "int"]),
         )
 
     def test_parse_normalize_and_compare(self):
@@ -533,7 +601,41 @@ class DecompilerTests(unittest.TestCase):
         self.assertEqual(result.stack_types["stack_4"], [32])
         self.assertEqual(len(result.function_pointers), 1)
         self.assertEqual(result.function_pointers[0].expression, "stack_4")
+        self.assertEqual(result.function_pointers[0].resolved_width, 32)
+        self.assertEqual(result.function_pointers[0].indirect_kind, "memory_slot")
         self.assertIn("(*stack_4)(r1);", result.pseudo_c)
+
+    def test_bas_callgraph_mc_and_sid_pointer_typing(self):
+        # l %r15, 0x10(%r0); bas %r14, 0x10(%r15); mc 0x547, 0x7; balr %r1, %r14
+        raw = bytes.fromhex("58f000104de0f010af070547051e")
+        instructions = list(S390Decoder().linear(raw))
+        caller = FunctionInfo(
+            0, 0, "IThread::IThread(void (*)(void*), void*, int)", "PPA_CPP", "high",
+            instructions=instructions, complete=True,
+        )
+        image = LoadImage(
+            "typed", "", "PDS_LOAD_MODULE", raw + bytes(0x80 - len(raw)),
+            [Symbol("TARGET", 0x60, "LR")], [], None, [],
+            {"relocations": [{"rva": 0x10, "resolved": True, "target_address": 0x50}]},
+        )
+        deck = parse_side_deck(sid_records(" IMPORT CODE,'IOC','ComparisonFunction__H5IText_RC5ITextT1_l'"))
+        target_fn = FunctionInfo(0x50, 0x60, "ComparisonFunction__H5IText_RC5ITextT1_l", "PPA_CPP", "high")
+        # Correlate target name via normalized demangled symbol name
+        target_fn.name = "long ComparisonFunction<IText>(const IText&, const IText&)"
+        recovery = Recovery([caller, target_fn], [])
+        graph = build_call_graph(image, recovery, [deck])
+        self.assertEqual(len(graph.edges), 1)
+        self.assertEqual((graph.edges[0].target_rva, graph.edges[0].evidence), (0x60, "rld:0x10"))
+        self.assertEqual(len(graph.binder_links), 1)
+        decompiled = S390Decompiler(image, recovery, graph, [deck]).decompile(caller)
+        self.assertIn("monitor_call(MEM32(0x547), 0x7);", decompiled.pseudo_c)
+        self.assertEqual(len(decompiled.function_pointers), 1)
+        fp = decompiled.function_pointers[0]
+        self.assertEqual(fp.indirect_kind, "rld")
+        self.assertEqual(fp.resolved_width, 32)
+        self.assertEqual(fp.call_signature, "long ComparisonFunction<IText>(const IText&, const IText&)")
+        self.assertEqual(fp.pointer_type, "long (*)(const IText&, const IText&)")
+        self.assertEqual(decompiled.arguments, ["void (*)(void*) r1"])
 
     def test_loop_with_external_predecessor_keeps_labels(self):
         image, function = self.function(bytes.fromhex("a7f40002a71e0000a7840006a71affffa7f4fffa07fe"))
@@ -619,11 +721,11 @@ class CliTests(unittest.TestCase):
             source.write_bytes(minimal_pds_image())
             self.assertEqual(main(["relocate", str(source), str(root / "relocated"), "--base", "0x1000"]), 0)
             self.assertEqual(main(["callgraph", str(source), str(root / "graph")]), 0)
-            self.assertEqual(main(["decompile", str(source), str(root / "decompiled")]), 0)
-            self.assertEqual(main(["compare", str(source), str(source), str(root / "compare.json")]), 0)
-            self.assertEqual(main(["opcode-inventory", str(source), str(root / "inventory.json")]), 0)
             sid = root / "deck.bin"
             sid.write_bytes(sid_records(" IMPORT CODE 'ASCCOLL'  currentPID__12IApplicationFv"))
+            self.assertEqual(main(["decompile", str(source), str(root / "decompiled"), "--sid", str(sid)]), 0)
+            self.assertEqual(main(["compare", str(source), str(source), str(root / "compare.json")]), 0)
+            self.assertEqual(main(["opcode-inventory", str(source), str(root / "inventory.json")]), 0)
             self.assertEqual(main(["sid-compare", str(sid), str(sid), str(root / "sid-compare.json")]), 0)
             self.assertTrue((root / "relocated" / "relocated-text.bin").is_file())
             self.assertTrue((root / "graph" / "callgraph.json").is_file())
@@ -684,28 +786,54 @@ class IbmGoldenTests(unittest.TestCase):
             ("analysis/zos-ioc/3b1b5a8d5eba036b/20261029T031210Z-goff-r2/input/iocchk-zip", "PPA_LE", 85),
             ("analysis/zos-ioc/8c99b4aeb1c27241/20261029T034441Z-netdata-xmi/recovered/IOCCHK.bin", "PPA_LE", 85),
             ("analysis/zos-ioc/76d992873e0a878a/20261029T054323Z-ioc-dll/recovered/TSKRIK.SCLBDLL/CLB3CLAS.bin", "PPA_CPP", 5918),
-            ("analysis/zos-ioc/808914d8f458a7f2/20261029T055542Z-ioc-dll2/recovered/TSKRIK.SCLBDLL2/CLBEIOC.bin", "XPLINK_SAVE_STORE", 449),
+            ("analysis/zos-ioc/808914d8f458a7f2/20261029T055542Z-ioc-dll2/recovered/TSKRIK.SCLBDLL2/CLBEIOC.bin", "XPLINK_SAVE_STORE", 447),
         ]
         for source, kind, count in cases:
             image = read_load_image(IBM_RE / source)
             recovery = recover_functions(image)
             self.assertEqual(sum(function.kind == kind for function in recovery.functions), count, source)
 
+        clas = read_load_image(IBM_RE / "analysis/zos-ioc/76d992873e0a878a/20261029T054323Z-ioc-dll/recovered/TSKRIK.SCLBDLL/CLB3CLAS.bin")
+        clas_inv = instruction_inventory(clas, 20000)
+        self.assertEqual(clas_inv["incomplete_function_count"], 0)
+        self.assertEqual(clas_inv["data_regions"]["non_halfword_unknown_count"], 0)
+        self.assertEqual(clas_inv["data_regions"]["le_call_descriptor_halfword_count"], 8898)
+
     def test_sid_golden(self):
+        import hashlib
         from ablation.ibm_zos.sid import read_side_deck
+        excluded_new_code = {
+            "CompareKeys__26IKeySortedSetAsAvlTreeImplCFPCvT18IArgType",
+            "CompareKeys__26IKeySortedSetAsBstTreeImplCFPCvT18IArgType",
+            "AtomicDecrement__FPCVPv",
+            "AtomicGet__FPCVPv",
+            "AtomicIncrement__FPCVPv",
+            "AtomicSwap__FPVPvPvT2",
+            "ComparisonFunction__H5IText_RC5ITextT1_l",
+        }
         total = 0
         inventories = {}
         statuses = {}
+        prior_code_pairs = []
         for name in ("CLB3D003", "CLB3D004", "CLB3D008", "CLBECOLL", "CLBEIOC"):
             deck = read_side_deck(IBM_RE / f"analysis/zos-ioc/5c0751aef203db91/20261029T055542Z-ioc-sid/recovered/TSKRIK.SCLBSID/{name}.txt")
             total += len(deck.statements)
             inventories[name] = {item.symbol for item in deck.statements}
             for item in deck.statements:
                 statuses[item.demangle_status] = statuses.get(item.demangle_status, 0) + 1
+                if item.kind == "CODE" and item.demangle_status == "demangled" and item.symbol not in excluded_new_code:
+                    prior_code_pairs.append(f"{name}:{item.symbol}={item.demangled}\n")
         self.assertEqual(total, 19546)
-        self.assertEqual(statuses["demangled"], 17675)
-        self.assertEqual(statuses["unparsed"], 697)
+        self.assertEqual(statuses["demangled"], 18347)
+        self.assertEqual(statuses["virtual_table"], 1147)
         self.assertEqual(statuses["static_table"], 27)
+        self.assertEqual(statuses["c_identifier"], 25)
+        self.assertEqual(statuses.get("unparsed", 0), 0)
+        self.assertEqual(len(prior_code_pairs), 17675)
+        self.assertEqual(
+            hashlib.sha256("".join(prior_code_pairs).encode("utf-8")).hexdigest(),
+            "785f2b6036b790c2a7b05a0f3fed8b25fe879e1f53a5e74a93526c4fcde6925e",
+        )
         self.assertLessEqual(inventories["CLB3D003"], inventories["CLB3D008"])
 
 

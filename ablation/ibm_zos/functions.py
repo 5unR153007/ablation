@@ -1,5 +1,7 @@
+import bisect
 import json
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -115,15 +117,113 @@ def ppa_candidates(data):
     return result
 
 
+def detect_adcon_tables(data):
+    """Detect repeating 12-byte ADCON/RLD descriptor table regions (*4004* tables)."""
+    regions = []
+    length = len(data)
+    offset = 0
+    while offset <= length - 24:
+        if (
+            data[offset + 6:offset + 8] == b"\x40\x04"
+            and data[offset + 18:offset + 20] == b"\x40\x04"
+            and data[offset:offset + 2] == data[offset + 12:offset + 14]
+            and data[offset + 8:offset + 12] == data[offset + 20:offset + 24]
+            and data[offset + 8:offset + 12] != b"\x00\x00\x00\x00"
+        ):
+            prefix = data[offset:offset + 2]
+            tail = data[offset + 8:offset + 12]
+            end = offset + 24
+            while (
+                end + 12 <= length
+                and data[end:end + 2] == prefix
+                and data[end + 6:end + 8] == b"\x40\x04"
+                and data[end + 8:end + 12] == tail
+            ):
+                end += 12
+            regions.append({
+                "kind": "adcon_descriptor_table",
+                "start": offset,
+                "end": end,
+                "entry_count": (end - offset) // 12,
+                "stride": 12,
+                "prefix": prefix.hex(),
+                "marker": "4004",
+                "tail": tail.hex(),
+            })
+            offset = end
+            continue
+        offset += 2
+    return regions
+
+
+def classify_data_regions(data, recovery=None):
+    """Classify inline data-like regions without suppressing unknown instructions."""
+    adcon_tables = detect_adcon_tables(data)
+    result = {
+        "adcon_table_region_count": len(adcon_tables),
+        "adcon_table_entry_count": sum(item["entry_count"] for item in adcon_tables),
+        "adcon_table_bytes": sum(item["end"] - item["start"] for item in adcon_tables),
+        "adcon_table_regions": adcon_tables,
+    }
+    if recovery is not None:
+        le_sites = 0
+        le_halfwords = 0
+        other_halfwords = 0
+        non_halfwords = 0
+        le_tag_values = Counter()
+        for function in recovery.functions:
+            ordered = sorted(function.instructions, key=lambda item: item.address)
+            by_address = {item.address: item for item in ordered}
+            for instruction in ordered:
+                if instruction.known:
+                    continue
+                if instruction.data[0] != 0:
+                    non_halfwords += 1
+                    continue
+                prev = by_address.get(instruction.address - 2)
+                prev4 = by_address.get(instruction.address - 4)
+                if prev is not None and prev.data == b"\x05\xef":
+                    le_sites += 1
+                    le_halfwords += 1
+                    nxt = by_address.get(instruction.address + 2)
+                    if nxt is not None and not nxt.known and nxt.data[0] == 0:
+                        le_tag_values[(instruction.data + nxt.data).hex()] += 1
+                elif (
+                    prev4 is not None and prev4.data == b"\x05\xef"
+                    and prev is not None and not prev.known and prev.data[0] == 0
+                ):
+                    le_halfwords += 1
+                else:
+                    other_halfwords += 1
+        result.update({
+            "le_call_descriptor_site_count": le_sites,
+            "le_call_descriptor_halfword_count": le_halfwords,
+            "le_call_descriptor_tags": dict(le_tag_values.most_common(16)),
+            "other_halfword_unknown_count": other_halfwords,
+            "non_halfword_unknown_count": non_halfwords,
+        })
+    return result
+
+
 def prolog_candidates(data, decoder):
+    adcon_tables = detect_adcon_tables(data)
+    table_starts = [item["start"] for item in adcon_tables]
+    table_ends = [item["end"] for item in adcon_tables]
     result = []
     for address in range(0, len(data) - 4, 2):
+        idx = bisect.bisect_right(table_starts, address) - 1
+        if idx >= 0 and address < table_ends[idx]:
+            continue
         first = data[address]
         second = data[address + 1]
         base = data[address + 2] >> 4
         displacement = data[address + 3]
         save_store = (
-            first in (0x50, 0x90) and second >> 4 == 0x0E
+            (
+                (first == 0x50 and (second & 0x0F) == 0)
+                or first == 0x90
+            )
+            and second >> 4 == 0x0E
             and (
                 (base in (0x0D, 0x0F) and ((first == 0x90 and displacement == 0x0C) or (first == 0x50 and displacement == 0x04)))
                 or base == 4
@@ -132,7 +232,8 @@ def prolog_candidates(data, decoder):
         extended_xplink = (
             base == 4 and second >> 4 == 0x0E and address + 6 <= len(data)
             and (
-                (first == 0xE3 and data[address + 5] in (0x24, 0x50))
+                (first == 0xE3 and data[address + 5] == 0x24)
+                or (first == 0xE3 and data[address + 5] == 0x50 and (second & 0x0F) == 0)
                 or (first == 0xEB and data[address + 5] == 0x24)
             )
         )

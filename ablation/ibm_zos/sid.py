@@ -186,6 +186,61 @@ def _qualified_name(text, offset=0, types=None):
     return "::".join(names), offset
 
 
+def _type_candidates(text, offset, types=None, member_type=None):
+    const = False
+    volatile = False
+    unsigned = False
+    signed = False
+    pointers = 0
+    references = 0
+    cursor = offset
+    while cursor < len(text):
+        qualifier = text[cursor]
+        if qualifier == "C":
+            const = True
+        elif qualifier in ("B", "V"):
+            volatile = True
+        elif qualifier == "U":
+            unsigned = True
+        elif qualifier == "S":
+            signed = True
+        elif qualifier == "P":
+            pointers += 1
+        elif qualifier == "R":
+            references += 1
+        else:
+            break
+        cursor += 1
+    prefix = "unsigned " if unsigned else "signed " if signed else ""
+    const_prefix = "const " if const else ""
+    volatile_prefix = "volatile " if volatile else ""
+    suffix = "*" * pointers + "&" * references
+    if cursor < len(text) and text[cursor] == "T":
+        match = re.match(r"T(\d+)", text[cursor:])
+        yielded = False
+        if match is not None and types:
+            digits = match.group(1)
+            for digit_len in range(len(digits), 0, -1):
+                number = int(digits[:digit_len])
+                if 1 <= number <= len(types):
+                    yield f"{prefix}{const_prefix}{volatile_prefix}{types[number - 1]}{suffix}", cursor + 1 + digit_len
+                    yielded = True
+                elif number == len(types) + 1:
+                    yield f"{prefix}{const_prefix}{volatile_prefix}{types[-1]}{suffix}", cursor + 1 + digit_len
+                    yielded = True
+        try:
+            name, end_offset = _qualified_name(text, cursor + 1, types)
+            yield f"{prefix}{const_prefix}{volatile_prefix}{name}{suffix}", end_offset
+            yielded = True
+        except ValueError:
+            pass
+        if not yielded:
+            raise ValueError("type reference expected")
+        return
+    value, end_offset = _type(text, offset, types, member_type)
+    yield value, end_offset
+
+
 def _type(text, offset, types=None, member_type=None):
     const = False
     volatile = False
@@ -197,7 +252,7 @@ def _type(text, offset, types=None, member_type=None):
         qualifier = text[offset]
         if qualifier == "C":
             const = True
-        elif qualifier == "B":
+        elif qualifier in ("B", "V"):
             volatile = True
         elif qualifier == "U":
             unsigned = True
@@ -237,15 +292,16 @@ def _type(text, offset, types=None, member_type=None):
         offset += 1
     elif offset < len(text) and text[offset] == "T":
         match = re.match(r"T(\d+)", text[offset:])
-        if match is None:
-            raise ValueError("type reference expected")
-        number = int(match.group(1))
-        if types and 1 <= number <= len(types):
-            name = types[number - 1]
-            offset += len(match.group(0))
-        elif types and number == len(types) + 1:
-            name = types[-1]
-            offset += len(match.group(0))
+        if match is not None:
+            number = int(match.group(1))
+            if types and 1 <= number <= len(types):
+                name = types[number - 1]
+                offset += len(match.group(0))
+            elif types and number == len(types) + 1:
+                name = types[-1]
+                offset += len(match.group(0))
+            else:
+                name, offset = _qualified_name(text, offset + 1, types)
         else:
             name, offset = _qualified_name(text, offset + 1, types)
     elif offset < len(text) and (text[offset].isdigit() or text.startswith("Q", offset)):
@@ -267,35 +323,75 @@ def _arguments(text, offset, types=None, terminator=None, member_type=None):
                  or (terminator is not None and text.startswith(terminator, offset + 1)))):
         offset += 1
         if terminator is not None:
-            offset += 1
+            offset += len(terminator)
         return arguments, offset
-    while offset < len(text) and (terminator is None or not text.startswith(terminator, offset)):
-        if text[offset] == "e":
-            arguments.append("...")
-            known_types.append("...")
+    return _arguments_tail(text, offset, known_types, arguments, terminator, member_type)
+
+
+def _arguments_tail(text, offset, known_types, arguments, terminator, member_type):
+    if offset >= len(text) or (terminator is not None and text.startswith(terminator, offset)):
+        if terminator is not None:
+            if not text.startswith(terminator, offset):
+                raise ValueError("unterminated function type")
+            offset += len(terminator)
+        return list(arguments), offset
+    if text[offset] == "e":
+        new_arguments = [*arguments, "..."]
+        next_offset = offset + 1
+        if next_offset < len(text) and (terminator is None or not text.startswith(terminator, next_offset)):
+            raise ValueError("trailing ellipsis encoding")
+        if terminator is not None:
+            if not text.startswith(terminator, next_offset):
+                raise ValueError("unterminated function type")
+            next_offset += len(terminator)
+        return new_arguments, next_offset
+    match = re.match(r"N(\d+)(\d)", text[offset:])
+    if match is not None:
+        count = int(match.group(1))
+        index = int(match.group(2))
+        if count < 1 or not 1 <= index <= len(arguments):
+            raise ValueError("invalid parameter pack")
+        repeated = [arguments[index - 1]] * (count - 1)
+        return _arguments_tail(
+            text, offset + len(match.group(0)),
+            [*known_types, *repeated], [*arguments, *repeated], terminator, member_type,
+        )
+    last_error = None
+    for argument, next_offset in _type_candidates(text, offset, known_types, member_type):
+        try:
+            return _arguments_tail(
+                text, next_offset,
+                [*known_types, argument], [*arguments, argument], terminator, member_type,
+            )
+        except ValueError as error:
+            last_error = error
+    raise last_error or ValueError("unsupported argument")
+
+
+def _template_function(name, text, class_name=None, const_method=False):
+    offset = 1
+    template_types = []
+    template_arguments = []
+    while True:
+        if offset >= len(text):
+            raise ValueError("unterminated template function")
+        if text[offset] == "_":
             offset += 1
-            if offset < len(text) and (terminator is None or not text.startswith(terminator, offset)):
-                raise ValueError("trailing ellipsis encoding")
-            continue
-        match = re.match(r"N(\d+)(\d)", text[offset:])
-        if match is not None:
-            count = int(match.group(1))
-            index = int(match.group(2))
-            if count < 1 or not 1 <= index <= len(arguments):
-                raise ValueError("invalid parameter pack")
-            repeated = [arguments[index - 1]] * (count - 1)
-            arguments.extend(repeated)
-            known_types.extend(repeated)
-            offset += len(match.group(0))
-            continue
-        argument, offset = _type(text, offset, known_types, member_type)
-        arguments.append(argument)
-        known_types.append(argument)
-    if terminator is not None:
-        if not text.startswith(terminator, offset):
-            raise ValueError("unterminated function type")
-        offset += len(terminator)
-    return arguments, offset
+            break
+        argument, offset = _type(text, offset, template_types)
+        template_arguments.append(argument)
+        template_types.append(argument)
+    if not template_arguments:
+        raise ValueError("empty template function argument list")
+    types = []
+    member_type = f"{'const ' if const_method else ''}{class_name}&" if class_name else None
+    arguments, offset = _arguments(text, offset, types, "_", member_type)
+    return_type, offset = _type(text, offset, types, member_type)
+    if offset != len(text):
+        raise ValueError("trailing template function encoding")
+    prefix = f"{class_name}::" if class_name else ""
+    suffix = " const" if const_method else ""
+    return f"{return_type} {prefix}{name}<{', '.join(template_arguments)}>({', '.join(arguments)}){suffix}"
 
 
 def _method_or_global(operator, text):
@@ -303,11 +399,13 @@ def _method_or_global(operator, text):
     const_method = False
     offset = 0
     types = []
-    if text and text[0] != "F":
+    if text and text[0] not in ("F", "H"):
         class_name, offset = _qualified_name(text, offset, types)
-        if offset < len(text) and text[offset] == "C" and offset + 1 < len(text) and text[offset + 1] == "F":
+        if offset < len(text) and text[offset] == "C" and offset + 1 < len(text) and text[offset + 1] in ("F", "H"):
             const_method = True
             offset += 1
+    if offset < len(text) and text[offset] == "H":
+        return _template_function(operator, text[offset:], class_name, const_method)
     if offset >= len(text) or text[offset] != "F":
         raise ValueError("function marker expected")
     member_type = f"{'const ' if const_method else ''}{class_name}&" if class_name else None
@@ -331,6 +429,14 @@ def demangle_ibm_cpp(symbol):
             return None, "typeinfo"
         if symbol.startswith("__fsm_tab__"):
             return None, "static_table"
+        if "__" not in symbol and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol):
+            return symbol, "c_identifier"
+        local_match = re.match(r"^__(\d+)__(.+)$", symbol)
+        if local_match:
+            local_id, inner = local_match.groups()
+            inner_demangled, inner_status = demangle_ibm_cpp(inner)
+            if inner_status == "demangled" and inner_demangled:
+                return f"{inner_demangled}::local_{local_id}", "demangled"
         if symbol.startswith("__op"):
             encoded, separator, remainder = symbol[4:].partition("__")
             if separator:
@@ -357,30 +463,120 @@ def demangle_ibm_cpp(symbol):
             if offset != len(symbol) or arguments:
                 raise ValueError("unsupported destructor")
             return f"{class_name}::~{_class_basename(class_name)}()", "demangled"
-        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*?)__((?:F|Q|\d).*)$", symbol)
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*?)__((?:F|H|Q|\d).*)$", symbol)
         if match:
-            name, remainder = match.groups()
-            if remainder.startswith("F"):
-                return _method_or_global(name, remainder), "demangled"
-            types = []
-            class_name, offset = _qualified_name(remainder, 0, types)
-            const_method = False
-            if offset < len(remainder) and remainder[offset] == "C" and offset + 1 < len(remainder) and remainder[offset + 1] == "F":
-                const_method = True
-                offset += 1
-            if offset < len(remainder) and remainder[offset] == "F":
-                member_type = f"{'const ' if const_method else ''}{class_name}&"
-                arguments, offset = _arguments(remainder, offset + 1, types, member_type=member_type)
+            try:
+                name, remainder = match.groups()
+                if remainder.startswith(("F", "H")):
+                    return _method_or_global(name, remainder), "demangled"
+                types = []
+                class_name, offset = _qualified_name(remainder, 0, types)
                 if offset == len(remainder):
-                    suffix = " const" if const_method else ""
-                    return f"{class_name}::{name}({', '.join(arguments)}){suffix}", "demangled"
+                    return f"{class_name}::{name}", "demangled"
+                const_method = False
+                if offset < len(remainder) and remainder[offset] == "C" and offset + 1 < len(remainder) and remainder[offset + 1] in ("F", "H"):
+                    const_method = True
+                    offset += 1
+                if offset < len(remainder) and remainder[offset] == "H":
+                    return _template_function(name, remainder[offset:], class_name, const_method), "demangled"
+                if offset < len(remainder) and remainder[offset] == "F":
+                    member_type = f"{'const ' if const_method else ''}{class_name}&"
+                    arguments, offset = _arguments(remainder, offset + 1, types, member_type=member_type)
+                    if offset == len(remainder):
+                        suffix = " const" if const_method else ""
+                        return f"{class_name}::{name}({', '.join(arguments)}){suffix}", "demangled"
+            except (ValueError, IndexError):
+                pass
+        scoped_local = re.match(r"^([A-Za-z_][A-Za-z0-9_]*?)__(.+?)__(\d+)$", symbol)
+        if scoped_local:
+            variable_name, inner, _ = scoped_local.groups()
+            inner_demangled, inner_status = demangle_ibm_cpp(inner)
+            if inner_status == "demangled" and inner_demangled:
+                return f"{inner_demangled}::{variable_name}", "demangled"
         return None, "unparsed"
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, RecursionError):
         return None, "unparsed"
 
 
 def normalize_name(name):
     return re.sub(r"\s+", "", name) if name else ""
+
+
+def _split_top_level(text, delimiter=","):
+    parts = []
+    paren = 0
+    angle = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            paren += 1
+        elif char == ")" and paren > 0:
+            paren -= 1
+        elif char == "<":
+            angle += 1
+        elif char == ">" and angle > 0:
+            angle -= 1
+        elif char == delimiter and paren == 0 and angle == 0:
+            part = text[start:index].strip()
+            if part:
+                parts.append(part)
+            start = index + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_demangled_signature(signature):
+    """Extract (return_type, parameter_types) from a demangled C++ signature."""
+    if not signature:
+        return None, []
+    text = signature.strip()
+    if text.endswith(" const"):
+        text = text[:-6].rstrip()
+    if not text.endswith(")"):
+        return None, []
+    depth = 0
+    open_index = None
+    for index in range(len(text) - 1, -1, -1):
+        char = text[index]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            depth -= 1
+            if depth == 0:
+                open_index = index
+                break
+    if open_index is None:
+        return None, []
+    params_text = text[open_index + 1:-1].strip()
+    parameters = [] if not params_text or params_text == "void" else _split_top_level(params_text)
+    head = text[:open_index].strip()
+    if not head:
+        return None, parameters
+    return_type = None
+    # Split return type from qualified name only at top-level space outside <>/() and not inside operator ...
+    angle = 0
+    paren = 0
+    split_at = None
+    for index, char in enumerate(head):
+        if char == "<":
+            angle += 1
+        elif char == ">" and angle > 0:
+            angle -= 1
+        elif char == "(":
+            paren += 1
+        elif char == ")" and paren > 0:
+            paren -= 1
+        elif char == " " and angle == 0 and paren == 0:
+            tail = head[index + 1:].lstrip()
+            if not head[:index].endswith("operator") and not tail.startswith("operator"):
+                split_at = index
+    if split_at is not None and not head.startswith("operator "):
+        candidate_ret = head[:split_at].strip()
+        if candidate_ret:
+            return_type = candidate_ret
+    return return_type, parameters
 
 
 def correlate_functions(recovery, decks):

@@ -1,7 +1,7 @@
 <a id="ibm-timi-save-file-analysis"></a>
 # IBM i TIMI & Save-File Analysis
 
-`ablation.ibm_timi` parses IBM i / OS/400 QSYS save files, verifies record checksums, recovers bounded saved-object items, decodes a verified legacy catalogue, and maps two non-CL plus two OPM CL `*PGM` layouts. For the OPM objects, it extracts bounded MI instruction, ODV, and OES components and decodes individual CPYNV and CPYBLA instructions. It also reads `QZRDPACK` licensed-program headers. The implementation is standard-library-only; it is not yet a complete TIMI disassembler or decompiler.
+`ablation.ibm_timi` parses IBM i / OS/400 QSYS save files, verifies record and global checksums, recovers bounded saved-object items, decodes a verified legacy catalogue, maps non-CL and OPM CL `*PGM` layouts, models `QZRDPACK` headers and opaque chunk framing, and provides full OPM CL ODV+OES recovery, PCO/SEPT call-target annotation, linear OPM MI disassembly, and non-CL big-endian PowerPC Book I instruction decoding. The implementation is standard-library-only; it is not a complete TIMI decompiler or QZRDPACK decompressor.
 
 For the separate z/OS NETDATA, PDS/PDSE, IEWPLMH, and S/390 workflow, see [IBM z/OS Artifact Analysis](ibm-zos.md).
 
@@ -40,14 +40,14 @@ flowchart TD
     O --> P["Resolve segment-relative SLS pointers\nfrom segment base 0x200"]:::secondary
     P --> Q["Read version, segment, activation,\nand PEP-end structures"]:::secondary
     Q --> R(["program.json + bounded code.bin\nMetadata may be interleaved"]):::output
-    R --> T["Separate PowerPC AS\nreference anchors"]:::neutral
+    R --> T["ppc-disasm: Separate procedure code\nDecode PowerPC Book I words"]:::neutral
     N -->|"Observed OPM CL"| X["Walk exact 512-byte sections\nFollow second-section template pointer"]:::primary
     X --> Y["Read MATPG offsets 0x70/0x74/0x78\nValidate component lengths and overlap"]:::secondary
     Y --> Z(["code.bin + odv.bin + oes.bin\nLength prefixes retained"]):::output
-    Z --> AA["opm-decode: individual CPYNV/CPYBLA\nSimple ODT, null, or immediate operands"]:::tertiary
+    Z --> AA["opm-odt and opm-disasm: full ODV+OES\n15 TIMI opcodes and PCO/SEPT mapping"]:::tertiary
     N -->|"Unknown layout or opcode"| S(["Reject explicitly\nNo guessed fields or mnemonics"]):::output
-    U(["QZRDPACK image"]):::input --> V["Read 512-byte header\nValidate EBCDIC markers"]:::primary
-    V --> W(["Header-only JSON\nPayload remains unmapped"]):::output
+    U(["QZRDPACK image"]):::input --> V["Read header and chunk framing\nValidate EBCDIC markers and sizes"]:::primary
+    V --> W(["Header and chunk layout JSON\nCompressed payloads remain opaque"]):::output
     classDef input fill:#0d47a1,stroke:#1565c0,color:#fff
     classDef primary fill:#e65100,stroke:#bf360c,color:#fff
     classDef secondary fill:#004d40,stroke:#00695c,color:#fff
@@ -66,16 +66,15 @@ The OPM objects share the initial object-space model but not the following table
 
 | Input | Current support | Important boundary |
 |---|---|---|
-| QSYS SAVF | 528-byte records, 32/64-bit counts, header-length selection, checksum verification, logical-stream backup restoration, and bounded item walking | Global checksum is reported but not yet verified |
+| QSYS SAVF | 528-byte records, 32/64-bit counts, header-length selection, per-record checksums, 128-bit `sandbox_rotl29_shuffle_128` global checksum (`--verify-global`), logical-stream backup restoration, and bounded item walking | Real `qzrdu0mm.sav` carries an all-zero global trailer (`status=not_present` by default; `--verify-global` requires a non-zero matching digest) |
 | Uncompressed saved items | `FFFFFFFF` marker, EBCDIC names, object type codes, raw offsets/lengths, hashes, and exclusive raw extraction | Raw item includes its descriptor; program sections are recovered only for the layouts below |
 | Packed items | Detected from the packed-length field | Rejected until a verified decompressor exists |
 | Legacy catalogue in `qzrdu0mm.sav` | `0x19DB` / `*SRDS`, save command `2`, target release byte `0x34`, library `QZRDPACK`, and eleven 151-byte descriptors at metadata offset `0x50` | Only this observed layout is corpus-verified; trailing metadata and alternate-release descriptor branches are not |
-| Legacy non-CL `*PGM` | Object header, object-space pointer, version table, segment table, activation entry, PEP end, and bounded extraction | Verified for `QZRDPDSP` and `QZRDPEXT`; no general legacy-program claim |
-| OPM CL `*PGM` | Three serialized sections, second-section OPM template, bounded instruction/ODV/OES components, and individual instruction decoding | Verified for `QZRDPDSPCL` and `QZRDPEXTCL`; other section layouts are rejected |
-| OPM TIMI instructions | CPYNV `0x1042` and CPYBLA `0x10B2`, including opcode-entry normalization, with null, immediate, or simple ODT operands | No optional instruction forms, compound operands, linear sweep, ODT name resolution, or reachability claim |
-| QZRDPACK at `0x70` | Program, library, context, `SAVLICPGM`, and release fields | Confirmed for `C05PGM` and `C05LNG24` |
-| QZRDPACK at `0x60` | Program name, `SAVLICPGM`, and release fields | Confirmed for `a0700mm` and `b1000mm`; unknown library/context fields are null |
-| PowerPC AS anchors | Three documented `addic` encodings retained as reference evidence | Separate from TIMI decoding; no claim that every word in a non-CL code range is an instruction |
+| Legacy non-CL `*PGM` | Object header, object-space pointer, version/segment/activation tables, PEP/procedure interval separation (`3` procedures in `QZRDPDSP`, `13` in `QZRDPEXT`), and big-endian PowerPC Book I decoding (`ppc-disasm`) | V2/early target releases include `mod 4 == 2` trailing halfwords; unmapped words and trailing halfwords are left explicit (`known=False`) |
+| OPM CL `*PGM` | Three serialized sections, second-section OPM template, bounded instruction/ODV/OES components, full ODV+OES parsing (`opm-odt`), linear stream disassembly (`opm-disasm`), and PCO/SEPT call-target annotation | Verified for `QZRDPDSPCL` and `QZRDPEXTCL`; indices `{277, 312, 313, 314, 316, 334}` carry grounded CL runtime roles marked `confidence=unverified` absent a primary IBM QINSEPT table |
+| OPM TIMI instructions | 15 IBM `SC41-8226-02`-verified opcodes (`B`, `CALLI`, `CALLX`, `CMPBLAB`, `CMPNVB`, `CPYBLA`, `CPYBOLAP`, `CPYBWP`, `CPYNV`, `END`, `MODEXCPD`, `SETIEXIT`, `SETSPP`, `SETSPPD`, `SETSPPFP`), `0x4000` (`EQ`) extender, simple and compound operands | Additional unverified opcodes/extenders and symbolic QINSEPT names remain unimplemented |
+| QZRDPACK at `0x70` / `0x60` | Program/library/context/`SAVLICPGM`/release fields plus verified descriptor and `0x03000080` chunk chain inspection (`528`-byte record accounting and truncation detection) | Compressed payload bytes remain marked `opaque_compressed_bytes`; `C05PGM.fil` (`73,820,500` B) is verified truncated inside chunk 16 |
+| PowerPC AS anchors | Anchors `0x1000` (`addic r0, r7, 558`), `0x100c` (`addic r0, r7, -13565`), and `0x1010` (`addic r9, r24, 12382`) decoded directly inside `QZRDPDSP` procedure 0 | Metadata regions and unmapped words are separated and never misclassified as instructions |
 
 For the observed catalogue, `total_length - metadata_length = 8704 - 7936 = 768`, so its metadata begins at item offset `0x300`. The descriptor's owner field is kept separate from the object name: `QPGMR` is an owner, not a renamed program. The catalogue includes the `QZRDPACK` library (`0x0401`) and a distinct `QZRDPACK` object (`0x0e03`).
 
@@ -88,12 +87,15 @@ The two QZRDPACK header offsets describe the location of the `SAVLICPGM` marker,
 Run from the Ablation repository root. No package installation or external RE tool is required.
 
 ```bash
-python3 -m ablation.ibm_timi savf-info INPUT.savf --summary
-python3 -m ablation.ibm_timi savf-extract INPUT.savf OUTPUT_DIR
+python3 -m ablation.ibm_timi savf-info INPUT.savf --summary [--verify-global]
+python3 -m ablation.ibm_timi savf-extract INPUT.savf OUTPUT_DIR [--verify-global]
 python3 -m ablation.ibm_timi catalogue-info INPUT.savf
 python3 -m ablation.ibm_timi program-info ITEM.bin
 python3 -m ablation.ibm_timi program-extract ITEM.bin OUTPUT_DIR
+python3 -m ablation.ibm_timi ppc-disasm ITEM.bin
 python3 -m ablation.ibm_timi opm-decode ITEM.bin OFFSET
+python3 -m ablation.ibm_timi opm-odt ITEM.bin
+python3 -m ablation.ibm_timi opm-disasm ITEM.bin
 python3 -m ablation.ibm_timi qzrd-info INPUT.fil
 ```
 
@@ -173,9 +175,9 @@ The non-CL reference corpus is **PowerPC AS, not decoded TIMI bytecode**. An IBM
 | `0x100c` | `3007cb03` | `addic r0, r7, -13565` |
 | `0x1010` | `3138305e` | `addic r9, r24, 12382` |
 
-Golden tests preserve those bytes; they do not represent a new PowerPC decoder. Other words, instruction boundaries, and reachability remain unclaimed because metadata can be interleaved in the non-CL range.
+`ppc-disasm` separates contiguous segment metadata/table regions from executable procedure blocks (`3` in `QZRDPDSP`, `13` in `QZRDPEXT`) and decodes all 4-byte aligned PowerPC Book I words, covering those three `addic` anchors while leaving interleaved metadata, unmapped words, and `mod 4 == 2` trailing halfwords explicit (`known=False`).
 
-The separate OPM TIMI decoder supports two IBM-documented opcodes and simple operands. These real decoding examples were produced by `opm-decode`:
+The separate OPM TIMI pipeline (`opm-odt` and `opm-disasm`) recovers full ODV+OES tables (`122` entries / `879` OES bytes in `QZRDPDSPCL`, `118` entries / `1,254` OES bytes in `QZRDPEXTCL`) and linearly disassembles 15 verified opcodes (`78/78` instructions in `QZRDPDSPCL`, `49/49` in `QZRDPEXTCL`), annotating `CALLX` and `SETIEXIT` PCO/SEPT indices `{277, 312, 313, 314, 316, 334}` (`confidence="unverified"`). Single-instruction `opm-decode` examples:
 
 | Program | Raw-item offset | Encoding | Decoded operands |
 |---|---:|---|---|
@@ -184,9 +186,9 @@ The separate OPM TIMI decoder supports two IBM-documented opcodes and simple ope
 | QZRDPEXTCL | `0xf54` | `10b200660065` | CPYBLA ODT 102, ODT 101 |
 | QZRDPEXTCL | `0xf62` | `304200492001` | CPYNV ODT 73, immediate 1 |
 
-Opcode entry `0x3042` normalizes to CPYNV `0x1042` under the documented opcode-entry rules; it does not select an optional form. Immediate `0xbfc9` is covered independently as `-55`, and null operands remain distinct from null pointers. ODT indices are intentionally not presented as variable names: ODV/OES bytes are recovered, but name and type resolution is not implemented. The first stream opcode in both objects, `0x2132`, remains unsupported and is rejected rather than guessed. No whole-stream instruction numbering or linear disassembly is claimed.
+Opcode entry `0x3042` normalizes to CPYNV `0x1042` under the documented opcode-entry rules, and breakpoint-flagged opcodes such as `0x2132` (`CPYBWP`) decode cleanly across full-stream `opm-disasm`.
 
-`C05PGM.fil` identifies as `C05MMPGM`, `DNLDLIB`, `QTEMP`, `SAVLICPGM`, `V3R7M0`. `a0700mm.fil` and `navio/b1000mm.fil` validate the alternate header layout, with unknown library/context fields left null. These QZRDPACK results do not establish TIMI code locations.
+`C05PGM.fil` identifies as `C05MMPGM`, `DNLDLIB`, `QTEMP`, `SAVLICPGM`, `V3R7M0`, with 17 observed `0x03000080` chunks truncated inside chunk `16` (`142,601,712 / 183,076,608` uncompressed bytes declared). `a0700mm.fil` (`6` chunks, `42,675,072` B), `C05LNG24.fil` (`1` chunk, `3,476,352` B), and `navio/b1000mm.fil` (`1` chunk, `4,132,656` B) verify `complete` chunk chains with compressed payloads kept explicitly opaque.
 
 ---
 
@@ -198,7 +200,7 @@ Run focused tests with:
 python3 -m pytest -q tests/test_ibm_timi.py tests/test_ibm_timi_program.py tests/test_ibm_timi_opm.py
 ```
 
-The suites cover SAVF checksums and malformed containers, QZRDPACK layouts, all catalogue entries, both non-CL code ranges, three PowerPC AS anchors, both OPM section/template maps, all six OPM component hashes, CPYNV/CPYBLA golden encodings, null and signed-immediate operands, unsupported opcodes/forms, malformed lengths, and CLI paths. Corpus tests skip when `IBM_RE` is unavailable; the default location is `/media/cowboy/research/IBM-RE`.
+The suites cover SAVF record and 128-bit global checksum verification (`verified`, `mismatch`, `not_present`, `not_verified`), malformed containers, `QZRDPACK` descriptor/chunk layouts and truncation detection, all catalogue entries, both non-CL code ranges, non-CL layout separation and PowerPC Book I `addic` anchors, both OPM section/template maps, full ODV+OES recovery, PCO/SEPT `CALLX`/`SETIEXIT` annotations (`{277, 312, 313, 314, 316, 334}`), linear OPM disassembly, and CLI paths. Corpus tests skip when `IBM_RE` is unavailable; the default location is `/media/cowboy/research/IBM-RE`.
 
 Before committing modified Python files, run FORGE on each one and a source audit on the package:
 
@@ -209,12 +211,10 @@ python3 -m ablation.analyzers.forge source ablation/ibm_timi
 
 Current boundaries:
 
-- Global checksum verification, packed decompression, unobserved catalogue layouts, and trailing catalogue metadata remain unimplemented.
-- Non-CL recovery is verified on two items only. It does not materialize declared pages, recover every section, infer function boundaries, or prove that every code-range byte is an instruction.
-- OPM recovery requires the observed three-section layout and extracts three MATPG components. It does not recover every template component or prove support for other OPM variants.
-- TIMI decoding covers 15 IBM `SC41-8226-02`-verified opcodes (`B`, `CALLI`, `CALLX`, `CMPBLAB`, `CMPNVB`, `CPYBLA`, `CPYBOLAP`, `CPYBWP`, `CPYNV`, `END`, `MODEXCPD`, `SETIEXIT`, `SETSPP`, `SETSPPD`, `SETSPPFP`), verified `0x4000` (`EQ`) compare-branch extenders, simple and compound operands (`subscript`, `substring`, `based`, `based_subscript`, `based_substring`), full ODV+OES parsing (`ablation/ibm_timi/odt.py`), linear stream disassembly (`opm-disasm`), and control-flow/exception target resolution. Additional unverified opcodes/extenders, symbolic PCO/SEPT call-target resolution, ABI modeling, and decompilation remain unimplemented.
-- The three PowerPC AS anchors are separate from the TIMI decoder and must not be confused with it.
-- QZRDPACK analysis is header-only. No payload, code region, or object boundary is inferred.
+- Packed SAVF decompression, unobserved catalogue layouts, and trailing catalogue metadata remain unimplemented. Passing `--verify-global` raises `FormatError` when a SAVF carries an absent (all-zero) or mismatched global trailer.
+- Non-CL PowerPC AS disassembly (`ppc-disasm`) separates segment metadata from procedure blocks (`3` in `QZRDPDSP`, `13` in `QZRDPEXT`) and decodes 4-byte aligned PowerPC Book I words, while marking unmapped opcodes and `mod 4 == 2` trailing halfwords explicitly as `known=False`. `program-info` retains `"instruction_analysis": "not_decoded"`.
+- OPM recovery requires the observed three-section layout, parses full ODV+OES entries (122 and 118 entries at 100% OES coverage), performs linear disassembly (`opm-disasm`) across 15 IBM `SC41-8226-02`-verified opcodes, and annotates PCO/SEPT indices `{277, 312, 313, 314, 316, 334}` with grounded CL runtime roles (`confidence="unverified"` absent primary IBM QINSEPT names).
+- `QZRDPACK` inspection (`qzrd-info` / `qzrdpack.py`) verifies descriptor lengths (`528`-byte logical records) and `0x03000080` chunk framing (`complete` vs `truncated` for `AS400-NC/C05PGM.fil`), while keeping compressed chunk payloads explicitly opaque.
 - No IBM i execution, restore test, dynamic validation, or vulnerability verdict is implied.
 
 Primary references include IBM's [Materialize Program (MATPG)](https://www.ibm.com/docs/en/i/7.4.0?topic=m-materialize-program-matpg) template, whose fields `0x70`, `0x74`, and `0x78` locate the three recovered components; IBM's [Program Object Specification](https://www.ibm.com/docs/en/i/7.5.0?topic=concepts-program-object-specification) for ODT and operand concepts; and the [1993 AS/400 Machine Interface Functional Reference](http://bitsavers.informatik.uni-stuttgart.de/pdf//ibm/as400/SC41-8226-02_AS400_Machine_Interface_Functional_Reference_199311.pdf) for CPYNV `0x1042` and CPYBLA `0x10B2`. The scanned CPYBLA page confirms `10B2`; its OCR text incorrectly renders the letter B as `1082`. [Analyzing the MI Instruction Stream of an OPM Program](https://www.mcpressonline.com/programming/rpg/analyzing-the-mi-instruction-stream-of-an-opm-program) supplies the component-length model, opcode-entry rules, and independent worked operand examples.
@@ -233,12 +233,15 @@ Earlier references include the [SAVF format description](https://try-as400.pocne
 
 | Module | Responsibility |
 |---|---|
-| `ablation/ibm_timi/savf.py` | Record checksums, logical streams, item inventory/extraction, and QZRDPACK headers |
+| `ablation/ibm_timi/savf.py` | Record checksums, 128-bit `sandbox_rotl29_shuffle_128` global checksum verification, logical streams, item inventory/extraction, and QZRDPACK header integration |
+| `ablation/ibm_timi/qzrdpack.py` | QZRDPACK descriptor validation, 528-byte logical record accounting, `0x03000080` chunk framing, and truncation detection with opaque payload boundary |
 | `ablation/ibm_timi/catalogue.py` | Bounded legacy catalogue location, validation, and descriptor recovery |
-| `ablation/ibm_timi/program.py` | Object headers, layout dispatch, non-CL pointers, and bounded code extraction |
+| `ablation/ibm_timi/program.py` | Object headers, layout dispatch, non-CL pointers, bounded code extraction, and PowerPC AS dispatch hook |
+| `ablation/ibm_timi/ppc_as.py` | Non-CL procedure/metadata interval separation and big-endian PowerPC Book I instruction decoder |
 | `ablation/ibm_timi/odt.py` | Full IBM Program Object Specification ODV+OES parser (all 8 object types) and OES byte-coverage tracking |
-| `ablation/ibm_timi/opm.py` | OPM sections/templates, MI component extraction, 15-opcode TIMI decoder with compound operands, and linear disassembly |
-| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `catalogue-info`, `program-info`, `program-extract`, `opm-decode`, `opm-odt`, `opm-disasm`, and `qzrd-info` commands |
+| `ablation/ibm_timi/opm.py` | OPM sections/templates, MI component extraction, 15-opcode TIMI decoder, linear disassembly, and PCO/SEPT call annotation |
+| `ablation/ibm_timi/sept.py` | Grounded PCO/SEPT runtime role catalog (`{277, 312, 313, 314, 316, 334}`) and ODT pointer-chain detection |
+| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `catalogue-info`, `program-info`, `program-extract`, `ppc-disasm`, `opm-decode`, `opm-odt`, `opm-disasm`, and `qzrd-info` commands |
 | `ablation/ibm_timi/io_utils.py` | Exclusive/no-follow output handling |
 | `ablation/ibm_timi/errors.py` | Format, unsupported-format, and safety exceptions |
 | `tests/test_ibm_timi.py` | SAVF/QZRDPACK synthetic, negative, CLI, and corpus-golden tests |

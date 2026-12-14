@@ -12,7 +12,7 @@ def _print(value):
 
 
 def _savf_info(args):
-    save = read_savf(args.input, args.maximum)
+    save = read_savf(args.input, args.maximum, verify_global=args.verify_global)
     result = save.to_dict()
     if args.summary:
         result = {key: value for key, value in result.items() if key != "items"}
@@ -25,7 +25,7 @@ def _savf_info(args):
 
 
 def _savf_extract(args):
-    save = read_savf(args.input, args.maximum)
+    save = read_savf(args.input, args.maximum, verify_global=args.verify_global)
     output = save.extract(args.output)
     _print({"output": str(output), "item_count": len(save.items), "record_count": save.record_count})
     return 0
@@ -85,6 +85,15 @@ def _opm_disasm(args):
     return 0
 
 
+def _ppc_disasm(args):
+    data = read_program_bytes(args.input)
+    recovery = recover_program(data, str(args.input))
+    if not hasattr(recovery, "disassemble_ppc"):
+        raise UnsupportedFormatError("PowerPC AS disassembly requires a non-CL program")
+    _print(recovery.disassemble_ppc(data))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_timi", description="Dependency-free IBM i TIMI and SAVF analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -98,6 +107,7 @@ def build_parser():
         ("opm-decode", _opm_decode, "input offset"),
         ("opm-odt", _opm_odt, "input"),
         ("opm-disasm", _opm_disasm, "input"),
+        ("ppc-disasm", _ppc_disasm, "input"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
@@ -106,6 +116,8 @@ def build_parser():
         sub.set_defaults(handler=handler)
         if name in ("savf-info", "savf-extract", "catalogue-info"):
             sub.add_argument("--maximum", type=int, default=512 * 1024 * 1024)
+        if name in ("savf-info", "savf-extract"):
+            sub.add_argument("--verify-global", action="store_true")
         if name == "savf-info":
             sub.add_argument("--summary", action="store_true")
     return parser
