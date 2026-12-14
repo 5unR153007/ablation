@@ -28,23 +28,6 @@ ablation --accessible --no-color --help        # Screen-reader and NO_COLOR acce
 
 ![GEM native workbench demo](assets/demos/gem-workbench-demo.gif)
 
-## ZOE · allgems
-
-<img src="assets/branding/ablation-ruby-sprout.svg" width="180" alt="Ablation Ruby Diamond with Sprout desktop icon and Zoe CLI emblem">
-<img src="zoe/assets/branding/zoe-gem.png" width="180" alt="ZOE official red-and-white GEM emblem">
-
-**ZOE is the GEM, but the GEM is not ZOE. ZOE is allgems.** The complete ZOE component is included in `zoe/`: its native Cognitive Field, Bayesian memory, geometry, replayable knowledge graph, unified hub, and sibling GEM source trees. This repository supplies Ablation's core engine and native Lab as the host component; they are not duplicated inside `zoe/components/`. The imported ZOE revision is recorded in [`zoe/ZOE-SOURCE.json`](zoe/ZOE-SOURCE.json).
-
-```bash
-python -m pip install ./zoe/guiai-lab
-export ZOE_ROOT="$PWD/zoe"
-zoe
-zoe list
-zoe launch ablation -- --help
-```
-
-`zoe` opens the unified hub without starting another engine or an AI agent. Component launches are explicit. The `ablation` and `gem-lab` entries resolve to this host checkout; the other upstream sources remain under `zoe/components/`. `ZOE_ABLATION_ROOT` can override host detection when ZOE is used from another layout. Source presence does not imply runtime verification or permission to act. See [ZOE's architecture and verification guide](zoe/guiai-lab/docs/UNIFIED.md) and its [historical recognition and attribution](zoe/NOTICE).
-
 ## Capabilities
 
 <details>
