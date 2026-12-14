@@ -35,12 +35,33 @@ class OpmDecoderTests(unittest.TestCase):
     def test_null_and_rejected_forms(self):
         result = decode_opm_instruction(bytes.fromhex("104200000001"))
         self.assertEqual(result["operands"][0]["kind"], "null")
-        for encoding in ("213200350036", "104240170025", "324200012001"):
+        # Verified compound operands and newly supported opcodes
+        cpybwp = decode_opm_instruction(bytes.fromhex("213200350036"))
+        self.assertEqual(cpybwp["mnemonic"], "CPYBWP")
+        self.assertTrue(cpybwp["breakpoint"])
+        self.assertEqual(cpybwp["length"], 6)
+        sub = decode_opm_instruction(bytes.fromhex("1042401700252001"))
+        self.assertEqual(sub["operands"][0]["kind"], "subscript")
+        self.assertEqual(sub["operands"][0]["base_index"], 0x17)
+        self.assertEqual(sub["operands"][0]["subscript"]["index"], 0x25)
+        substr = decode_opm_instruction(bytes.fromhex("10bb0019601a2001200a2040"))
+        self.assertEqual(substr["mnemonic"], "CPYBOLAP")
+        self.assertEqual(substr["operands"][1]["kind"], "substring")
+        self.assertEqual(substr["operands"][1]["position"]["value"], 1)
+        self.assertEqual(substr["operands"][1]["length"]["value"], 10)
+        self.assertEqual(substr["operands"][2]["value"], 0x40)
+        cmpnvb = decode_opm_instruction(bytes.fromhex("1c464000002620000079"))
+        self.assertEqual(cmpnvb["mnemonic"], "CMPNVB")
+        self.assertEqual(cmpnvb["extender"]["condition"], "EQ")
+        self.assertEqual(cmpnvb["operands"][2]["index"], 0x79)
+        for encoding in ("999900010002", "324200012001", "1c468000002620000079"):
             with self.subTest(encoding=encoding):
                 with self.assertRaises(UnsupportedFormatError):
                     decode_opm_instruction(bytes.fromhex(encoding))
         with self.assertRaises(FormatError):
             decode_opm_instruction(bytes.fromhex("10420001"))
+        with self.assertRaises(FormatError):
+            decode_opm_instruction(bytes.fromhex("10424017"))
         with self.assertRaises(FormatError):
             decode_opm_instruction(bytes.fromhex("104200012001"), 1)
 
@@ -92,6 +113,37 @@ class OpmRecoveryTests(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(main(["opm-decode", str(RUN / "input" / filename), hex(offset)]), 0)
                 self.assertEqual(json.loads(output.getvalue())["mnemonic"], mnemonic)
+
+    def test_corpus_odt_and_full_disassembly(self):
+        cases = {
+            "02-QZRDPDSPCL.bin": (122, 879, 78, 550, 6, 4, 2),
+            "04-QZRDPEXTCL.bin": (118, 1254, 49, 352, 5, 0, 1),
+        }
+        for filename, (odt_count, oes_len, insn_count, byte_count, ext_calls, int_calls, exc_count) in cases.items():
+            path = RUN / "input" / filename
+            data = path.read_bytes()
+            with self.subTest(program=filename):
+                recovery = recover_program(data)
+                odt = recovery.parse_odt(data)
+                self.assertEqual(odt["entry_count"], odt_count)
+                self.assertEqual(odt["oes_bytes_covered"], oes_len)
+                self.assertEqual(odt["oes_bytes_uncovered"], 0)
+                disasm = recovery.disassemble(data)
+                self.assertEqual(disasm["instruction_count"], insn_count)
+                self.assertEqual(disasm["bytes_consumed"], byte_count)
+                self.assertEqual(disasm["bytes_total"], byte_count)
+                cf = disasm["control_flow_summary"]
+                self.assertTrue(cf["ends_with_end"])
+                self.assertEqual(cf["out_of_range_targets"], [])
+                self.assertEqual(cf["external_call_count"], ext_calls)
+                self.assertEqual(cf["internal_call_count"], int_calls)
+                self.assertEqual(len(cf["exception_descriptions"]), exc_count)
+                for cmd in ("opm-odt", "opm-disasm"):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(main([cmd, str(path)]), 0)
+                    parsed = json.loads(output.getvalue())
+                    self.assertTrue(isinstance(parsed, dict))
 
     def test_malformed_opm_inputs(self):
         original = (RUN / "input/02-QZRDPDSPCL.bin").read_bytes()

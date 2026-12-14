@@ -212,7 +212,7 @@ Current boundaries:
 - Global checksum verification, packed decompression, unobserved catalogue layouts, and trailing catalogue metadata remain unimplemented.
 - Non-CL recovery is verified on two items only. It does not materialize declared pages, recover every section, infer function boundaries, or prove that every code-range byte is an instruction.
 - OPM recovery requires the observed three-section layout and extracts three MATPG components. It does not recover every template component or prove support for other OPM variants.
-- TIMI decoding is limited to individual CPYNV and CPYBLA instructions with null, immediate, or simple ODT operands. Optional forms, compound operands, other opcodes, linear disassembly, ODT name/type resolution, branch-target recovery, ABI modeling, and decompilation remain unimplemented.
+- TIMI decoding covers 15 IBM `SC41-8226-02`-verified opcodes (`B`, `CALLI`, `CALLX`, `CMPBLAB`, `CMPNVB`, `CPYBLA`, `CPYBOLAP`, `CPYBWP`, `CPYNV`, `END`, `MODEXCPD`, `SETIEXIT`, `SETSPP`, `SETSPPD`, `SETSPPFP`), verified `0x4000` (`EQ`) compare-branch extenders, simple and compound operands (`subscript`, `substring`, `based`, `based_subscript`, `based_substring`), full ODV+OES parsing (`ablation/ibm_timi/odt.py`), linear stream disassembly (`opm-disasm`), and control-flow/exception target resolution. Additional unverified opcodes/extenders, symbolic PCO/SEPT call-target resolution, ABI modeling, and decompilation remain unimplemented.
 - The three PowerPC AS anchors are separate from the TIMI decoder and must not be confused with it.
 - QZRDPACK analysis is header-only. No payload, code region, or object boundary is inferred.
 - No IBM i execution, restore test, dynamic validation, or vulnerability verdict is implied.
@@ -236,8 +236,9 @@ Earlier references include the [SAVF format description](https://try-as400.pocne
 | `ablation/ibm_timi/savf.py` | Record checksums, logical streams, item inventory/extraction, and QZRDPACK headers |
 | `ablation/ibm_timi/catalogue.py` | Bounded legacy catalogue location, validation, and descriptor recovery |
 | `ablation/ibm_timi/program.py` | Object headers, layout dispatch, non-CL pointers, and bounded code extraction |
-| `ablation/ibm_timi/opm.py` | OPM sections/templates, MI component extraction, and individual CPYNV/CPYBLA decoding |
-| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `catalogue-info`, `program-info`, `program-extract`, `opm-decode`, and `qzrd-info` commands |
+| `ablation/ibm_timi/odt.py` | Full IBM Program Object Specification ODV+OES parser (all 8 object types) and OES byte-coverage tracking |
+| `ablation/ibm_timi/opm.py` | OPM sections/templates, MI component extraction, 15-opcode TIMI decoder with compound operands, and linear disassembly |
+| `ablation/ibm_timi/cli.py` | `savf-info`, `savf-extract`, `catalogue-info`, `program-info`, `program-extract`, `opm-decode`, `opm-odt`, `opm-disasm`, and `qzrd-info` commands |
 | `ablation/ibm_timi/io_utils.py` | Exclusive/no-follow output handling |
 | `ablation/ibm_timi/errors.py` | Format, unsupported-format, and safety exceptions |
 | `tests/test_ibm_timi.py` | SAVF/QZRDPACK synthetic, negative, CLI, and corpus-golden tests |

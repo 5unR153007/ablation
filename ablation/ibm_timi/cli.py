@@ -67,6 +67,24 @@ def _opm_decode(args):
     return 0
 
 
+def _opm_odt(args):
+    data = read_program_bytes(args.input)
+    recovery = recover_program(data, str(args.input))
+    if not hasattr(recovery, "parse_odt"):
+        raise UnsupportedFormatError("OPM ODT parsing requires an OPM program")
+    _print(recovery.parse_odt(data))
+    return 0
+
+
+def _opm_disasm(args):
+    data = read_program_bytes(args.input)
+    recovery = recover_program(data, str(args.input))
+    if not hasattr(recovery, "disassemble"):
+        raise UnsupportedFormatError("OPM disassembly requires an OPM program")
+    _print(recovery.disassemble(data))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_timi", description="Dependency-free IBM i TIMI and SAVF analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -78,6 +96,8 @@ def build_parser():
         ("program-info", _program_info, "input"),
         ("program-extract", _program_extract, "input output"),
         ("opm-decode", _opm_decode, "input offset"),
+        ("opm-odt", _opm_odt, "input"),
+        ("opm-disasm", _opm_disasm, "input"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
