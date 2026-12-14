@@ -827,7 +827,9 @@ def route_stem(
                 local_probe_doc = qwen4_doc
         if local_probe_doc is None:
             local_probe_doc = probe_local_qwen(clean_local_qwen_url)
-        if not local_probe_doc["available"]:
+        if not local_probe_doc["available"] and (
+            local_qwen_url == DEFAULT_LOCAL_QWEN_URL or ollama_url != DEFAULT_OLLAMA_URL
+        ):
             ollama_raw = _probe_json_endpoint(clean_ollama_url, "/api/tags", timeout_sec=0.6)
             if ollama_raw["available"]:
                 models = [

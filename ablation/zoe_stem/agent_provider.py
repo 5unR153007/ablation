@@ -447,11 +447,12 @@ class AgentProvider:
         context: Optional[Mapping[str, Any]] = None,
         stem_decision: Optional[Dict[str, Any]] = None,
     ) -> ProviderResult:
-        explicit_local = self.config.base_url or os.environ.get("ABLATION_LOCAL_URL") or os.environ.get("ZOE_QWEN4_URL")
+        explicit_override = self.config.base_url or os.environ.get("ABLATION_LOCAL_URL")
+        explicit_local = explicit_override or os.environ.get("ZOE_QWEN4_URL")
         qwen4_cand = _assert_loopback_url(os.environ.get("ZOE_QWEN4_URL", "http://127.0.0.1:8088"))
         qwen4_probe = (
             probe_local_qwen(qwen4_cand, timeout_sec=0.45)
-            if (self.config.probe_local and not self.config.base_url and not os.environ.get("ABLATION_LOCAL_URL"))
+            if (self.config.probe_local and not explicit_override)
             else {"available": False, "models": []}
         )
         if qwen4_probe.get("available"):
@@ -471,7 +472,7 @@ class AgentProvider:
             if not chosen_model:
                 models = llama_probe.get("models") or []
                 chosen_model = str(models[0]) if models else DEFAULT_LOCAL_QWEN_MODEL
-        else:
+        elif not explicit_override:
             ollama_url = _assert_loopback_url(DEFAULT_OLLAMA_URL)
             ollama_probe = _probe_json_endpoint(ollama_url, "/api/tags", timeout_sec=0.6)
             if ollama_probe.get("available"):
@@ -495,6 +496,17 @@ class AgentProvider:
                     fallback_reason=f"{reason} Fell back cleanly to Gear 1 ELIZA.",
                     stem_decision=stem_decision,
                 )
+        else:
+            reason = f"Local loopback LLM unavailable at {clean_url}."
+            if self.config.strict_local:
+                raise RuntimeError(reason)
+            return self._run_zoe_eliza(
+                prompt,
+                context=context,
+                fallback_applied=True,
+                fallback_reason=f"{reason} Fell back cleanly to Gear 1 ELIZA.",
+                stem_decision=stem_decision,
+            )
 
         messages = []
         if system.strip():

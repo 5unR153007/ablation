@@ -364,7 +364,7 @@ class TestAccessibilityAndEmblem:
         color_banner = render_terminal_emblem(accessible=False, no_color=False, env={}, is_tty=True)
         assert "\x1b[" in color_banner
         assert "\u2580" in color_banner or "\u2588" in color_banner
-        assert "Ablation" in strip_ansi(color_banner)
+        assert "ABL∀TION" in strip_ansi(color_banner)
         assert "Zoe (Stability & Security)" in strip_ansi(color_banner)
         assert "@" not in strip_ansi(color_banner)
 
