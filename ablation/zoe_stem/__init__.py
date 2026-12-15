@@ -223,3 +223,67 @@ if "__all__" in globals() and isinstance(__all__, list):
     ):
         if _v31_sym not in __all__:
             __all__.append(_v31_sym)
+
+from .zoe_app_bridge import (
+    DEFAULT_ZOE_APP_PORT,
+    ZOE_APP_BRIDGE_CONTRACT,
+    ensure_zoe_app_server,
+    locate_zoe_repo,
+    probe_zoe_application_stack,
+    read_partition_savings_summary,
+    resolve_zoe_app_url,
+    run_partitioned_re_with_zoe,
+)
+
+for _zoe_app_sym in (
+    "DEFAULT_ZOE_APP_PORT",
+    "ZOE_APP_BRIDGE_CONTRACT",
+    "ensure_zoe_app_server",
+    "locate_zoe_repo",
+    "probe_zoe_application_stack",
+    "read_partition_savings_summary",
+    "resolve_zoe_app_url",
+    "run_partitioned_re_with_zoe",
+):
+    if _zoe_app_sym not in __all__:
+        __all__.append(_zoe_app_sym)
+
+from .security_os_bridge import (
+    ALLOWED_GEM_OS_MODES,
+    ALLOWED_KEVLAR_MODES,
+    BYO_AGENT_CLIS,
+    SECURITY_OS_CONTRACT,
+    default_cerotto_db_path,
+    kevlar_inspect_payload,
+    launch_cerotto_workbench,
+    launch_gem_os,
+    locate_cerotto,
+    locate_kevlar,
+    locate_zoe_gem_os,
+    probe_security_os_stack,
+    read_uma_airlock_state,
+    record_cerotto_event,
+    verify_cerotto_case,
+    wrap_command_with_kevlar,
+)
+
+for _sec_os_sym in (
+    "ALLOWED_GEM_OS_MODES",
+    "ALLOWED_KEVLAR_MODES",
+    "BYO_AGENT_CLIS",
+    "SECURITY_OS_CONTRACT",
+    "default_cerotto_db_path",
+    "kevlar_inspect_payload",
+    "launch_cerotto_workbench",
+    "launch_gem_os",
+    "locate_cerotto",
+    "locate_kevlar",
+    "locate_zoe_gem_os",
+    "probe_security_os_stack",
+    "read_uma_airlock_state",
+    "record_cerotto_event",
+    "verify_cerotto_case",
+    "wrap_command_with_kevlar",
+):
+    if _sec_os_sym not in __all__:
+        __all__.append(_sec_os_sym)

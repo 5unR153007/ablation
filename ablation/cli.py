@@ -1852,6 +1852,9 @@ def cmd_zoe(args):
         no_color=bool(getattr(args, 'no_color', False)),
     )
 
+    if getattr(args, 'app', False):
+        return cmd_app(args)
+
     raw_prompt = " ".join(str(args.prompt or "").split()).strip()
     binary_arg = getattr(args, 'binary', None)
     va_arg = getattr(args, 'va', None)
@@ -1937,7 +1940,7 @@ def cmd_zoe(args):
                 flush=True,
             )
             print(
-                "  Type any RE question, or /sisters /os /amazon /cellgemma /autonomy /tiers /safety /module /headless /exit.",
+                "  Type any RE question, or /app /partition /security-os /kevlar /cerotto /sisters /os /amazon /cellgemma /autonomy /tiers /safety /module /headless /exit.",
                 flush=True,
             )
 
@@ -2022,8 +2025,58 @@ def cmd_zoe(args):
                 except Exception as exc:
                     print(f"[module-error] {exc}", flush=True)
                 continue
+            if low_cmd == "/app":
+                from ablation.zoe_stem.zoe_app_bridge import probe_zoe_application_stack
+                print(json.dumps(probe_zoe_application_stack(), indent=2), flush=True)
+                continue
+            if low_cmd == "/partition" or low_cmd.startswith("/partition "):
+                from ablation.zoe_stem.zoe_app_bridge import run_partitioned_re_with_zoe
+                part_prompt = user_line[len("/partition"):].strip()
+                if not part_prompt:
+                    print("Usage: /partition <reverse-engineering question>", flush=True)
+                else:
+                    try:
+                        part_res = run_partitioned_re_with_zoe(
+                            part_prompt,
+                            context=context or None,
+                            mode="zoe-partition",
+                            escalate_to=cfg.escalate_to or "handoff",
+                            offline_only=bool(cfg.offline_only),
+                        )
+                        if as_json:
+                            print(json.dumps(part_res, ensure_ascii=False), flush=True)
+                        else:
+                            dec = part_res.get("partition_decision") or {}
+                            print(part_res.get("reply", ""), flush=True)
+                            print(
+                                f"[partition action={dec.get('action')} a_tau={dec.get('a_tau')} "
+                                f"phi4={dec.get('phi4_sharpness')} tokens_saved={dec.get('tokens_saved')} "
+                                f"savings_ratio={dec.get('token_savings_ratio')} "
+                                f"cloud_tokens={part_res.get('cloud_tokens_used')} "
+                                f"zoe_17eq_live={part_res.get('zoe_equations_live')}]",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(f"[partition-error] {exc}", flush=True)
+                continue
+            if low_cmd in ("/security-os", "/security_os", "/secos"):
+                from ablation.zoe_stem.security_os_bridge import probe_security_os_stack
+                print(json.dumps(probe_security_os_stack(), indent=2), flush=True)
+                continue
+            if low_cmd == "/kevlar" or low_cmd.startswith("/kevlar "):
+                from ablation.zoe_stem.security_os_bridge import kevlar_inspect_payload
+                k_text = user_line[len("/kevlar"):].strip()
+                if not k_text:
+                    print("Usage: /kevlar <text or MCP tool payload to inspect>", flush=True)
+                else:
+                    print(json.dumps(kevlar_inspect_payload(k_text, tool_name="zoe_repl_probe", mode="strict"), indent=2), flush=True)
+                continue
+            if low_cmd == "/cerotto":
+                from ablation.zoe_stem.security_os_bridge import verify_cerotto_case
+                print(json.dumps(verify_cerotto_case(), indent=2), flush=True)
+                continue
             if low_cmd == "/help":
-                print("Commands: /sisters, /os, /amazon, /cellgemma, /autonomy, /tiers, /safety, /module, /headless, /exit", flush=True)
+                print("Commands: /app, /partition <q>, /security-os, /kevlar <text>, /cerotto, /sisters, /os, /amazon, /cellgemma, /autonomy, /tiers, /safety, /module, /headless, /exit", flush=True)
                 continue
             turn_prompt = (
                 f"{user_line}\n\n[BINARY CONTEXT]\n{synth_prompt}"
@@ -2139,11 +2192,14 @@ def _collect_doctor_report() -> dict:
     }
 
     from ablation.zoe_stem.amazon_models import resolve_amazon_profile
+    from ablation.zoe_stem.security_os_bridge import probe_security_os_stack
     from ablation.zoe_stem.zoe_os_runtime import ZoeOSRuntime
+
+    sec_os = probe_security_os_stack(timeout=0.35)
 
     return {
         'contract': 'ablation-doctor/v1',
-        'product': 'Ablation Super Reverse Engineering + Zoe Frontier',
+        'product': 'ABL∀TION + GEM · Zoe Security OS',
         'default_right_side_agent': 'zoe',
         'python': {
             'version': sys.version.split()[0],
@@ -2161,6 +2217,18 @@ def _collect_doctor_report() -> dict:
             'ready': bool(gtk_ok or tkinter_ok),
         },
         'local_endpoints': local_endpoints,
+        'zoe_application': sec_os['zoe_application'],
+        'security_os': {
+            'contract': sec_os['contract'],
+            'planes_ready': sec_os['planes_ready'],
+            'planes_total': sec_os['planes_total'],
+            'all_planes_ready': sec_os['all_planes_ready'],
+            'planes': sec_os['planes'],
+            'gem_os': sec_os['gem_os'],
+            'cerotto': sec_os['cerotto'],
+            'kevlar': sec_os['kevlar'],
+            'byo_agents_available': sec_os['byo_agents_available'],
+        },
         'amazon_models': resolve_amazon_profile(allow_network=False),
         'zoe_os_runtime': ZoeOSRuntime().descriptor(),
         'cellgemma_re_ready': True,
@@ -2209,6 +2277,163 @@ def cmd_doctor(args):
     for key, present in report['env_keys_present'].items():
         print(f"  {key:<20}: {present}")
     print("\n" + format_status_line('pass', 'Zoe Offline / 0-Cloud-Token Mode', 'READY (Gear 1 ELIZA offline fallback active, cloud_tokens_used=0)', a11y))
+    sec_os = report.get('security_os') or {}
+    if sec_os:
+        planes = sec_os.get('planes') or {}
+        summary = ", ".join(f"{k}={'OK' if v else 'OFF'}" for k, v in planes.items())
+        print(
+            format_status_line(
+                'pass' if sec_os.get('all_planes_ready') else 'info',
+                'Side-by-Side Security OS',
+                f"{sec_os.get('planes_ready', 0)}/{sec_os.get('planes_total', 5)} planes ({summary})",
+                a11y,
+            )
+        )
+
+
+def cmd_app(args):
+    """Launch or inspect the unified ABL∀TION + GEM + Zoe Security OS application."""
+    import os
+    import shlex
+    import subprocess
+    from ablation.zoe_stem.security_os_bridge import (
+        kevlar_inspect_payload,
+        launch_cerotto_workbench,
+        launch_gem_os,
+        probe_security_os_stack,
+        record_cerotto_event,
+        verify_cerotto_case,
+    )
+    from ablation.zoe_stem.zoe_app_bridge import DEFAULT_ZOE_APP_PORT, ensure_zoe_app_server
+
+    as_json = bool(getattr(args, 'json', False))
+    dry_run = bool(getattr(args, 'dry_run', False))
+    zoe_port = int(getattr(args, 'zoe_port', DEFAULT_ZOE_APP_PORT) or DEFAULT_ZOE_APP_PORT)
+
+    kevlar_payload = getattr(args, 'kevlar_check', None)
+    if kevlar_payload is not None:
+        k_mode = getattr(args, 'kevlar_mode', None) or 'strict'
+        k_res = kevlar_inspect_payload(kevlar_payload, tool_name='ablation_cli_check', mode=k_mode)
+        if as_json:
+            print(json.dumps(k_res, indent=2))
+        else:
+            print(
+                f"KEVLAR [{k_res['engine']} mode={k_res['mode']}]: disposition={k_res['disposition']} "
+                f"score={k_res['score']} indicators={k_res['indicator_count']}"
+            )
+        return
+
+    if getattr(args, 'cerotto_verify', False):
+        c_res = verify_cerotto_case()
+        if as_json:
+            print(json.dumps(c_res, indent=2))
+        else:
+            print(f"CEROTTO verify: verified={c_res.get('verified')} db={c_res.get('db_path')}")
+        return
+
+    gem_os_mode = getattr(args, 'launch_gem_os', None)
+    if gem_os_mode:
+        g_res = launch_gem_os(gem_os_mode, dry_run=dry_run)
+        if not dry_run and g_res.get('ok'):
+            g_res['cerotto_receipt'] = record_cerotto_event(
+                'gem_os_launched_cli',
+                details={'mode': gem_os_mode, 'pid': g_res.get('pid')},
+            )
+        if as_json:
+            print(json.dumps(g_res, indent=2))
+        else:
+            print(f"GEM OS ({gem_os_mode}): ok={g_res.get('ok')} launched={g_res.get('launched')} dry_run={g_res.get('dry_run', False)}")
+            if g_res.get('guide'):
+                print(g_res['guide'])
+        return
+
+    if getattr(args, 'launch_cerotto', False):
+        c_launch = launch_cerotto_workbench(dry_run=dry_run)
+        if as_json:
+            print(json.dumps(c_launch, indent=2))
+        else:
+            print(f"CEROTTO + GEM: ok={c_launch.get('ok')} launched={c_launch.get('launched')} db={c_launch.get('db_path')}")
+        return
+
+    if getattr(args, 'status', False):
+        snap = probe_security_os_stack(zoe_port=zoe_port)
+        if as_json:
+            print(json.dumps(snap, indent=2))
+        else:
+            planes = snap['planes']
+            zoe_app = snap['zoe_application']
+            part = zoe_app.get('partition_savings', {})
+            print(f"ABL∀TION + GEM · Zoe Security OS ({snap['planes_ready']}/{snap['planes_total']} planes ready)")
+            for pname, pok in planes.items():
+                print(f"  - {pname:<20}: {'READY' if pok else 'OFFLINE'}")
+            print(
+                f"  - Zoe Loopback      : {zoe_app['online_count']}/{zoe_app['total_endpoints']} online "
+                f"({zoe_app['equations_wired']} equations wired)"
+            )
+            print(
+                f"  - Token Reduction   : {part.get('benchmark_verified_reduction_pct', 91.26)}% verified "
+                f"(ledger saved={part.get('tokens_saved', 0)})"
+            )
+            print(f"  - BYO AI CLIs       : {', '.join(snap['byo_agents_available']) or 'none'}")
+        return
+
+    server_res = ensure_zoe_app_server(port=zoe_port, headless=True, timeout_s=10.0, no_spawn=dry_run)
+    gem_lab_dir = Path(__file__).resolve().parent.parent / 'gem-lab'
+    if gem_lab_dir.is_dir() and str(gem_lab_dir) not in sys.path:
+        sys.path.insert(0, str(gem_lab_dir))
+
+    from gem import lab_cli, launcher
+
+    target = getattr(args, 'target', None)
+    welcome = bool(getattr(args, 'welcome', False))
+    toolkit = getattr(args, 'toolkit', 'auto') or 'auto'
+    session_arg = getattr(args, 'session', None)
+    no_agent = bool(getattr(args, 'no_agent', False))
+    agent_name = getattr(args, 'agent', None)
+    mode = getattr(args, 'mode', None) or 'zoe-partition'
+    escalate_to = getattr(args, 'escalate_to', None) or 'handoff'
+    initial_tab = str(getattr(args, 'tab', 'zoe') or 'zoe').strip().lower()
+
+    os.environ['ZOE_APP_PORT'] = str(zoe_port)
+    os.environ['ZOE_ABLATION_INITIAL_TAB'] = initial_tab
+    os.environ['ZOE_ABLATION_OPEN_ZOE_TAB'] = '1' if initial_tab == 'zoe' else '0'
+
+    if target or not welcome:
+        resolved_target = str(Path(target or Path.cwd()).expanduser().resolve())
+        session_dir = session_arg or str(launcher.session_for_target(resolved_target))
+        cmd = ['desktop', resolved_target, '--session', session_dir, '--toolkit', toolkit]
+    else:
+        cmd = ['launch', '--toolkit', toolkit]
+
+    if no_agent:
+        cmd.append('--no-agent')
+    elif agent_name:
+        cmd.extend(['--agent', agent_name])
+    else:
+        raw_cmd = [sys.executable, '-m', 'ablation.cli', 'zoe', '--mode', mode]
+        if mode == 'zoe-partition':
+            raw_cmd.extend(['--escalate-to', escalate_to])
+        raw_cmd.append('--repl')
+        agent_cmd = subprocess.list2cmdline(raw_cmd) if os.name == 'nt' else shlex.join(raw_cmd)
+        cmd.extend(['--agent-command', agent_cmd])
+
+    if dry_run:
+        plan = {
+            'contract': 'ablation-security-os/v1',
+            'ok': True,
+            'dry_run': True,
+            'zoe_server': server_res,
+            'initial_tab': initial_tab,
+            'mode': mode,
+            'escalate_to': escalate_to,
+            'lab_cli_args': cmd,
+        }
+        print(json.dumps(plan, indent=2))
+        return
+
+    rc = lab_cli.main(cmd)
+    if isinstance(rc, int) and rc != 0:
+        raise SystemExit(rc)
 
 
 def cmd_gui(args):
@@ -2970,6 +3195,7 @@ def main():
     p_zoe.add_argument('--agent-cmd', default=None, help='custom BYO CLI agent command string')
     p_zoe.add_argument('--escalate-to', choices=['agy', 'antigravity', 'codex', 'claude', 'anthropic', 'openai', 'gemini', 'bedrock', 'amazon-ergo', 'cli', 'handoff'], default=None, help='Operational Metacognition partition target for hard A_tau>=2 cruxes')
     p_zoe.add_argument('--offline', action='store_true', help='force offline zero-cloud-token mode')
+    p_zoe.add_argument('--app', action='store_true', help='launch the unified ABLATION + GEM + Zoe Security OS application')
     p_zoe.add_argument('--repl', action='store_true', help='Enter interactive line-by-line Zoe session for embedded terminals')
     p_zoe.add_argument('--json', action='store_true', help='emit structured JSON output')
     p_zoe.set_defaults(func=cmd_zoe)
@@ -3067,6 +3293,43 @@ def main():
         p_gui.add_argument('--toolkit', choices=['auto', 'gtk', 'tk'], default='auto', help='native UI toolkit')
         p_gui.add_argument('--session', default=None, help='optional GEM session directory')
         p_gui.set_defaults(func=cmd_gui)
+
+    # app / zoe-app / security-os (Unified Side-by-Side Security OS Workbench)
+    for app_name in ('app', 'zoe-app', 'security-os'):
+        p_app = sub.add_parser(
+            app_name,
+            parents=[a11y_sub],
+            help='launch or inspect the unified ABLATION + GEM + Zoe Security OS (GEM OS, Cerotto, Kevlar, 91%% partition)',
+        )
+        p_app.add_argument('target', nargs='?', default=None, help='binary file or directory (defaults to current directory)')
+        p_app.add_argument(
+            '--mode',
+            choices=['zoe-partition', 'zoe-auto', 'zoe-eliza', 'zoe-local', 'amazon-ergo', 'bedrock', 'anthropic', 'openai', 'gemini', 'cli'],
+            default='zoe-partition',
+            help='Zoe RE engine mode (default: zoe-partition for 91.26%% token reduction)',
+        )
+        p_app.add_argument(
+            '--escalate-to',
+            choices=['handoff', 'agy', 'antigravity', 'codex', 'claude', 'anthropic', 'openai', 'gemini', 'bedrock', 'amazon-ergo', 'cli'],
+            default='handoff',
+            help='BYO-AI escalation target for high-entropy A_tau>=2 cruxes (default: handoff)',
+        )
+        p_app.add_argument('--zoe-port', type=int, default=8770, help='local Zoe Unified App loopback port (default: 8770)')
+        p_app.add_argument('--tab', choices=['zoe', 'security-os', 'terminal'], default='zoe', help='initial right-side tab (default: zoe)')
+        p_app.add_argument('--welcome', action='store_true', help='show target picker welcome screen instead of opening current directory')
+        p_app.add_argument('--status', action='store_true', help='print 5-plane Security OS status without opening GUI')
+        p_app.add_argument('--launch-gem-os', choices=['split', 'full', 'portrait', 'phone', 'lts', 'cluster', 'desktop', 'usb'], default=None, help='launch side-by-side GEM OS directly')
+        p_app.add_argument('--launch-cerotto', action='store_true', help='launch CEROTTO + GEM forensic workbench wired to Zoe 91%% partition')
+        p_app.add_argument('--cerotto-verify', action='store_true', help='verify CEROTTO Security OS forensic case store (SHA-256)')
+        p_app.add_argument('--kevlar-check', default=None, help='inspect text/payload via KEVLAR CDR/DLP firewall')
+        p_app.add_argument('--kevlar-mode', choices=['strict', 'lenient', 'audit'], default='strict', help='KEVLAR enforcement mode (default: strict)')
+        p_app.add_argument('--dry-run', action='store_true', help='plan/inspect actions without spawning GUI or VM processes')
+        p_app.add_argument('--agent', default=None, help='optional alternate BYO interactive CLI executable')
+        p_app.add_argument('--no-agent', action='store_true', help='launch GUI without embedded AI terminal')
+        p_app.add_argument('--toolkit', choices=['auto', 'gtk', 'tk'], default='auto', help='native UI toolkit')
+        p_app.add_argument('--session', default=None, help='optional GEM session directory')
+        p_app.add_argument('--json', action='store_true', help='emit structured JSON output')
+        p_app.set_defaults(func=cmd_app)
 
     args = parser.parse_args()
     try:

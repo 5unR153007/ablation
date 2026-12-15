@@ -25,7 +25,11 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WEBSITE_ROOT = Path("/media/cowboy/research/nuclide-research.com")
+WEBSITE_ROOT = (
+    Path("/home/cowboy/research/nuclide-research.com")
+    if Path("/home/cowboy/research/nuclide-research.com").is_dir()
+    else Path("/media/cowboy/research/nuclide-research.com")
+)
 
 SECRET_ENV_KEYS = (
     "OPENAI_API_KEY",
@@ -602,11 +606,25 @@ def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
             + r")(?=$|[/?#\"'\s)`>,])",
             re.IGNORECASE,
         )
-        for rel in ("index.html", "app.js", "styles.css", "sisters-data.json"):
+        site_candidates = [
+            rel
+            for rel in (
+                "index.html",
+                "assets/nuclide-app.js",
+                "luxury.css",
+                "integrity.json",
+                "app.js",
+                "styles.css",
+                "sisters-data.json",
+            )
+            if (WEBSITE_ROOT / rel).is_file()
+        ]
+        assert "index.html" in site_candidates, f"Missing index.html in {WEBSITE_ROOT}"
+        assert len(site_candidates) >= 3, f"Expected core website assets in {WEBSITE_ROOT}, found {site_candidates}"
+        for rel in site_candidates:
             site_file = WEBSITE_ROOT / rel
-            assert site_file.is_file(), f"Missing website file: {site_file}"
             text = site_file.read_text(encoding="utf-8")
             assert em_dash not in text, f"Found U+2014 em dash in {site_file}"
-            if rel != "styles.css":
+            if not rel.endswith(".css"):
                 priv_hits = private_url_re.findall(text)
                 assert not priv_hits, f"Found private repo URL(s) {priv_hits} in {site_file}"

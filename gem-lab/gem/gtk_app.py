@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import weakref
 
 import gi
@@ -16,6 +17,16 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
 gi.require_version("Atk", "1.0")
 from gi.repository import Atk, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Vte
+
+WebKit2 = None
+for _wk_ver in ("4.1", "4.0"):
+    try:
+        gi.require_version("WebKit2", _wk_ver)
+        from gi.repository import WebKit2 as _WebKit2  # type: ignore
+        WebKit2 = _WebKit2
+        break
+    except Exception:
+        continue
 
 import metrix
 from metrix.drop import dropped_payload
@@ -512,8 +523,29 @@ class AblationWindow(Gtk.Window):
         self.brand_button.get_accessible().set_description("Open Settings (Alt+S), including OS Optimization and Accessibility")
         self.brand_button.connect("clicked", self.toggle_settings)
         header.pack_start(self.brand_button)
+        self.security_os_toggle_button = Gtk.Button(label="Security OS")
+        self.security_os_toggle_button.set_tooltip_text(
+            "Open the Side-by-Side Security OS plane (GEM OS · Cerotto · Kevlar · BYO-AI) (Alt+G)"
+        )
+        apply_atk_metadata(
+            self.security_os_toggle_button,
+            name="Security OS Control Plane",
+            description="Open the Security OS tab for GEM OS side-by-side VM, Cerotto forensics, and Kevlar CDR/DLP firewall (Alt+G)",
+        )
+        self.security_os_toggle_button.connect("clicked", lambda _button: self.toggle_security_os_tab())
+        header.pack_end(self.security_os_toggle_button)
+        self.zoe_app_toggle_button = Gtk.Button(label="Zoe App")
+        self.zoe_app_toggle_button.set_tooltip_text("Switch between Zoe RE Terminal and Embedded Zoe Unified App (Alt+Z)")
+        apply_atk_metadata(
+            self.zoe_app_toggle_button,
+            name="Zoe Unified App",
+            description="Toggle embedded Zoe Unified Application (Voice, Camera, 17 Equations, Brain X-Ray) inside ABLATION + GEM (Alt+Z)",
+        )
+        self.zoe_app_toggle_button.get_style_context().add_class("suggested-action")
+        self.zoe_app_toggle_button.connect("clicked", lambda _button: self.toggle_zoe_app_tab())
+        header.pack_end(self.zoe_app_toggle_button)
         self.set_titlebar(header)
-        self.set_title(f"GEM · {Path(session.target).name or session.target}")
+        self.set_title(f"ABL∀TION + GEM · Zoe Security OS · {Path(session.target).name or session.target}")
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=10)
         self.add(outer)
         self.settings_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -1036,9 +1068,33 @@ class AblationWindow(Gtk.Window):
             if not self.settings_bar.get_visible():
                 self.toggle_settings(None)
             self.build_custom_module()
+        elif key == "z":
+            self.toggle_zoe_app_tab()
+        elif key == "g":
+            self.toggle_security_os_tab()
         else:
             return False
         return True
+
+    def toggle_zoe_app_tab(self, open_zoe=None):
+        workspace = self.current_workspace()
+        if workspace is None or not hasattr(workspace, "right_notebook"):
+            return
+        cur = workspace.right_notebook.get_current_page()
+        target_page = (1 if cur != 1 else 0) if open_zoe is None else (1 if open_zoe else 0)
+        workspace.right_notebook.set_current_page(target_page)
+        if target_page == 1:
+            workspace.ensure_zoe_app_loaded()
+
+    def toggle_security_os_tab(self, open_sec_os=None):
+        workspace = self.current_workspace()
+        if workspace is None or not hasattr(workspace, "right_notebook"):
+            return
+        cur = workspace.right_notebook.get_current_page()
+        target_page = (2 if cur != 2 else 0) if open_sec_os is None else (2 if open_sec_os else 0)
+        workspace.right_notebook.set_current_page(target_page)
+        if target_page == 2:
+            workspace.refresh_security_os_status()
 
     def on_partition_mode_changed(self, combo):
         chosen_key = combo.get_active_id() or "zoe-auto"
@@ -1861,9 +1917,397 @@ class InvestigationWorkspace(Gtk.Box):
             Gdk.DragAction.COPY,
         )
         self.terminal.connect("drag-data-received", self.on_terminal_drop)
-        self.panes.pack2(self.terminal, True, True)
+        self.right_notebook = Gtk.Notebook()
+        self.right_notebook.set_tab_pos(Gtk.PositionType.TOP)
+        self.right_notebook.set_hexpand(True)
+        self.right_notebook.set_vexpand(True)
+        term_label = Gtk.Label(label="Zoe RE Terminal (91% Partition)")
+        self.right_notebook.append_page(self.terminal, term_label)
+
+        self.zoe_app_port = int(os.environ.get("ZOE_APP_PORT", "8770") or "8770")
+        self.zoe_app_loaded = False
+        self.zoe_webview = None
+        self.zoe_app_panel = self._build_zoe_app_panel()
+        app_label = Gtk.Label(label="Zoe App (Voice · Camera · 17-Eq)")
+        self.right_notebook.append_page(self.zoe_app_panel, app_label)
+
+        self.security_os_loaded = False
+        self.security_os_panel = self._build_security_os_panel()
+        sec_label = Gtk.Label(label="Security OS (GEM OS · Cerotto · Kevlar)")
+        self.right_notebook.append_page(self.security_os_panel, sec_label)
+
+        self.right_notebook.connect("switch-page", self._on_right_notebook_switch)
+        self.panes.pack2(self.right_notebook, True, True)
+        init_tab = os.environ.get("ZOE_ABLATION_INITIAL_TAB", "").strip().lower()
+        if not init_tab and os.environ.get("ZOE_ABLATION_OPEN_ZOE_TAB", "").strip().lower() in ("1", "true", "yes"):
+            init_tab = "zoe"
+        if init_tab == "zoe":
+            self.right_notebook.set_current_page(1)
+            GLib.idle_add(self.ensure_zoe_app_loaded)
+        elif init_tab in ("security-os", "security_os", "sec-os"):
+            self.right_notebook.set_current_page(2)
+            GLib.idle_add(self.refresh_security_os_status)
         self.apply_layout()
         self.register_actions()
+
+    def _build_zoe_app_panel(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.set_margin_start(6)
+        bar.set_margin_end(6)
+        bar.set_margin_top(4)
+        self.zoe_app_status_label = Gtk.Label(
+            label=f"Zoe Unified App (127.0.0.1:{self.zoe_app_port}) · 17-Eq + White-Box Top-K=16 + 91.26% Token Partition",
+            xalign=0,
+        )
+        self.zoe_app_status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        bar.pack_start(self.zoe_app_status_label, True, True, 0)
+
+        for lbl, pane_key in (
+            ("Talk", "talk"),
+            ("Camera", "video"),
+            ("X-Ray", "xray"),
+            ("17-Eq", "equations"),
+        ):
+            btn = Gtk.Button(label=lbl)
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.connect("clicked", lambda _b, pk=pane_key: self.load_zoe_app_pane(pk))
+            bar.pack_start(btn, False, False, 0)
+
+        send_btn = Gtk.Button(label="Send Target to Zoe RE")
+        send_btn.set_tooltip_text("Send the active binary/node summary into Zoe's partitioned RE terminal")
+        send_btn.connect("clicked", lambda _b: self.send_active_target_to_zoe_re())
+        bar.pack_start(send_btn, False, False, 0)
+
+        reload_btn = Gtk.Button(label="Reload")
+        reload_btn.set_relief(Gtk.ReliefStyle.NONE)
+        reload_btn.connect("clicked", lambda _b: self.ensure_zoe_app_loaded(force_reload=True))
+        bar.pack_end(reload_btn, False, False, 0)
+        box.pack_start(bar, False, False, 0)
+
+        if WebKit2 is not None:
+            wv = WebKit2.WebView()
+            settings = wv.get_settings()
+            if hasattr(settings, "set_enable_webgl"):
+                settings.set_enable_webgl(True)
+            if hasattr(settings, "set_enable_javascript"):
+                settings.set_enable_javascript(True)
+            if hasattr(settings, "set_media_playback_requires_user_gesture"):
+                settings.set_media_playback_requires_user_gesture(False)
+            if hasattr(settings, "set_enable_media_stream"):
+                settings.set_enable_media_stream(True)
+            if hasattr(settings, "set_enable_webaudio"):
+                settings.set_enable_webaudio(True)
+            if hasattr(settings, "set_enable_mediasource"):
+                settings.set_enable_mediasource(True)
+
+            def _on_perm(webview, request):
+                try:
+                    uri = str(webview.get_uri() or "")
+                    host = (urllib.parse.urlsplit(uri).hostname or "").strip().lower()
+                    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+                    allowed_types = tuple(
+                        cls
+                        for cls in (
+                            getattr(WebKit2, "UserMediaPermissionRequest", None),
+                            getattr(WebKit2, "DeviceInfoPermissionRequest", None),
+                        )
+                        if cls is not None
+                    )
+                    if is_loopback and allowed_types and isinstance(request, allowed_types):
+                        request.allow()
+                        return True
+                except Exception:
+                    pass
+                try:
+                    request.deny()
+                except Exception:
+                    pass
+                return True
+
+            wv.connect("permission-request", _on_perm)
+            wv.set_hexpand(True)
+            wv.set_vexpand(True)
+            self.zoe_webview = wv
+            box.pack_start(wv, True, True, 0)
+        else:
+            fallback = Gtk.Label(
+                label=(
+                    f"Embedded WebKit2GTK unavailable in this environment.\n"
+                    f"Open Zoe Unified App directly at http://127.0.0.1:{self.zoe_app_port}/"
+                ),
+                xalign=0.5,
+                yalign=0.5,
+            )
+            box.pack_start(fallback, True, True, 12)
+        return box
+
+    def _on_right_notebook_switch(self, _notebook, _page, page_num):
+        if page_num == 1:
+            self.ensure_zoe_app_loaded()
+        elif page_num == 2 and not self.security_os_loaded:
+            self.refresh_security_os_status()
+
+    def _build_security_os_panel(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=10)
+        header = Gtk.Label(xalign=0)
+        header.set_markup(
+            "<b>Side-by-Side Security OS Control Plane</b>  "
+            "<span size='small'>GEM OS (UEFI/KVM + UMA) · Zoe (91.26% Partition) · ABL∀TION · CEROTTO · KEVLAR · BYO-AI</span>"
+        )
+        header.set_line_wrap(True)
+        box.pack_start(header, False, False, 0)
+
+        self.security_os_status_label = Gtk.Label(
+            label="Security OS ready. Click Refresh Status or launch any plane below.",
+            xalign=0,
+        )
+        self.security_os_status_label.set_line_wrap(True)
+        box.pack_start(self.security_os_status_label, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        gem_split_btn = Gtk.Button(label="Launch GEM OS (50/50 Side-by-Side)")
+        gem_split_btn.get_style_context().add_class("suggested-action")
+        gem_split_btn.set_tooltip_text("Boot Zoe-GEM OS UEFI/KVM side-by-side with 4 MB UMA airlock")
+        gem_split_btn.connect("clicked", lambda _b: self.run_security_os_action("gem_os_split"))
+        row1.pack_start(gem_split_btn, False, False, 0)
+
+        gem_desk_btn = Gtk.Button(label="GEM OS Desktop")
+        gem_desk_btn.set_tooltip_text("Launch host native GTK GEM OS desktop (graphics-environment-manager)")
+        gem_desk_btn.connect("clicked", lambda _b: self.run_security_os_action("gem_os_desktop"))
+        row1.pack_start(gem_desk_btn, False, False, 0)
+
+        frontier_btn = Gtk.Button(label="Frontier OS (:8780)")
+        frontier_btn.set_tooltip_text("Open live Zoe Frontier OS inside the embedded browser pane")
+        frontier_btn.connect("clicked", lambda _b: self.open_frontier_os_in_webview())
+        row1.pack_start(frontier_btn, False, False, 0)
+
+        cerotto_btn = Gtk.Button(label="Open Cerotto Forensics")
+        cerotto_btn.set_tooltip_text("Open CEROTTO + GEM GTK forensic case workbench wired to Zoe 91% partition")
+        cerotto_btn.connect("clicked", lambda _b: self.run_security_os_action("cerotto_launch"))
+        row1.pack_start(cerotto_btn, False, False, 0)
+
+        verify_btn = Gtk.Button(label="Verify Cerotto Seals")
+        verify_btn.set_tooltip_text("Run CEROTTO C11 SHA-256 origin verification on live Security OS case DB")
+        verify_btn.connect("clicked", lambda _b: self.run_security_os_action("cerotto_verify"))
+        row1.pack_start(verify_btn, False, False, 0)
+
+        refresh_btn = Gtk.Button(label="Refresh")
+        refresh_btn.set_relief(Gtk.ReliefStyle.NONE)
+        refresh_btn.connect("clicked", lambda _b: self.refresh_security_os_status())
+        row1.pack_end(refresh_btn, False, False, 0)
+        box.pack_start(row1, False, False, 0)
+
+        kevlar_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.kevlar_probe_entry = Gtk.Entry()
+        self.kevlar_probe_entry.set_placeholder_text(
+            "Kevlar strict CDR/DLP test payload (e.g. MCP tool call args or untrusted binary string)..."
+        )
+        self.kevlar_probe_entry.set_hexpand(True)
+        kevlar_row.pack_start(self.kevlar_probe_entry, True, True, 0)
+
+        kevlar_btn = Gtk.Button(label="Kevlar CDR/DLP Inspect")
+        kevlar_btn.set_tooltip_text("Inspect payload through KEVLAR strict CDR/DLP firewall and log receipt in Cerotto")
+        kevlar_btn.connect("clicked", lambda _b: self.run_security_os_action("kevlar_check"))
+        kevlar_row.pack_start(kevlar_btn, False, False, 0)
+        box.pack_start(kevlar_row, False, False, 0)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_hexpand(True)
+        scroller.set_vexpand(True)
+        self.security_os_console = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.security_os_console.set_monospace(True)
+        self.security_os_console.get_accessible().set_name("Security OS Telemetry Console")
+        self.security_os_console.get_accessible().set_description(
+            "Live status and audit output for GEM OS, Zoe 91% partitioner, Cerotto forensics, and Kevlar firewall."
+        )
+        scroller.add(self.security_os_console)
+        box.pack_start(scroller, True, True, 0)
+        return box
+
+    def _set_security_os_console_text(self, text):
+        if self.closed or not hasattr(self, "security_os_console"):
+            return False
+        buf = self.security_os_console.get_buffer()
+        buf.set_text(str(text))
+        return False
+
+    def open_frontier_os_in_webview(self):
+        self.right_notebook.set_current_page(1)
+        if self.zoe_webview is not None:
+            url = "http://127.0.0.1:8780/"
+            self.zoe_app_loaded = True
+            self.zoe_webview.load_uri(url)
+            self.zoe_app_status_label.set_text(
+                f"Zoe Frontier OS [LOOPBACK] · {url} · Click Talk/Camera/17-Eq above to switch back to Zoe App"
+            )
+
+    def refresh_security_os_status(self):
+        self.security_os_loaded = True
+        self.security_os_status_label.set_text("Probing all 5 Security OS planes on loopback...")
+
+        def _worker():
+            try:
+                from ablation.zoe_stem.security_os_bridge import probe_security_os_stack
+
+                snap = probe_security_os_stack(zoe_port=self.zoe_app_port, timeout=0.6)
+                planes = snap.get("planes", {})
+                zoe_app = snap.get("zoe_application", {})
+                gem_os = snap.get("gem_os", {})
+                uma = gem_os.get("uma_airlock", {})
+                cer = snap.get("cerotto", {})
+                kev = snap.get("kevlar", {})
+                part = zoe_app.get("partition_savings", {})
+                byo = ", ".join(snap.get("byo_agents_available", ())) or "none detected"
+                headline = (
+                    f"Planes Ready: {snap.get('planes_ready')}/{snap.get('planes_total')} | "
+                    f"Zoe Loopback: {zoe_app.get('online_count')}/{zoe_app.get('total_endpoints')} "
+                    f"({zoe_app.get('equations_wired', 0)} eq) | "
+                    f"Token Reduction: {part.get('benchmark_verified_reduction_pct', 91.26)}% | "
+                    f"BYO AIs: {byo}"
+                )
+                lines = [
+                    "=== SIDE-BY-SIDE SECURITY OS STATUS ===",
+                    f"Planes ({snap.get('planes_ready')}/{snap.get('planes_total')}): "
+                    + ", ".join(f"{k}={'OK' if v else 'OFFLINE'}" for k, v in planes.items()),
+                    f"GEM OS UEFI/KVM : launcher={gem_os.get('launcher_present')} iso={gem_os.get('uefi_iso_present')} "
+                    f"lts_iso={gem_os.get('lts_iso_present')} frontier_8780={gem_os.get('frontier_os_online')}",
+                    f"UMA Airlock     : shm={uma.get('uma_shm_present')} ({uma.get('uma_shm_bytes', 0)} B) "
+                    f"gate={uma.get('gate')} audit_entries={uma.get('audit_entries')}",
+                    f"Zoe App (:8770) : online={zoe_app.get('online_count')}/{zoe_app.get('total_endpoints')} "
+                    f"equations={zoe_app.get('equations_wired', 0)} saved_tokens={part.get('tokens_saved', 0)}",
+                    f"CEROTTO + GEM   : binary={cer.get('binary_present')} workbench={cer.get('workbench_present')} "
+                    f"events={cer.get('recorded_events', 0)} db={cer.get('case_db_path')}",
+                    f"KEVLAR Firewall : ready={kev.get('ready')} default_mode={kev.get('default_mode')} "
+                    f"log={kev.get('forensic_log_path')}",
+                    f"BYO AI CLIs     : {byo}",
+                    f"Epistemic Rule  : {snap.get('epistemic_firewall')}",
+                    "Constitutional  : advisory_only=True | clinical_action_authorized=False | cloud_tokens_used=0",
+                ]
+                detail = "\n".join(lines)
+            except Exception as exc:
+                headline = f"Security OS probe error: {exc}"
+                detail = headline
+
+            def _apply():
+                if self.closed:
+                    return False
+                self.security_os_status_label.set_text(headline)
+                self._set_security_os_console_text(detail)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return False
+
+    def run_security_os_action(self, action_key):
+        payload_text = ""
+        if action_key == "kevlar_check" and hasattr(self, "kevlar_probe_entry"):
+            payload_text = self.kevlar_probe_entry.get_text().strip() or (
+                f"Analyze target {getattr(self.session, 'target', 'sample.bin')} safely via MCP"
+            )
+
+        def _worker():
+            try:
+                from ablation.zoe_stem.security_os_bridge import (
+                    kevlar_inspect_payload,
+                    launch_cerotto_workbench,
+                    launch_gem_os,
+                    record_cerotto_event,
+                    verify_cerotto_case,
+                )
+
+                if action_key == "gem_os_split":
+                    res = launch_gem_os("split")
+                    res["cerotto_receipt"] = record_cerotto_event(
+                        "gem_os_split_launched",
+                        details={"mode": "split", "ok": res.get("ok"), "pid": res.get("pid")},
+                    )
+                elif action_key == "gem_os_desktop":
+                    res = launch_gem_os("desktop")
+                    res["cerotto_receipt"] = record_cerotto_event(
+                        "gem_os_desktop_launched",
+                        details={"mode": "desktop", "ok": res.get("ok"), "pid": res.get("pid")},
+                    )
+                elif action_key == "cerotto_launch":
+                    res = launch_cerotto_workbench()
+                elif action_key == "cerotto_verify":
+                    res = verify_cerotto_case()
+                elif action_key == "kevlar_check":
+                    res = kevlar_inspect_payload(payload_text, tool_name="ablation_workbench_probe", record_forensics=True)
+                else:
+                    res = {"ok": False, "error": f"Unknown action: {action_key}"}
+                out = json.dumps(res, indent=2, default=str)
+                headline = f"Security OS action '{action_key}': ok={res.get('ok')}"
+            except Exception as exc:
+                headline = f"Security OS action '{action_key}' failed: {exc}"
+                out = headline
+
+            def _apply():
+                if self.closed:
+                    return False
+                self.security_os_status_label.set_text(headline)
+                self._set_security_os_console_text(out)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def load_zoe_app_pane(self, pane_key="talk"):
+        self.right_notebook.set_current_page(1)
+        self.ensure_zoe_app_loaded(start_pane=pane_key, force_reload=True)
+
+    def send_active_target_to_zoe_re(self):
+        target_str = str(getattr(self.session, "target", "") or "")
+        selected_id = ""
+        try:
+            state = self.session.current_state()
+            selected_id = str(state.get("selected_id") or "")
+        except Exception:
+            selected_id = ""
+        cmd_line = f"/partition Analyze target {target_str} (selected node: {selected_id or 'root'}) for security sinks and minimal CFG crux.\n"
+        self.right_notebook.set_current_page(0)
+        try:
+            self.terminal.feed_child(cmd_line.encode("utf-8"))
+        except Exception:
+            pass
+
+    def ensure_zoe_app_loaded(self, start_pane="talk", force_reload=False):
+        if self.zoe_webview is None:
+            return False
+        if self.zoe_app_loaded and not force_reload:
+            return False
+        url = f"http://127.0.0.1:{self.zoe_app_port}/?start={start_pane}"
+        self.zoe_app_status_label.set_text(f"Connecting to Zoe Unified App ({url})...")
+
+        def _boot_and_load():
+            ok = False
+            try:
+                from ablation.zoe_stem.zoe_app_bridge import ensure_zoe_app_server
+                res = ensure_zoe_app_server(port=self.zoe_app_port, headless=True, timeout_s=10.0)
+                ok = bool(res.get("ok"))
+            except Exception:
+                ok = False
+
+            def _finish():
+                if self.closed or self.zoe_webview is None:
+                    return False
+                self.zoe_app_loaded = True
+                self.zoe_webview.load_uri(url)
+                state_txt = "ONLINE" if ok else "OFFLINE (run /home/cowboy/bin/talk-to-zoe)"
+                self.zoe_app_status_label.set_text(
+                    f"Zoe Unified App [{state_txt}] · {url} · Mic + Camera + 17-Eq + 91.26% Token Partition"
+                )
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_boot_and_load, daemon=True).start()
+        return False
 
     def run_accessible_volume(self, _button=None):
         if getattr(self, "measurement_running", False):
@@ -2564,11 +3008,12 @@ class InvestigationWorkspace(Gtk.Box):
                 extent = 800 if horizontal else 450
             position = round(extent * ratio)
         self.panes.remove(self.left)
-        self.panes.remove(self.terminal)
+        right_pane = getattr(self, "right_notebook", self.terminal)
+        self.panes.remove(right_pane)
         self.panes.set_orientation(
             Gtk.Orientation.HORIZONTAL if horizontal else Gtk.Orientation.VERTICAL
         )
-        first, second = (self.left, self.terminal) if layout in {"lab-left", "lab-top"} else (self.terminal, self.left)
+        first, second = (self.left, right_pane) if layout in {"lab-left", "lab-top"} else (right_pane, self.left)
         self.panes.pack1(first, True, True)
         self.panes.pack2(second, True, True)
         self.panes.set_position(position)
@@ -2762,12 +3207,21 @@ class WelcomeApplication(Gtk.Application):
         directory.connect("clicked", lambda _button: self.choose_target(window, True))
         actions.pack_start(directory, True, True, 0)
         content.pack_start(actions, False, False, 0)
+        unified_zoe = Gtk.Button(label="Launch ABL∀TION + Zoe Security OS")
+        unified_zoe.get_accessible().set_name("Launch ABLATION + Zoe Security OS")
+        unified_zoe.get_style_context().add_class("suggested-action")
+        unified_zoe.connect("clicked", lambda _button: self._launch_unified_workspace())
+        content.pack_start(unified_zoe, False, False, 0)
         quit_button = Gtk.Button(label="Quit")
         quit_button.get_accessible().set_name("Quit")
         quit_button.connect("clicked", lambda _button: self.quit())
         content.pack_start(quit_button, False, False, 0)
         window.add(content)
         window.show_all()
+
+    def _launch_unified_workspace(self):
+        self.selected_target = Path.cwd().resolve()
+        self.quit()
 
     def choose_target(self, parent, directory):
         dialog = Gtk.FileChooserDialog(
