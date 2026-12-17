@@ -41,7 +41,7 @@
 | [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM · DLT/PLT · Unwind |
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Pseudo-C |
-| [**x86**](docs/reference-modules/x86.md) | x86-32 · x86-64 |
+| [**x86**](docs/reference-modules/x86.md) | x86-16 (FlexOS .286) · x86-32 (ELF, PE32, SVR3 COFF 0x0154) · x86-64 |
 | [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) · [Bitstreams](docs/reference-modules/xilinx-bitfile.md) · [AXI / DTBO UIO](docs/reference-modules/xilinx-axi-bd.md) |
 
 **Automotive ECUs**
@@ -184,12 +184,14 @@
 | [**Erlang/MicroPython**](docs/reference-modules/beam.md) | [1](ablation/analyzers/beam_context.py)&nbsp;[2](modules/mpy_lifter.py) | Lifts BEAM bytecode and flags dynamic operations |
 | [**Go Binaries**](docs/workflows/go-binaries.md) | [1](ablation/analyzers/go_pclntab.py)&nbsp;[2](modules/go_binary_re.py) | Recovers Go names, handlers, and message framing |
 | [**HarmonyOS Apps**](docs/reference-modules/harmonyos.md) | [1](ablation/analyzers/abc_parser.py)&nbsp;[2](ablation/analyzers/abc_disasm.py)&nbsp;[3](ablation/analyzers/abc_decompiler.py) | Reconstructs ArkTS pseudocode and embedded endpoints |
+| [**IBM 4690 / FlexOS**](docs/reference-modules/ibm-4690-flexos.md) | [1](ablation/flexos/cmd286.py)&nbsp;[2](ablation/flexos/dat.py)&nbsp;[3](ablation/flexos/cli.py) | Parses FlexOS `.286`/`.SRL` binaries, `.DAT` CSD containers (`0x98765432`/`0x98765AA5`), `.386` PE32 modules, and non-mounting ISO inventories (`ablation flexos`) |
 | [**IBM AIX**](docs/reference-modules/aix-xcoff32-64-analysis.md) | [1](ablation/core/xcoff_parser.py)&nbsp;[2](ablation/core/bff_extractor.py) | Parses XCOFF sections and BFF archives |
 | [**IBM z/OS**](docs/reference-modules/ibm-zos.md) | [1](ablation/ibm_zos/netdata.py)&nbsp;[2](ablation/ibm_zos/loadmodule.py)&nbsp;[3](ablation/ibm_zos/relocation.py)&nbsp;[4](ablation/ibm_zos/callgraph.py)&nbsp;[5](ablation/ibm_zos/decompiler.py)&nbsp;[6](ablation/ibm_zos/sid.py)&nbsp;[7](ablation/ibm_zos/compare.py) | Decode z/OS binaries and compare builds |
 | [**Java/Spring**](docs/reference-modules/java-class-jar-parsing.md) | [1](modules/java_re.py)&nbsp;[2](modules/java_decompiler.py) | Parses Java artifacts and detects deserialization gadgets |
 | [**LoongArch/nanoMIPS**](docs/reference-modules/loongarch64-2.md) | [1](ablation/analyzers/loongarch_decoder.py)&nbsp;[2](ablation/analyzers/nanomips_decoder.py)&nbsp;[3](ablation/analyzers/sink_arg_classifier_loongarch64.py) | Decodes and analyzes LoongArch and nanoMIPS |
 | [**PowerPC Calls**](docs/reference-modules/ppc32-got2-resolver.md) | [1](modules/ppc32_got2_resolver.py)&nbsp;[2](ablation/analyzers/ppc32_plt_tracer.py)&nbsp;[3](ablation/analyzers/ppc64_vmx_density.py) | Resolves PowerPC indirect calls and trampolines |
 | [**Runtime Security**](docs/reference-modules/python-pyc-scanning.md) | [1](ablation/analyzers/pyc_bytecode_scanner.py)&nbsp;[2](ablation/analyzers/perl_taint_scanner.py)&nbsp;[3](ablation/analyzers/electron_security_scanner.py) | Audits Python, Perl, and Electron code |
+| [**Sequent DYNIX/ptx**](docs/reference-modules/dynix-ptx.md) | [1](ablation/dynix/lzw.py)&nbsp;[2](ablation/dynix/cpio.py)&nbsp;[3](ablation/dynix/coff.py)&nbsp;[4](ablation/dynix/cli.py) | Decodes Unix `.Z` LZW streams, binary/newc CPIO archives, and Sequent i386 SVR3 COFF (`0x0154`/`0x014C`) binaries (`ablation dynix`) |
 | [**VPI Bridge**](docs/reference-modules/mixed-hdl-vpi-bridge.md) | [1](docs/reference-modules/mixed-hdl-vpi-bridge.md)&nbsp;[2](docs/reference-anomalies/mixed-hdl-vpi-bridge.md) | Links VHDL and Verilog simulators |
 | [**Windows Binaries**](docs/reference-modules/windows-pe.md) | [1](sweeps/pe_sweep.py)&nbsp;[2](ablation/analyzers/cfg_bypass_detector.py)&nbsp;[3](ablation/analyzers/seh_chain_analyzer.py)&nbsp;[4](ablation/analyzers/com_attack_surface_mapper.py)&nbsp;[5](ablation/analyzers/etw_provider_extractor.py)&nbsp;[6](ablation/analyzers/rpc_server_analyzer.py) | Detects Windows CFG bypasses and COM hijacks |
 

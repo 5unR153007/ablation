@@ -13,6 +13,8 @@ Usage:
     ablation stirling tscomp-info|tscomp-extract|isz-info|isz-extract|explode  Stirling TSComp / InstallShield Z
     ablation vms      backup-info|backup-extract|pcsi-info|pcsi-extract|info|disassemble|calls|inventory  OpenVMS & DEC VAX
     ablation sunos    info|calls|render|dispatch    SunOS SPARC a.out
+    ablation dynix    z-info|z-extract|cpio-info|cpio-extract|coff-info|coff-sections|coff-symbols|coff-comments|inventory  Sequent DYNIX/ptx
+    ablation flexos   info|sections|fixups|symbols|disassemble|dat-info|dat-extract|pe386-info|inventory  IBM 4690 / FlexOS POS
     ablation window   <binary> <va>         annotated disassembly window around a VA
     ablation profile  <binary> <va>         full function profile: strings + call args + sinks
     ablation cfg      <binary> <va>         control-flow graph for one function (hex VA)
@@ -277,6 +279,18 @@ def cmd_sunos(args):
     from ablation.sunos.cli import main as sunos_main
 
     return sunos_main(args.arguments)
+
+
+def cmd_dynix(args):
+    from ablation.dynix.cli import main as dynix_main
+
+    return dynix_main(args.arguments)
+
+
+def cmd_flexos(args):
+    from ablation.flexos.cli import main as flexos_main
+
+    return flexos_main(args.arguments)
 
 
 def cmd_window(args):
@@ -2856,6 +2870,14 @@ def main():
     p_sunos = sub.add_parser('sunos', help='SunOS SPARC a.out analysis')
     p_sunos.add_argument('arguments', nargs=argparse.REMAINDER, help='info, calls, render, or dispatch arguments')
     p_sunos.set_defaults(func=cmd_sunos)
+
+    # dynix
+    from ablation.dynix.cli import register_dynix_subparser
+    register_dynix_subparser(sub)
+
+    # flexos
+    from ablation.flexos.cli import register_flexos_subparser
+    register_flexos_subparser(sub)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

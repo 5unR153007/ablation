@@ -28,11 +28,13 @@ Invalidation: SHA256 mismatch triggers rebuild.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
 import os
 import struct
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -143,26 +145,56 @@ def _detect_arch(binary) -> str:
     return 'unknown'
 
 
+@contextlib.contextmanager
+def _quiet_lief_scope():
+    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT 10001)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*is not a valid TYPE.*",
+            category=RuntimeWarning,
+        )
+        if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
+            with lief.logging.level_scope(lief.logging.LEVEL.CRITICAL):
+                yield
+        else:
+            yield
+
+
 def _detect_arch_pe(binary) -> str:
-    """Detect arch from PE MACHINE_TYPES header field."""
+    """Detect arch from PE MACHINE_TYPES header field with numeric fallback."""
     try:
         m = binary.header.machine
-        if m == lief.PE.MACHINE_TYPES.AMD64:
-            return 'x86_64'
-        if m == lief.PE.MACHINE_TYPES.I386:
-            return 'x86_32'
-        if m == lief.PE.MACHINE_TYPES.ARM64:
-            return 'arm64'
-        if m == lief.PE.MACHINE_TYPES.ARMNT:
-            return 'arm32'
-        # Use .value for newer machine types not yet in all LIEF builds.
-        # LoongArch64: 0x6232 (UEFI PE32+ LA64 firmware modules)
-        # RISC-V 64-bit: 0x5064
-        _v = m.value if hasattr(m, 'value') else int(m)
-        if _v == 0x6232:
-            return 'loongarch64'
-        if _v == 0x5064:
-            return 'riscv64'
+        _NUMERIC_MAP = {
+            0x014C: 'x86_32',
+            0x8664: 'x86_64',
+            0xAA64: 'arm64',
+            0x01C4: 'arm32',
+            0x01C0: 'arm32',
+            0x01C2: 'arm32',
+            0x6232: 'loongarch64',
+            0x5064: 'riscv64',
+        }
+        try:
+            _v = int(m.value) if hasattr(m, 'value') else int(m)
+        except (TypeError, ValueError):
+            _v = None
+        if _v is not None and _v in _NUMERIC_MAP:
+            return _NUMERIC_MAP[_v]
+        machine_types = (
+            getattr(lief.PE, "MACHINE_TYPES", None)
+            or getattr(getattr(lief.PE, "Header", None), "MACHINE_TYPES", None)
+        )
+        if machine_types is not None:
+            for attr, arch_name in (
+                ("AMD64", "x86_64"),
+                ("I386", "x86_32"),
+                ("ARM64", "arm64"),
+                ("ARMNT", "arm32"),
+            ):
+                enum_val = getattr(machine_types, attr, None)
+                if enum_val is not None and m == enum_val:
+                    return arch_name
     except Exception:
         return 'unknown'
     return 'unknown'
@@ -659,17 +691,26 @@ class BinaryContext:
                 return cls._build_openvms_image(data, path, sha)
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
+        if len(data) >= 20:
+            from ablation.dynix.coff import is_i386_coff
+            if is_i386_coff(data):
+                return cls._build_i386_coff(data, path, sha)
+        if len(data) >= 128 and data[:4] != b'\x7fELF' and data[:2] != b'MZ':
+            from ablation.flexos.cmd286 import is_flexos_286
+            if is_flexos_286(data):
+                return cls._build_flexos_286(data, path, sha)
 
         if not _LIEF_OK:
             return ctx
 
         try:
-            is_mips = (
-                len(data) > 20 and data[:4] == b'\x7fELF'
-                and int.from_bytes(data[18:20], 'big' if data[5] == 2 else 'little') == 8
+            e_mach = (
+                int.from_bytes(data[18:20], 'big' if data[5] == 2 else 'little')
+                if len(data) > 20 and data[:4] == b'\x7fELF'
+                else None
             )
-            if is_mips:
-                with lief.logging.level_scope(lief.logging.LEVEL.CRITICAL):
+            if e_mach in (3, 8):
+                with _quiet_lief_scope():
                     binary = lief.parse(data)
             else:
                 binary = lief.parse(data)
@@ -1428,18 +1469,24 @@ class BinaryContext:
         # (e.g. PS3 SELF→ELF where shstrtab is zeroed by scetool).
         if not self.strings and _LIEF_OK:
             try:
-                for seg in binary.segments:
-                    seg_type  = str(getattr(seg, 'type', ''))
-                    seg_flags = str(getattr(seg, 'flags', ''))
-                    if 'LOAD' not in seg_type:
-                        continue
-                    # On PPC64 Cell, rodata is combined with code in the X|R segment.
-                    # Always scan all readable LOAD segments (including X|R) for strings.
-                    if 'R' not in seg_flags:
-                        continue
-                    _extract_strings_into(
-                        bytes(seg.content), int(seg.virtual_address), self.strings
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r".*is not a valid TYPE.*",
+                        category=RuntimeWarning,
                     )
+                    for seg in binary.segments:
+                        seg_type  = str(getattr(seg, 'type', ''))
+                        seg_flags = str(getattr(seg, 'flags', ''))
+                        if 'LOAD' not in seg_type:
+                            continue
+                        # On PPC64 Cell, rodata is combined with code in the X|R segment.
+                        # Always scan all readable LOAD segments (including X|R) for strings.
+                        if 'R' not in seg_flags:
+                            continue
+                        _extract_strings_into(
+                            bytes(seg.content), int(seg.virtual_address), self.strings
+                        )
             except Exception:
                 pass
 
@@ -3260,6 +3307,248 @@ class BinaryContext:
                 continue
             owner = call.owner_va if call.owner_va is not None else ctx.base_va
             label = call.target_name or f"sub_{target:08x}"
+            edges.append((owner, target, label))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── Sequent DYNIX/ptx & SVR3 i386 COFF (0x0154 / 0x014C) support ──────────
+
+    @classmethod
+    def _build_i386_coff(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.dynix.coff import parse_i386_coff
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            coff = parse_i386_coff(data, path or "<memory>")
+        except Exception:
+            return ctx
+
+        ctx.arch = 'x86_32'
+        ctx.base_va = coff.text_start or min((s.vaddr for s in coff.sections if s.vaddr), default=0)
+
+        for sec in coff.sections:
+            if sec.name in ('.data', '.rdata', '.rodata', '.sdata') and sec.data:
+                _extract_strings_into(sec.data, sec.vaddr, ctx.strings)
+        if not ctx.strings:
+            for sec in coff.sections:
+                if sec.is_text and sec.data:
+                    _extract_strings_into(sec.data, sec.vaddr, ctx.strings)
+
+        text_ranges: List[Tuple[int, int, bytes]] = []
+        for sec in coff.sections:
+            if sec.is_text and sec.data:
+                text_ranges.append((sec.vaddr, sec.vaddr + len(sec.data), sec.data))
+
+        def _in_text(va: int) -> Optional[int]:
+            for tv0, tv1, sec_bytes in text_ranges:
+                if tv0 <= va < tv1:
+                    return sec_bytes[va - tv0]
+            return None
+
+        starts: Set[int] = set()
+        if coff.entry_va and _in_text(coff.entry_va) is not None:
+            starts.add(coff.entry_va)
+
+        for sym in coff.symbols:
+            if not sym.name or not sym.value:
+                continue
+            if sym.is_undefined:
+                ctx.plt.setdefault(sym.value, sym.name)
+            elif sym.is_function or (sym.is_external and _in_text(sym.value) is not None):
+                ctx.exports.setdefault(sym.name, sym.value)
+                starts.add(sym.value)
+
+        for tv0, _tv1, sec_bytes in text_ranges:
+            for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+                pos = 0
+                while True:
+                    idx = sec_bytes.find(pat, pos)
+                    if idx < 0:
+                        break
+                    starts.add(tv0 + idx)
+                    pos = idx + 1
+
+        _VALID_LEAF_OPCODES = (
+            0x55, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52,
+            0x83, 0x81, 0x8B, 0x8D, 0xB8, 0x31, 0x33, 0xC3, 0xE9, 0xEB,
+        )
+        for tv0, _tv1, sec_bytes in text_ranges:
+            n_sec = len(sec_bytes)
+            for pos in range(max(0, n_sec - 4)):
+                if sec_bytes[pos] != 0xE8:
+                    continue
+                disp = struct.unpack_from('<i', sec_bytes, pos + 1)[0]
+                target = (tv0 + pos + 5 + disp) & 0xFFFFFFFF
+                first_byte = _in_text(target)
+                if first_byte is not None and (target in starts or first_byte in _VALID_LEAF_OPCODES):
+                    starts.add(target)
+
+        ctx.func_starts = sorted(starts)
+        func_set = set(ctx.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+
+        edges: List[Tuple[int, int, str]] = []
+        for tv0, _tv1, sec_bytes in text_ranges:
+            n_sec = len(sec_bytes)
+            for pos in range(max(0, n_sec - 4)):
+                if sec_bytes[pos] != 0xE8:
+                    continue
+                disp = struct.unpack_from('<i', sec_bytes, pos + 1)[0]
+                site_va = tv0 + pos
+                target = (site_va + 5 + disp) & 0xFFFFFFFF
+                if target not in func_set and target not in ctx.plt:
+                    continue
+                idx = bisect.bisect_right(ctx.func_starts, site_va) - 1
+                owner = ctx.func_starts[idx] if idx >= 0 else site_va
+                label = ctx.plt.get(target, "") or va_to_export.get(target, "")
+                edges.append((owner, target, label))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        ctx._build_string_xref_index_i386_coff(text_ranges)
+        return ctx
+
+    def _build_string_xref_index_i386_coff(
+        self, text_ranges: List[Tuple[int, int, bytes]]
+    ) -> None:
+        """Scan COFF .text for 4-byte LE absolute string VAs (numpy or pure-Python)."""
+        if not self.strings or not text_ranges:
+            return
+        str_xref: Dict[int, List[int]] = {}
+        func_str: Dict[int, List[int]] = {}
+
+        if _NUMPY_OK:
+            from numpy.lib.stride_tricks import as_strided
+
+            str_va_arr = _va_arr_to_i64(sorted(self.strings.keys()))
+            for tv0, _tv1, sec_bytes in text_ranges:
+                n_sec = len(sec_bytes)
+                if n_sec < 4:
+                    continue
+                buf_u8 = np.frombuffer(sec_bytes, dtype=np.uint8)
+                end = n_sec - 3
+                windows = as_strided(buf_u8, shape=(end, 4), strides=(1, 1))
+                abs_u32 = (
+                    windows[:, 0].astype(np.uint32)
+                    | (windows[:, 1].astype(np.uint32) << 8)
+                    | (windows[:, 2].astype(np.uint32) << 16)
+                    | (windows[:, 3].astype(np.uint32) << 24)
+                )
+                positions = np.arange(end, dtype=np.int64)
+                candidate_vas = abs_u32.astype(np.int64)
+                hits = np.searchsorted(str_va_arr, candidate_vas)
+                clipped = np.minimum(hits, len(str_va_arr) - 1)
+                valid = str_va_arr[clipped] == candidate_vas
+                for pos, sva in zip(positions[valid].tolist(), candidate_vas[valid].tolist()):
+                    code_va = tv0 + int(pos)
+                    sva = int(sva)
+                    fva = self.func_containing(code_va)
+                    if fva is None:
+                        continue
+                    str_xref.setdefault(sva, []).append(code_va)
+                    func_str.setdefault(fva, []).append(sva)
+        else:
+            str_vas = set(self.strings.keys())
+            for tv0, _tv1, sec_bytes in text_ranges:
+                n_sec = len(sec_bytes)
+                for pos in range(max(0, n_sec - 3)):
+                    sva = struct.unpack_from('<I', sec_bytes, pos)[0]
+                    if sva not in str_vas:
+                        continue
+                    code_va = tv0 + pos
+                    fva = self.func_containing(code_va)
+                    if fva is None:
+                        continue
+                    str_xref.setdefault(sva, []).append(code_va)
+                    func_str.setdefault(fva, []).append(sva)
+
+        self._str_xref_idx = str_xref
+        self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
+
+    # ── IBM 4690 / FlexOS .286 (x86_16) support ───────────────────────────────
+
+    @classmethod
+    def _build_flexos_286(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.flexos.cmd286 import parse_flexos_286
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            flex = parse_flexos_286(data, path or "<memory>")
+        except Exception:
+            return ctx
+
+        ctx.arch = 'x86_16'
+        ctx.base_va = 0
+
+        for grp in flex.groups:
+            if grp.group_type in (2, 3, 8) and grp.data:
+                seg_va = (grp.base_paragraph * 16) if grp.base_paragraph else (0x10000 + grp.file_offset)
+                _extract_strings_into(grp.data, seg_va, ctx.strings)
+        if not ctx.strings and flex.code_bytes:
+            _extract_strings_into(flex.code_bytes, 0, ctx.strings)
+
+        for rec in flex.rll_records:
+            if rec.name:
+                ctx.exports.setdefault(rec.name, rec.offset)
+
+        code = flex.code_bytes
+        n_code = len(code)
+        entry = flex.entry_offset if 0 <= flex.entry_offset < n_code else 0
+
+        starts: Set[int] = set()
+        if n_code > 0:
+            starts.add(entry)
+        for rec in flex.rll_records:
+            if rec.kind == 'entry' and 0 <= rec.offset < n_code:
+                starts.add(rec.offset)
+
+        for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+            pos = entry
+            while True:
+                idx = code.find(pat, pos)
+                if idx < 0:
+                    break
+                starts.add(idx)
+                pos = idx + 1
+        for pos in range(entry, max(entry, n_code - 3)):
+            if code[pos] == 0xC8 and code[pos + 3] == 0x00:
+                starts.add(pos)
+
+        _VALID_16_OPCODES = (
+            0x55, 0xC8, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52,
+            0x83, 0x81, 0x8B, 0xB8, 0x31, 0x33, 0xC3, 0xCB, 0xE9, 0xEB,
+        )
+        for pos in range(entry, max(entry, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            target = (pos + 3 + disp16) & 0xFFFF
+            if entry <= target < n_code and (target in starts or code[target] in _VALID_16_OPCODES):
+                starts.add(target)
+
+        ctx.func_starts = sorted(starts)
+        func_set = set(ctx.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+
+        edges: List[Tuple[int, int, str]] = []
+        for pos in range(entry, max(entry, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            target = (pos + 3 + disp16) & 0xFFFF
+            if target not in func_set:
+                continue
+            idx = bisect.bisect_right(ctx.func_starts, pos) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else pos
+            label = va_to_export.get(target, "")
             edges.append((owner, target, label))
 
         ctx.call_edges = edges

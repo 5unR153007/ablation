@@ -25,8 +25,10 @@ The module reuses XRefGraph's PLT and string resolution when available.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import struct
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
@@ -107,6 +109,36 @@ class _VaxDisassembler:
             )
 
 
+@contextlib.contextmanager
+def _quiet_lief_scope():
+    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT 10001)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*is not a valid TYPE.*",
+            category=RuntimeWarning,
+        )
+        if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
+            with lief.logging.level_scope(lief.logging.LEVEL.CRITICAL):
+                yield
+        else:
+            yield
+
+
+def _is_i386_coff_header(data: bytes) -> bool:
+    if len(data) < 20 or data[:4] == b'\x7fELF' or data[:2] == b'MZ':
+        return False
+    from ablation.dynix.coff import is_i386_coff
+    return is_i386_coff(data)
+
+
+def _is_flexos_286_header(data: bytes) -> bool:
+    if len(data) < 128 or data[:4] == b'\x7fELF' or data[:2] == b'MZ':
+        return False
+    from ablation.flexos.cmd286 import is_flexos_286
+    return is_flexos_286(data)
+
+
 def _is_openvms_header(data: bytes) -> Optional[str]:
     if len(data) >= 512:
         if data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'):
@@ -137,6 +169,10 @@ def _elf_arch(data: bytes) -> str:
         return 'ppc32'
     if data[:2] == b'\x01\xf7':   # XCOFF64
         return 'ppc64'
+    if _is_i386_coff_header(data):
+        return 'x86_32'
+    if _is_flexos_286_header(data):
+        return 'x86_16'
     if data[:4] != b'\x7fELF':
         return 'x86_64'
     ei_data = data[5]  # ELFDATA2LSB=1, ELFDATA2MSB=2
@@ -396,6 +432,9 @@ class WindowAnalyzer:
         self._som = None
         self._alpha = None
         self._vms = None
+        self._coff = None
+        self._flex286 = None
+        self._sym_names: Dict[int, str] = {}
         self._vms_proc_names: Dict[int, str] = {}
         self._vms_calls: Dict[int, Tuple[int, str]] = {}
         self._alpha_got_calls: Dict[int, Tuple[int, str]] = {}
@@ -406,6 +445,10 @@ class WindowAnalyzer:
             self._load_openvms_image()
         elif self.arch == 'alpha' and data:
             self._load_alpha_ecoff()
+        elif data and _is_i386_coff_header(data):
+            self._load_i386_coff()
+        elif self.arch == 'x86_16' and data:
+            self._load_flexos_286()
         elif self.arch in ('mips32', 'mips64') and data:
             self._load_mips()
         elif _LIEF_OK and data:
@@ -522,6 +565,140 @@ class WindowAnalyzer:
                     self.strings,
                 )
 
+    def _load_i386_coff(self) -> None:
+        from ablation.dynix.coff import parse_i386_coff
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        self._coff = parse_i386_coff(self.data, self.path or '<memory>')
+        self.base_va = self._coff.text_start or min(
+            (s.vaddr for s in self._coff.sections if s.vaddr), default=0
+        )
+        self._is_pie = False
+        self._sections = [
+            (sec.vaddr, sec.scnptr, sec.size)
+            for sec in self._coff.sections
+            if not sec.is_bss and not sec.is_info and sec.vaddr != 0 and sec.scnptr != 0 and sec.size > 0
+        ]
+        text_secs = [sec for sec in self._coff.sections if sec.is_text and sec.data]
+        if text_secs:
+            self._text_start = text_secs[0].vaddr
+            self._text_end = text_secs[-1].vaddr + len(text_secs[-1].data)
+
+        for sec in self._coff.sections:
+            if sec.name in ('.data', '.rdata', '.rodata', '.sdata') and sec.data:
+                _extract_strings_into(sec.data, sec.vaddr, self.strings)
+        if not self.strings:
+            for sec in text_secs:
+                _extract_strings_into(sec.data, sec.vaddr, self.strings)
+
+        text_ranges = [(sec.vaddr, sec.vaddr + len(sec.data), sec.data) for sec in text_secs]
+
+        def _in_text(va: int) -> Optional[int]:
+            for tv0, tv1, sec_bytes in text_ranges:
+                if tv0 <= va < tv1:
+                    return sec_bytes[va - tv0]
+            return None
+
+        starts = set()
+        if self._coff.entry_va and _in_text(self._coff.entry_va) is not None:
+            starts.add(self._coff.entry_va)
+        for sym in self._coff.symbols:
+            if not sym.name or not sym.value:
+                continue
+            if sym.is_undefined:
+                self.plt.setdefault(sym.value, sym.name)
+            elif sym.is_function or (sym.is_external and _in_text(sym.value) is not None):
+                self.plt.setdefault(sym.value, sym.name)
+                self._sym_names.setdefault(sym.value, sym.name)
+                starts.add(sym.value)
+
+        for tv0, _tv1, sec_bytes in text_ranges:
+            for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+                pos = 0
+                while True:
+                    idx = sec_bytes.find(pat, pos)
+                    if idx < 0:
+                        break
+                    starts.add(tv0 + idx)
+                    pos = idx + 1
+
+        _VALID_LEAF_OPCODES = (
+            0x55, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52,
+            0x83, 0x81, 0x8B, 0x8D, 0xB8, 0x31, 0x33, 0xC3, 0xE9, 0xEB,
+        )
+        for tv0, _tv1, sec_bytes in text_ranges:
+            n_sec = len(sec_bytes)
+            for pos in range(max(0, n_sec - 4)):
+                if sec_bytes[pos] != 0xE8:
+                    continue
+                disp = struct.unpack_from('<i', sec_bytes, pos + 1)[0]
+                target = (tv0 + pos + 5 + disp) & 0xFFFFFFFF
+                first_byte = _in_text(target)
+                if first_byte is not None and (target in starts or first_byte in _VALID_LEAF_OPCODES):
+                    starts.add(target)
+
+        self._func_starts = starts
+
+    def _load_flexos_286(self) -> None:
+        from ablation.flexos.cmd286 import parse_flexos_286
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        self._flex286 = parse_flexos_286(self.data, self.path or '<memory>')
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = []
+        va_cursor = 0
+        for grp in self._flex286.groups:
+            if grp.group_type in (1, 9) and grp.data:
+                self._sections.append((va_cursor, grp.file_offset, len(grp.data)))
+                va_cursor += len(grp.data)
+        self._text_start = 0
+        self._text_end = len(self._flex286.code_bytes)
+
+        for grp in self._flex286.groups:
+            if grp.group_type in (2, 3, 8) and grp.data:
+                seg_va = (grp.base_paragraph * 16) if grp.base_paragraph else (0x10000 + grp.file_offset)
+                _extract_strings_into(grp.data, seg_va, self.strings)
+        if not self.strings and self._flex286.code_bytes:
+            _extract_strings_into(self._flex286.code_bytes, 0, self.strings)
+
+        code = self._flex286.code_bytes
+        n_code = len(code)
+        entry = self._flex286.entry_offset if 0 <= self._flex286.entry_offset < n_code else 0
+        starts = {entry} if n_code > 0 else set()
+        for rec in self._flex286.rll_records:
+            if rec.name:
+                self.plt.setdefault(rec.offset, rec.name)
+                if rec.kind == 'entry' and 0 <= rec.offset < n_code:
+                    self._sym_names.setdefault(rec.offset, rec.name)
+                    starts.add(rec.offset)
+
+        for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+            pos = entry
+            while True:
+                idx = code.find(pat, pos)
+                if idx < 0:
+                    break
+                starts.add(idx)
+                pos = idx + 1
+        for pos in range(entry, max(entry, n_code - 3)):
+            if code[pos] == 0xC8 and code[pos + 3] == 0x00:
+                starts.add(pos)
+
+        _VALID_16_OPCODES = (
+            0x55, 0xC8, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52,
+            0x83, 0x81, 0x8B, 0xB8, 0x31, 0x33, 0xC3, 0xCB, 0xE9, 0xEB,
+        )
+        for pos in range(entry, max(entry, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            target = (pos + 3 + disp16) & 0xFFFF
+            if entry <= target < n_code and (target in starts or code[target] in _VALID_16_OPCODES):
+                starts.add(target)
+
+        self._func_starts = starts
+
     def _load_mips(self) -> None:
         from elftools.elf.elffile import ELFFile
         from io import BytesIO
@@ -560,7 +737,8 @@ class WindowAnalyzer:
             return
 
         try:
-            binary = lief.parse(self.data)
+            with _quiet_lief_scope():
+                binary = lief.parse(self.data)
         except Exception:
             return
         if not binary:
@@ -1050,6 +1228,8 @@ class WindowAnalyzer:
                 self._md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
             elif self.arch == 'x86_32':
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+            elif self.arch == 'x86_16':
+                self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_16)
             elif self.arch in ('mips32', 'mips64'):
                 mode = capstone.CS_MODE_MIPS32 if self.arch == 'mips32' else capstone.CS_MODE_MIPS64
                 endian = capstone.CS_MODE_BIG_ENDIAN if self.data[5] == 2 else capstone.CS_MODE_LITTLE_ENDIAN
@@ -1124,6 +1304,8 @@ class WindowAnalyzer:
         else:
             start_va = va
         offset = self._va_to_offset(start_va)
+        if offset < 0 or offset >= len(self.data):
+            return [f"; no data at va=0x{start_va:x} offset=0x{offset:x}"]
         chunk = self.data[offset:offset + window]
         if not chunk:
             return [f"; no data at va=0x{start_va:x} offset=0x{offset:x}"]
@@ -1157,8 +1339,11 @@ class WindowAnalyzer:
             elif self.arch == 'alpha' and addr in self._func_starts:
                 nm = self._alpha.symbol_at_va(addr) if self._alpha else None
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
+            elif self.arch in ('x86_32', 'x86_16') and addr in self._func_starts:
+                nm = self._sym_names.get(addr)
+                annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
 
-            if self.arch == 'x86_64':
+            if self.arch in ('x86_64', 'x86_32', 'x86_16'):
                 call_mnems = {'call'}
             elif self.arch == 'ppc64le':
                 call_mnems = {'bl', 'bctrl'}
@@ -1275,7 +1460,7 @@ class WindowAnalyzer:
         """
         if self.arch in ('arm32', 'arm64'):
             return call_site_va - search_back
-        if self.arch in ('pa-risc', 'alpha'):
+        if self.arch in ('pa-risc', 'alpha', 'x86_16') or (self.arch == 'x86_32' and self._func_starts):
             candidates = [start for start in self._func_starts if call_site_va - search_back <= start <= call_site_va]
             return max(candidates) if candidates else call_site_va - search_back
         try:
@@ -1286,6 +1471,8 @@ class WindowAnalyzer:
 
         va_base = self._load_va()
         call_off = call_site_va - va_base
+        if call_off <= 0:
+            return call_site_va - search_back
         search_start = max(0, call_off - search_back)
         window = raw[search_start:call_off]
 
@@ -1357,12 +1544,13 @@ class WindowAnalyzer:
         """Return the load VA (first PT_LOAD p_vaddr) for file-offset arithmetic."""
         try:
             import lief as _lief
-            binary = _lief.parse(self.path)
-            if binary is None:
-                return 0
-            for seg in binary.segments:
-                if str(getattr(seg, 'type', '')).endswith('LOAD') and seg.virtual_address:
-                    return seg.virtual_address - seg.file_offset
+            with _quiet_lief_scope():
+                binary = _lief.parse(self.path)
+                if binary is None:
+                    return 0
+                for seg in binary.segments:
+                    if str(getattr(seg, 'type', '')).endswith('LOAD') and seg.virtual_address:
+                        return seg.virtual_address - seg.file_offset
         except Exception:
             pass
         return 0
