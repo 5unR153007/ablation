@@ -138,6 +138,7 @@ class PartitionConfig:
     probe_local: bool = True
     max_slice_lines: int = 36
     timeout_sec: float = 60.0
+    inverse_spine_precompress: bool = False
     cache_path: Optional[Path] = None
     ledger_path: Optional[str] = None
 
@@ -994,3 +995,365 @@ if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrappe
     PartitionedAgentWrapper.evaluate_whitebox_distribution = _v31_evaluate_whitebox_distribution  # type: ignore[attr-defined]
     PartitionedAgentWrapper.run = _v31_partition_run  # type: ignore[method-assign]
     PartitionedAgentWrapper._v31_whitebox_wired = True  # type: ignore[attr-defined]
+# --- INVERSE_SPINE_V1 ---
+import importlib.util as _inv_importlib_util
+
+_INVERSE_SPINE_MOD: Any = None
+
+
+def _load_zoe_inverse_spine() -> Any:
+    global _INVERSE_SPINE_MOD
+    if _INVERSE_SPINE_MOD is not None:
+        return _INVERSE_SPINE_MOD
+    candidates = [
+        Path("/home/cowboy/research/Zoe/desktop/zoe_inverse_spine_v1.py"),
+        Path(__file__).resolve().parents[3] / "research" / "Zoe" / "desktop" / "zoe_inverse_spine_v1.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            spec = _inv_importlib_util.spec_from_file_location("zoe_inverse_spine_v1", cand)
+            if spec and spec.loader:
+                import sys as _inv_sys
+                mod = _inv_importlib_util.module_from_spec(spec)
+                _inv_sys.modules["zoe_inverse_spine_v1"] = mod
+                spec.loader.exec_module(mod)
+                _INVERSE_SPINE_MOD = mod
+                return mod
+    return None
+
+
+def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Phase 1: Zuse prime-CFG decomposition, Leighton log-depth semiring fold, and Yao cut lower bound."""
+    mod = _load_zoe_inverse_spine()
+    ctx = dict(context or {})
+    if mod is None:
+        return {"available": False, "reason": "zoe_inverse_spine_v1_not_found"}
+
+    raw_edges = ctx.get("cfg_edges")
+    clean_edges: List[Tuple[str, str]] = []
+    nodes_seen: List[str] = []
+    if isinstance(raw_edges, Sequence) and not isinstance(raw_edges, (str, bytes)):
+        for edge in raw_edges:
+            if isinstance(edge, (list, tuple)) and len(edge) >= 2:
+                u, v = str(edge[0]), str(edge[1])
+                clean_edges.append((u, v))
+                if u not in nodes_seen:
+                    nodes_seen.append(u)
+                if v not in nodes_seen:
+                    nodes_seen.append(v)
+
+    mcc_v2 = 0
+    mcc_v = 1
+    violations = 0
+    primes_out: List[Dict[str, Any]] = []
+    irreducible_count = 0
+    structured_collapsed = 0
+    yao_lb_bits = 0
+
+    if len(nodes_seen) >= 2 and clean_edges:
+        entry = str(ctx.get("entry_block") or nodes_seen[0])
+        exit_node = str(ctx.get("sink_block") or nodes_seen[-1])
+        analyzer = mod.ZuseFlowgraphAnalyzer(nodes_seen, clean_edges, entry, exit_node)
+        mcc_v2 = int(analyzer.mcc_v2())
+        mcc_v = int(analyzer.mcc_v())
+        violations = int(analyzer.piwowarski_unstructured_violations())
+        primes = analyzer.extract_sese_regions_and_primes()
+        for p in primes:
+            if p.is_irreducible_crux:
+                irreducible_count += 1
+            else:
+                structured_collapsed += 1
+            primes_out.append({
+                "entry": p.entry,
+                "exit": p.exit_node,
+                "node_count": len(p.nodes),
+                "mcc_v2": int(p.mcc_v2),
+                "unstructured_violations": int(p.unstructured_violations),
+                "is_irreducible_crux": bool(p.is_irreducible_crux),
+            })
+
+        # Build GF(2) cut communication matrix across the partition (S-side vs T-side)
+        cap_edges = [(u, v, 1.0) for u, v in clean_edges]
+        cut_info = CFGMinCutDominatorEngine.edmonds_karp_min_cut(entry, exit_node, cap_edges)
+        cut_edges = [(e["from"], e["to"]) for e in (cut_info.get("min_cut_edges") or [])]
+        s_nodes = list(dict.fromkeys([entry] + [u for u, _ in cut_edges]))
+        t_nodes = list(dict.fromkeys([exit_node] + [v for _, v in cut_edges]))
+        edge_set = set(clean_edges)
+        comm_matrix = [
+            [1 if ((u, v) in edge_set or (u == entry and v == exit_node)) else 0 for v in t_nodes]
+            for u in s_nodes
+        ]
+        if any(any(row) for row in comm_matrix):
+            yao_lb_bits = int(mod.yao_cut_lower_bound_bits(comm_matrix))
+        else:
+            yao_lb_bits = 1 if cut_edges else 0
+        hromkovic_cut: Dict[str, Any] = {}
+        try:
+            hrom_path = Path("/home/cowboy/research/Zoe/desktop/zoe_hromkovic_cc_v1.py")
+            if hrom_path.is_file():
+                import sys as _h_sys
+                if "zoe_hromkovic_cc_v1" not in _h_sys.modules:
+                    h_spec = _inv_importlib_util.spec_from_file_location("zoe_hromkovic_cc_v1", hrom_path)
+                    if h_spec and h_spec.loader:
+                        h_mod = _inv_importlib_util.module_from_spec(h_spec)
+                        _h_sys.modules["zoe_hromkovic_cc_v1"] = h_mod
+                        h_spec.loader.exec_module(h_mod)
+                h_mod = _h_sys.modules.get("zoe_hromkovic_cc_v1")
+                if h_mod is not None and any(any(row) for row in comm_matrix):
+                    hromkovic_cut = h_mod.analyze_partition_cut_hromkovic(
+                        comm_matrix,
+                        n_inputs=len(nodes_seen),
+                        essential_crux_vars=max(1, irreducible_count) if irreducible_count else 0,
+                        observer_states=3,
+                    )
+                    yao_lb_bits = max(yao_lb_bits, int(hromkovic_cut.get("best_deterministic_lb_bits", 0)))
+        except Exception:
+            hromkovic_cut = {}
+        cosnard_cfg: Dict[str, Any] = {}
+        try:
+            cos_path = Path("/home/cowboy/research/Zoe/desktop/zoe_cosnard_dist_v1.py")
+            if cos_path.is_file():
+                import sys as _c_sys
+                if "zoe_cosnard_dist_v1" not in _c_sys.modules:
+                    c_spec = _inv_importlib_util.spec_from_file_location("zoe_cosnard_dist_v1", cos_path)
+                    if c_spec and c_spec.loader:
+                        c_mod = _inv_importlib_util.module_from_spec(c_spec)
+                        _c_sys.modules["zoe_cosnard_dist_v1"] = c_mod
+                        c_spec.loader.exec_module(c_mod)
+                c_mod = _c_sys.modules.get("zoe_cosnard_dist_v1")
+                if c_mod is not None:
+                    cosnard_cfg = c_mod.analyze_cfg_cosnard_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            cosnard_cfg = {}
+        leighton_cfg: Dict[str, Any] = {}
+        try:
+            lei_path = Path("/home/cowboy/research/Zoe/desktop/zoe_leighton_par_v1.py")
+            if lei_path.is_file():
+                import sys as _l_sys
+                if "zoe_leighton_par_v1" not in _l_sys.modules:
+                    l_spec = _inv_importlib_util.spec_from_file_location("zoe_leighton_par_v1", lei_path)
+                    if l_spec and l_spec.loader:
+                        l_mod = _inv_importlib_util.module_from_spec(l_spec)
+                        _l_sys.modules["zoe_leighton_par_v1"] = l_mod
+                        l_spec.loader.exec_module(l_mod)
+                l_mod = _l_sys.modules.get("zoe_leighton_par_v1")
+                if l_mod is not None:
+                    leighton_cfg = l_mod.analyze_cfg_leighton_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            leighton_cfg = {}
+        zuse_cfg: Dict[str, Any] = {}
+        try:
+            zuse_path = Path("/home/cowboy/research/Zoe/desktop/zoe_zuse_complexity_v1.py")
+            if zuse_path.is_file():
+                import sys as _z_sys
+                if "zoe_zuse_complexity_v1" not in _z_sys.modules:
+                    z_spec = _inv_importlib_util.spec_from_file_location("zoe_zuse_complexity_v1", zuse_path)
+                    if z_spec and z_spec.loader:
+                        z_mod = _inv_importlib_util.module_from_spec(z_spec)
+                        _z_sys.modules["zoe_zuse_complexity_v1"] = z_mod
+                        z_spec.loader.exec_module(z_mod)
+                z_mod = _z_sys.modules.get("zoe_zuse_complexity_v1")
+                if z_mod is not None:
+                    zuse_cfg = z_mod.analyze_cfg_zuse_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            zuse_cfg = {}
+        crc_prob_cfg: Dict[str, Any] = {}
+        try:
+            c18_path = Path("/home/cowboy/research/Zoe/desktop/zoe_crc_prob_method_v1.py")
+            if c18_path.is_file():
+                import sys as _c18_sys
+                if "zoe_crc_prob_method_v1" not in _c18_sys.modules:
+                    c18_spec = _inv_importlib_util.spec_from_file_location("zoe_crc_prob_method_v1", c18_path)
+                    if c18_spec and c18_spec.loader:
+                        c18_mod = _inv_importlib_util.module_from_spec(c18_spec)
+                        _c18_sys.modules["zoe_crc_prob_method_v1"] = c18_mod
+                        c18_spec.loader.exec_module(c18_mod)
+                c18_mod = _c18_sys.modules.get("zoe_crc_prob_method_v1")
+                if c18_mod is not None:
+                    crc_prob_cfg = c18_mod.analyze_cfg_crc_ch18_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            crc_prob_cfg = {}
+        crc_mo_cfg: Dict[str, Any] = {}
+        try:
+            c34_path = Path("/home/cowboy/research/Zoe/desktop/zoe_crc_membrane_otis_v1.py")
+            if c34_path.is_file():
+                import sys as _c34_sys
+                if "zoe_crc_membrane_otis_v1" not in _c34_sys.modules:
+                    c34_spec = _inv_importlib_util.spec_from_file_location("zoe_crc_membrane_otis_v1", c34_path)
+                    if c34_spec and c34_spec.loader:
+                        c34_mod = _inv_importlib_util.module_from_spec(c34_spec)
+                        _c34_sys.modules["zoe_crc_membrane_otis_v1"] = c34_mod
+                        c34_spec.loader.exec_module(c34_mod)
+                c34_mod = _c34_sys.modules.get("zoe_crc_membrane_otis_v1")
+                if c34_mod is not None:
+                    crc_mo_cfg = c34_mod.analyze_cfg_crc_membrane_otis_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            crc_mo_cfg = {}
+    else:
+        hromkovic_cut = {}
+        cosnard_cfg = {}
+        leighton_cfg = {}
+        zuse_cfg = {}
+        crc_prob_cfg = {}
+        crc_mo_cfg = {}
+
+    # Leighton Sec. 1.3.2 & 2.6: log-depth semiring fold over straight-line instructions/blocks
+    raw_affine = ctx.get("affine_steps")
+    affine_steps: List[Tuple[int, int]] = []
+    if isinstance(raw_affine, Sequence) and not isinstance(raw_affine, (str, bytes)):
+        for st in raw_affine:
+            if isinstance(st, (list, tuple)) and len(st) >= 2:
+                affine_steps.append((int(st[0]), int(st[1])))
+    if not affine_steps:
+        disasm_raw = str(ctx.get("disasm") or "")
+        straight_lines = [
+            ln.strip()
+            for ln in disasm_raw.splitlines()
+            if ln.strip() and not _SINK_INSN_RE.search(ln)
+        ]
+        n_fold = max(len(straight_lines), len(nodes_seen))
+        affine_steps = [((3 * i + 5) | 1, 7 * i + 11) for i in range(min(n_fold, 256))]
+
+    a_tot, b_tot, log_depth = mod.semiring_fold_straight_line(affine_steps)
+    can_collapse_structured = bool(primes_out) and irreducible_count == 0 and violations == 0
+
+    return {
+        "available": True,
+        "node_count": len(nodes_seen),
+        "edge_count": len(clean_edges),
+        "mcc_v2": mcc_v2,
+        "mcc_v": mcc_v,
+        "piwowarski_unstructured_violations": violations,
+        "prime_count": len(primes_out),
+        "irreducible_crux_count": irreducible_count,
+        "structured_collapsed_primes": structured_collapsed,
+        "can_collapse_structured_locally": can_collapse_structured,
+        "yao_cut_lower_bound_bits": yao_lb_bits,
+        "hromkovic_cc_v1": hromkovic_cut,
+        "cosnard_dist_v1": cosnard_cfg,
+        "leighton_par_v1": leighton_cfg,
+        "zuse_complexity_v1": zuse_cfg,
+        "crc_prob_method_v1": crc_prob_cfg,
+        "crc_membrane_otis_v1": crc_mo_cfg,
+        "semiring_fold": {
+            "folded_steps": len(affine_steps),
+            "A_hex": hex(a_tot),
+            "B_hex": hex(b_tot),
+            "log_depth": int(log_depth),
+        },
+        "primes": primes_out[:8],
+    }
+
+
+def _build_inverse_spine_compact_slice(
+    prompt: str,
+    context: Optional[Mapping[str, Any]],
+    spine_info: Mapping[str, Any],
+    hypotheses: Sequence[Tuple[str, float]],
+    residual_sinks: Sequence[str],
+    a_tau: int,
+    phi4: float,
+) -> str:
+    """Construct a Zuse-prime + Leighton-semiring pre-compressed crux prompt."""
+    ctx = dict(context or {})
+    fold = spine_info.get("semiring_fold") or {}
+    callees = ctx.get("resolved_callees") or ctx.get("callees") or ctx.get("imports") or []
+    disasm_raw = str(ctx.get("disasm") or "")
+    hot_insns = [
+        ln.strip()
+        for ln in disasm_raw.splitlines()
+        if ln.strip() and not _NOP_OR_PROLOGUE_RE.match(ln) and _SINK_INSN_RE.search(ln)
+    ][:8]
+    hyp_str = ", ".join(f"{h}={p:.2f}" for h, p in hypotheses[:2])
+    sinks_str = ",".join(residual_sinks[:4]) if residual_sinks else "none"
+    parts = [
+        f"[ZOE_INVERSE_SPINE_V1|A_tau={a_tau}|Phi4={phi4:.3f}|MCCv2={spine_info.get('mcc_v2', 0)}|Viol={spine_info.get('piwowarski_unstructured_violations', 0)}|YaoLB={spine_info.get('yao_cut_lower_bound_bits', 0)}b]",
+        f"Primes:{spine_info.get('prime_count', 0)}(irred={spine_info.get('irreducible_crux_count', 0)},collapsed={spine_info.get('structured_collapsed_primes', 0)}) FoldDepth:{fold.get('log_depth', 0)}({fold.get('folded_steps', 0)}ops)",
+        f"Hyp:{hyp_str}|Sinks:{sinks_str}|Syms:{','.join(str(c) for c in callees[:6])}",
+    ]
+    if hot_insns:
+        parts.append("Hot:" + ";".join(hot_insns))
+    parts.append("Q:" + prompt.strip()[:180])
+    return "\n".join(parts)
+
+
+if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrapper, "_inverse_spine_v1_wired", False):
+    _inv_orig_partition_run = PartitionedAgentWrapper.run
+
+    def _inverse_spine_partition_run(
+        self: Any,
+        prompt: str,
+        context: Optional[Mapping[str, Any]] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        spine_info = preprocess_cfg_inverse_spine(context)
+        cfg_obj = getattr(self, "config", None)
+        precompress = bool(getattr(cfg_obj, "inverse_spine_precompress", False))
+
+        res, dec = _inv_orig_partition_run(self, prompt, context=context, *args, **kwargs)
+        stem = dict(getattr(res, "stem_decision", None) or {})
+        stem["inverse_spine_v1"] = spine_info
+
+        if precompress and dec.action == "ESCALATE_RESIDUAL_SLICE" and spine_info.get("available"):
+            hyps = [(str(h["label"]), float(h["probability"])) for h in (dec.top_hypotheses or [])]
+            compact_slice = _build_inverse_spine_compact_slice(
+                prompt,
+                context=context,
+                spine_info=spine_info,
+                hypotheses=hyps,
+                residual_sinks=list(dec.residual_sinks or []),
+                a_tau=int(dec.a_tau),
+                phi4=float(dec.phi4_sharpness),
+            )
+            compact_in_tokens = estimate_token_count(compact_slice)
+            # Only adopt compressed slice when it strictly reduces or matches escalated tokens
+            if compact_in_tokens < dec.escalated_slice_tokens:
+                saved = max(0, dec.raw_baseline_tokens - compact_in_tokens)
+                ratio = round(saved / max(1, dec.raw_baseline_tokens), 4)
+                dec = PartitionDecision(
+                    contract=dec.contract,
+                    action=dec.action,
+                    escalated=dec.escalated,
+                    escalation_target=dec.escalation_target,
+                    a_tau=dec.a_tau,
+                    phi4_sharpness=dec.phi4_sharpness,
+                    k_phi=dec.k_phi,
+                    divergence_dk=dec.divergence_dk,
+                    top_hypotheses=dec.top_hypotheses,
+                    residual_sinks=dec.residual_sinks,
+                    mincut_blocks_kept=dec.mincut_blocks_kept,
+                    total_blocks_seen=dec.total_blocks_seen,
+                    raw_baseline_tokens=dec.raw_baseline_tokens,
+                    escalated_slice_tokens=compact_in_tokens,
+                    tokens_saved=saved,
+                    savings_ratio=ratio,
+                    rationale=(
+                        f"{dec.rationale} [Inverse Spine v1: Zuse MCC-V2={spine_info.get('mcc_v2')}, "
+                        f"collapsed_primes={spine_info.get('structured_collapsed_primes')}, "
+                        f"semiring_depth={spine_info.get('semiring_fold', {}).get('log_depth')}, "
+                        f"yao_lb={spine_info.get('yao_cut_lower_bound_bits')}b]"
+                    ),
+                    total_billed_tokens=getattr(dec, "total_billed_tokens", 0),
+                    whitebox_sensor=getattr(dec, "whitebox_sensor", None),
+                )
+                stem["inverse_spine_compact_slice_tokens"] = compact_in_tokens
+
+        try:
+            res.stem_decision = stem
+        except AttributeError:
+            object.__setattr__(res, "stem_decision", stem)
+        return (res, dec)
+
+    PartitionedAgentWrapper.run = _inverse_spine_partition_run  # type: ignore[method-assign]
+    PartitionedAgentWrapper._inverse_spine_v1_wired = True  # type: ignore[attr-defined]
