@@ -60,6 +60,7 @@ _D_FORM_MEM = {
 _XL_OPS = {
     0: "mcrf",
     16: "bclr",
+    18: "rfid",
     33: "crnor",
     50: "rfi",
     129: "crandc",
@@ -71,6 +72,54 @@ _XL_OPS = {
     417: "crorc",
     449: "cror",
     528: "bcctr",
+}
+
+_FP59_A_OPS = {
+    18: ("fdivs", "abc"),
+    20: ("fsubs", "ab"),
+    21: ("fadds", "ab"),
+    22: ("fsqrts", "b"),
+    24: ("fres", "b"),
+    25: ("fmuls", "ac"),
+    28: ("fmsubs", "acb"),
+    29: ("fmadds", "acb"),
+    30: ("fnmsubs", "acb"),
+    31: ("fnmadds", "acb"),
+}
+
+_FP63_A_OPS = {
+    18: ("fdiv", "ab"),
+    20: ("fsub", "ab"),
+    21: ("fadd", "ab"),
+    22: ("fsqrt", "b"),
+    23: ("fsel", "acb"),
+    25: ("fmul", "ac"),
+    26: ("frsqrte", "b"),
+    28: ("fmsub", "acb"),
+    29: ("fmadd", "acb"),
+    30: ("fnmsub", "acb"),
+    31: ("fnmadd", "acb"),
+}
+
+_FP63_X_OPS = {
+    0: ("fcmpu", "fcmp", False),
+    12: ("frsp", "fd_fb", True),
+    14: ("fctiw", "fd_fb", True),
+    15: ("fctiwz", "fd_fb", True),
+    32: ("fcmpo", "fcmp", False),
+    38: ("mtfsb1", "bt_only", True),
+    40: ("fneg", "fd_fb", True),
+    64: ("mcrfs", "bf_bfa", False),
+    70: ("mtfsb0", "bt_only", True),
+    72: ("fmr", "fd_fb", True),
+    134: ("mtfsfi", "bf_u", True),
+    136: ("fnabs", "fd_fb", True),
+    264: ("fabs", "fd_fb", True),
+    583: ("mffs", "fd_only", True),
+    711: ("mtfsf", "flm_fb", True),
+    814: ("fctid", "fd_fb", True),
+    815: ("fctidz", "fd_fb", True),
+    846: ("fcfid", "fd_fb", True),
 }
 
 # PowerPC Book I v2.01 Appendix J opcode 31 extended opcodes (bits 21..30):
@@ -106,13 +155,16 @@ _X31_OPS = {
     87: ("lbzx", "x_dab", False),
     104: ("neg", "xo_da", True),
     119: ("lbzux", "x_dab", False),
+    122: ("popcntb", "x_sa", False),
     124: ("nor", "x_sab", True),
     136: ("subfe", "xo_dab", True),
     138: ("adde", "xo_dab", True),
     144: ("mtcrf", "mtcrf", False),
+    146: ("mtmsr", "rd_only", False),
     149: ("stdx", "x_dab_s", False),
     150: ("stwcx.", "x_dab_s", False),
     151: ("stwx", "x_dab_s", False),
+    178: ("mtmsrd", "rd_only", False),
     181: ("stdux", "x_dab_s", False),
     183: ("stwux", "x_dab_s", False),
     200: ("subfze", "xo_da", True),
@@ -123,6 +175,7 @@ _X31_OPS = {
     233: ("mulld", "xo_dab", True),
     234: ("addme", "xo_da", True),
     235: ("mullw", "xo_dab", True),
+    246: ("dcbtst", "x_ab", False),
     247: ("stbux", "x_dab_s", False),
     266: ("add", "xo_dab", True),
     278: ("dcbt", "x_ab", False),
@@ -143,19 +196,30 @@ _X31_OPS = {
     457: ("divdu", "xo_dab", True),
     459: ("divwu", "xo_dab", True),
     467: ("mtspr", "mtspr", False),
+    470: ("dcbi", "x_ab", False),
     476: ("nand", "x_sab", True),
     489: ("divd", "xo_dab", True),
     491: ("divw", "xo_dab", True),
     512: ("mcrxr", "bf_only", False),
+    532: ("ldbrx", "x_dab", False),
     533: ("lswx", "x_dab", False),
     534: ("lwbrx", "x_dab", False),
+    535: ("lfsx", "x_fab", False),
     536: ("srw", "x_sab", True),
     539: ("srd", "x_sab", True),
+    567: ("lfsux", "x_fab", False),
     597: ("lswi", "x_nb", False),
     598: ("sync", "sync", False),
+    599: ("lfdx", "x_fab", False),
+    631: ("lfdux", "x_fab", False),
+    660: ("stdbrx", "x_dab_s", False),
     661: ("stswx", "x_dab_s", False),
     662: ("stwbrx", "x_dab_s", False),
+    663: ("stfsx", "x_fab", False),
+    695: ("stfsux", "x_fab", False),
     725: ("stswi", "x_nb_s", False),
+    727: ("stfdx", "x_fab", False),
+    759: ("stfdux", "x_fab", False),
     790: ("lhbrx", "x_dab", False),
     792: ("sraw", "x_sab", True),
     794: ("srad", "x_sab", True),
@@ -166,7 +230,10 @@ _X31_OPS = {
     918: ("sthbrx", "x_dab_s", False),
     922: ("extsh", "x_sa", True),
     954: ("extsb", "x_sa", True),
+    982: ("icbi", "x_ab", False),
+    983: ("stfiwx", "x_fab", False),
     986: ("extsw", "x_sa", True),
+    1014: ("dcbz", "x_ab", False),
 }
 
 # OE=1 variants for XO-form arithmetic (xo + 512); mulhd/mulhdu/mulhw/mulhwu have OE reserved 0
@@ -217,9 +284,10 @@ def decode_ppc_instruction(word: int, offset: int = 0) -> dict[str, object]:
     ra = (word >> 16) & 0x1F
     rb = (word >> 11) & 0x1F
 
-    if op == 3:
+    if op in (2, 3):
         si = _s16(word & 0xFFFF)
-        return _known(word, offset, "twi", [rt, f"r{ra}", si], f"{rt}, r{ra}, {si}")
+        mnem = "tdi" if op == 2 else "twi"
+        return _known(word, offset, mnem, [rt, f"r{ra}", si], f"{rt}, r{ra}, {si}")
 
     if op in (10, 11):
         if (word >> 22) & 1:
@@ -283,7 +351,7 @@ def decode_ppc_instruction(word: int, offset: int = 0) -> dict[str, object]:
             return _known(word, offset, mnem, [rt, ra], f"{rt}, {ra}")
         if lk:
             return _unknown(word, offset)
-        if base in ("rfi", "isync"):
+        if base in ("rfi", "rfid", "isync"):
             return _known(word, offset, base, [], "")
         if base == "mcrf":
             return _known(word, offset, "mcrf", [f"cr{(rt >> 2)}", f"cr{(ra >> 2)}"], f"cr{rt >> 2}, cr{ra >> 2}")
@@ -367,16 +435,62 @@ def decode_ppc_instruction(word: int, offset: int = 0) -> dict[str, object]:
             return _known(word, offset, mnem, [f"cr{rt >> 2}"], f"cr{rt >> 2}")
         if fmt in ("x_nb", "x_nb_s"):
             return _known(word, offset, mnem, [f"r{rt}", f"r{ra}", rb], f"r{rt}, r{ra}, {rb}")
+        if fmt == "x_fab":
+            return _known(word, offset, mnem, [f"f{rt}", f"r{ra}", f"r{rb}"], f"f{rt}, r{ra}, r{rb}")
         return _known(word, offset, mnem, [], "")
+
+    if op == 56:
+        dq = _s16(word & 0xFFF0)
+        return _known(word, offset, "lq", [f"r{rt}", f"{dq}(r{ra})"], f"r{rt}, {dq}(r{ra})")
 
     if op in (58, 62):
         sub = word & 0x3
         ds = _s16(word & 0xFFFC)
-        names = {0: "ld", 1: "ldu", 2: "lwa"} if op == 58 else {0: "std", 1: "stdu"}
+        names = {0: "ld", 1: "ldu", 2: "lwa"} if op == 58 else {0: "std", 1: "stdu", 2: "stq"}
         mnem = names.get(sub)
         if mnem is None:
             return _unknown(word, offset)
         return _known(word, offset, mnem, [f"r{rt}", f"{ds}(r{ra})"], f"r{rt}, {ds}(r{ra})")
+
+    if op in (59, 63):
+        rc = word & 1
+        xo5 = (word >> 1) & 0x1F
+        frc = (word >> 6) & 0x1F
+        a_tbl = _FP59_A_OPS if op == 59 else _FP63_A_OPS
+        if xo5 in a_tbl:
+            base, kind = a_tbl[xo5]
+            mnem = base + ("." if rc else "")
+            if kind == "ab":
+                return _known(word, offset, mnem, [f"f{rt}", f"f{ra}", f"f{rb}"], f"f{rt}, f{ra}, f{rb}")
+            if kind == "ac":
+                return _known(word, offset, mnem, [f"f{rt}", f"f{ra}", f"f{frc}"], f"f{rt}, f{ra}, f{frc}")
+            if kind == "b":
+                return _known(word, offset, mnem, [f"f{rt}", f"f{rb}"], f"f{rt}, f{rb}")
+            return _known(word, offset, mnem, [f"f{rt}", f"f{ra}", f"f{frc}", f"f{rb}"], f"f{rt}, f{ra}, f{frc}, f{rb}")
+        if op == 63:
+            xo10 = (word >> 1) & 0x3FF
+            xspec = _FP63_X_OPS.get(xo10)
+            if xspec is not None:
+                base, kind, has_rc = xspec
+                if rc and not has_rc:
+                    return _unknown(word, offset)
+                mnem = base + ("." if (rc and has_rc) else "")
+                if kind == "fcmp":
+                    return _known(word, offset, mnem, [f"cr{rt >> 2}", f"f{ra}", f"f{rb}"], f"cr{rt >> 2}, f{ra}, f{rb}")
+                if kind == "fd_fb":
+                    return _known(word, offset, mnem, [f"f{rt}", f"f{rb}"], f"f{rt}, f{rb}")
+                if kind == "fd_only":
+                    return _known(word, offset, mnem, [f"f{rt}"], f"f{rt}")
+                if kind == "bt_only":
+                    return _known(word, offset, mnem, [rt], str(rt))
+                if kind == "bf_bfa":
+                    return _known(word, offset, mnem, [f"cr{rt >> 2}", f"cr{ra >> 2}"], f"cr{rt >> 2}, cr{ra >> 2}")
+                if kind == "bf_u":
+                    u = (word >> 12) & 0xF
+                    return _known(word, offset, mnem, [f"cr{rt >> 2}", u], f"cr{rt >> 2}, {u}")
+                if kind == "flm_fb":
+                    flm = (word >> 17) & 0xFF
+                    return _known(word, offset, mnem, [f"0x{flm:02x}", f"f{rb}"], f"0x{flm:02x}, f{rb}")
 
     return _unknown(word, offset)
 

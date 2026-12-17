@@ -109,6 +109,114 @@ class _VaxDisassembler:
             )
 
 
+class _S390Disassembler:
+    def __init__(self, decoder):
+        self.decoder = decoder
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        pos = 0
+        n = len(data)
+        while pos + 2 <= n:
+            try:
+                insn = self.decoder.decode(data, pos)
+                size = max(2, len(insn.data))
+                yield SimpleNamespace(
+                    address=address + pos,
+                    mnemonic=insn.mnemonic,
+                    op_str=insn.operands.strip(),
+                    bytes=insn.data,
+                    size=size,
+                    branch_target=(address + insn.target) if insn.target is not None else None,
+                    is_call=(insn.mnemonic.lower() in ('bal', 'balr', 'bas', 'basr', 'bras', 'brasl')),
+                )
+                pos += size
+            except Exception:
+                raw = data[pos : pos + 2]
+                yield SimpleNamespace(
+                    address=address + pos,
+                    mnemonic='.half',
+                    op_str=f'0x{int.from_bytes(raw, "big"):04x}',
+                    bytes=raw,
+                    size=2,
+                    branch_target=None,
+                    is_call=False,
+                )
+                pos += 2
+
+
+class _Tns16Disassembler:
+    def __init__(self, code_spaces=None, pep_map=None):
+        self.code_spaces = list(code_spaces or ())
+        self.pep_map = dict(pep_map or {})
+        self.detail = False
+        self.skipdata = False
+
+    def _space_for_offset(self, foff: int):
+        for cs in self.code_spaces:
+            if cs.file_offset <= foff < cs.file_offset + 0x20000:
+                return cs
+        return None
+
+    def disasm(self, data, address):
+        from ablation.tandem.tns_isa import decode_tns_word
+
+        for offset in range(0, len(data) - len(data) % 2, 2):
+            va = address + offset
+            w = struct.unpack_from('>H', data, offset)[0]
+            cs = self._space_for_offset(va)
+            word_addr = ((va - cs.file_offset) // 2) if cs is not None else (va // 2)
+            insn = decode_tns_word(w, word_addr & 0xFFFF, va)
+            target_va = None
+            op_str = insn.operands
+            if insn.pep_target is not None and cs is not None:
+                resolved = self.pep_map.get((cs.index, insn.pep_target))
+                if resolved is not None:
+                    target_va, callee_name = resolved
+                    op_str = f"pep[{insn.pep_target}] ({callee_name})"
+            yield SimpleNamespace(
+                address=va,
+                mnemonic=insn.mnemonic,
+                op_str=op_str,
+                bytes=w.to_bytes(2, 'big'),
+                size=2,
+                branch_target=target_va,
+                is_call=(insn.category == 'call'),
+            )
+
+
+class _PpcAsDisassembler:
+    def __init__(self):
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        from ablation.ibm_timi.ppc_as import decode_ppc_instruction
+
+        for offset in range(0, len(data) - len(data) % 4, 4):
+            va = address + offset
+            w = struct.unpack_from('>I', data, offset)[0]
+            dec = decode_ppc_instruction(w, va)
+            mnem = str(dec['mnemonic'])
+            ops = str(dec['operand_text'])
+            target = None
+            if mnem == 'bl':
+                li = w & 0x03FFFFFC
+                if li & 0x02000000:
+                    li -= 0x04000000
+                target = va + li
+            yield SimpleNamespace(
+                address=va,
+                mnemonic=mnem,
+                op_str=ops,
+                bytes=w.to_bytes(4, 'big'),
+                size=4,
+                branch_target=target,
+                is_call=(mnem in ('bl', 'bctrl')),
+            )
+
+
 @contextlib.contextmanager
 def _quiet_lief_scope():
     """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT 10001)."""
@@ -163,6 +271,57 @@ def _is_alpha_pe_header(data: bytes) -> bool:
     return is_alpha_pe(data)
 
 
+def _is_os2_ne_header(data: bytes) -> bool:
+    if len(data) < 0x40 or data[:2] != b'MZ':
+        return False
+    lfanew = struct.unpack_from('<I', data, 0x3C)[0]
+    return 0x40 <= lfanew <= len(data) - 64 and data[lfanew:lfanew + 2] == b'NE'
+
+
+def _is_os2_lx_header(data: bytes) -> bool:
+    if len(data) < 0x40 or data[:2] != b'MZ':
+        return False
+    lfanew = struct.unpack_from('<I', data, 0x3C)[0]
+    return 0x40 <= lfanew <= len(data) - 0xC4 and data[lfanew:lfanew + 2] in (b'LX', b'LE')
+
+
+def _is_dos_mz_header(data: bytes) -> bool:
+    if len(data) < 0x40 or data[:2] != b'MZ':
+        return False
+    from ablation.rom.dos_mz import is_dos_mz_exe
+    return is_dos_mz_exe(data)
+
+
+def _is_sunos_aout_header(data: bytes) -> bool:
+    return len(data) >= 32 and struct.unpack_from('>I', data, 0)[0] == 0x01030107
+
+
+def _is_zos_s390_header(data: bytes) -> bool:
+    return len(data) >= 0x78 and data[:8] == b'\xc9\xc5\xe6\xd7\xd3\xd4\xc8\x40'
+
+
+def _is_ibm_timi_header(data: bytes) -> Optional[str]:
+    if len(data) < 0x400 or data[0x222:0x224] != b'\x02\x01':
+        return None
+    from ablation.ibm_timi.program import recover_program
+    try:
+        rec = recover_program(data, '<memory>')
+        return 'timi_opm' if hasattr(rec, 'disassemble') else 'ppc_as'
+    except Exception:
+        return None
+
+
+def _is_tandem_code100_header(data: bytes) -> bool:
+    if len(data) < 0x2000 or data[:4] == b'\x7fELF' or data[:2] == b'MZ':
+        return False
+    from ablation.tandem.tns import parse_tns_code100
+    try:
+        s = parse_tns_code100(data, source='<memory>')
+        return bool(s.binder_parsed and s.code_spaces)
+    except Exception:
+        return False
+
+
 def _is_openvms_header(data: bytes) -> Optional[str]:
     if len(data) >= 512:
         if data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'):
@@ -186,6 +345,19 @@ def _elf_arch(data: bytes) -> str:
         return 'alpha'
     if _is_alpha_pe_header(data):
         return 'alpha'
+    if _is_os2_ne_header(data):
+        return 'x86_16'
+    if _is_os2_lx_header(data):
+        return 'x86_32'
+    if _is_dos_mz_header(data):
+        return 'x86_16'
+    if _is_sunos_aout_header(data):
+        return 'sparc'
+    if _is_zos_s390_header(data):
+        return 's390'
+    timi_arch = _is_ibm_timi_header(data)
+    if timi_arch is not None:
+        return timi_arch
     vms_arch = _is_openvms_header(data)
     if vms_arch is not None:
         return vms_arch
@@ -202,12 +374,18 @@ def _elf_arch(data: bytes) -> str:
     if _is_x86_rom_header(data):
         return 'x86_16'
     if data[:4] != b'\x7fELF':
+        if _is_tandem_code100_header(data):
+            return 'tns16'
         return 'x86_64'
     ei_data = data[5]  # ELFDATA2LSB=1, ELFDATA2MSB=2
     bo = '>' if ei_data == 2 else '<'
     e_machine = struct.unpack_from(bo + 'H', data, 18)[0]
     if e_machine == 8:     # EM_MIPS
         return 'mips32' if data[4] == 1 else 'mips64'
+    if e_machine in (2, 18):  # EM_SPARC / EM_SPARC32PLUS
+        return 'sparc'
+    if e_machine == 43:    # EM_SPARCV9
+        return 'sparc64'
     if e_machine == 183:   # EM_AARCH64
         return 'arm64'
     if e_machine == 40:    # EM_ARM
@@ -463,6 +641,8 @@ class WindowAnalyzer:
         self._vms = None
         self._coff = None
         self._flex286 = None
+        self._tns100 = None
+        self._tns_pep_map: Dict[Tuple[int, int], Tuple[int, str]] = {}
         self._sym_names: Dict[int, str] = {}
         self._vms_proc_names: Dict[int, str] = {}
         self._vms_calls: Dict[int, Tuple[int, str]] = {}
@@ -476,6 +656,20 @@ class WindowAnalyzer:
             self._load_alpha_pe()
         elif self.arch == 'alpha' and data:
             self._load_alpha_ecoff()
+        elif data and _is_os2_ne_header(data):
+            self._load_os2_ne()
+        elif data and _is_os2_lx_header(data):
+            self._load_os2_lx()
+        elif data and _is_dos_mz_header(data):
+            self._load_dos_mz()
+        elif data and _is_sunos_aout_header(data):
+            self._load_sunos_aout()
+        elif data and _is_zos_s390_header(data):
+            self._load_zos_s390()
+        elif self.arch in ('ppc_as', 'timi_opm') and data:
+            self._load_ibm_timi()
+        elif self.arch == 'tns16' and data:
+            self._load_tandem_code100()
         elif data and _is_i386_coff_header(data):
             self._load_i386_coff()
         elif self.arch == 'x86_16' and data and _is_flexos_286_header(data):
@@ -826,6 +1020,206 @@ class WindowAnalyzer:
                             starts.add(ph.p_vaddr + wi * 4)
         self._func_starts = starts
 
+    def _load_os2_ne(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.os2.ne import parse_ne
+
+        ne = parse_ne(self.data, source=self.path or '<memory>')
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = []
+        starts = set()
+        entry_cs = int(ne.header.get('entry_cs', 0) or 0)
+        entry_ip = int(ne.header.get('entry_ip', 0) or 0)
+        if entry_cs > 0:
+            eva = (entry_cs << 16) | entry_ip
+            starts.add(eva)
+            self._sym_names[eva] = '_ne_entry'
+        for exp in ne.exports:
+            if exp.segment > 0:
+                eva = (exp.segment << 16) | (exp.offset & 0xFFFF)
+                starts.add(eva)
+                self._sym_names[eva] = exp.name or f'ord_{exp.ordinal}'
+        first_code = None
+        for seg in ne.segments:
+            if seg.file_offset <= 0 or seg.file_size <= 0 or seg.file_offset >= len(self.data):
+                continue
+            seg_va = seg.index << 16
+            seg_len = min(seg.file_size, len(self.data) - seg.file_offset)
+            self._sections.append((seg_va, seg.file_offset, seg_len))
+            _extract_strings_into(self.data[seg.file_offset : seg.file_offset + seg_len], seg_va, self.strings)
+            if 'CODE' in seg.flag_names and first_code is None:
+                first_code = (seg_va, seg_va + seg_len)
+        if first_code is not None:
+            self._text_start, self._text_end = first_code
+        self._func_starts = starts
+
+    def _load_os2_lx(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.os2.lx import parse_lx
+
+        lx = parse_lx(self.data, source=self.path or '<memory>')
+        obj_by_idx = {o.index: o for o in lx.objects}
+        self.base_va = min((o.reloc_base_addr for o in lx.objects if o.reloc_base_addr), default=0x10000)
+        self._is_pie = False
+        page_size = int(lx.header.get('page_size', 4096) or 4096)
+        data_pages_off = int(lx.header.get('data_pages_offset', 0) or 0)
+        starts = set()
+        eip_obj = int(lx.header.get('eip_object', 0) or 0)
+        eip_off = int(lx.header.get('eip', 0) or 0)
+        if eip_obj in obj_by_idx:
+            eva = obj_by_idx[eip_obj].reloc_base_addr + eip_off
+            starts.add(eva)
+            self._sym_names[eva] = '_lx_entry'
+        for ent in lx.entries:
+            if ent.object_index in obj_by_idx and ent.kind in ('entry16', 'entry32', 'callgate286'):
+                eva = obj_by_idx[ent.object_index].reloc_base_addr + ent.offset
+                starts.add(eva)
+                self._sym_names[eva] = ent.name or f'ord_{ent.ordinal}'
+        # Reconstruct contiguous object buffers so _sections maps every object VA directly
+        flat = bytearray()
+        self._sections = []
+        first_code = None
+        for obj in lx.objects:
+            if obj.page_table_entries <= 0:
+                continue
+            obj_off = len(flat)
+            start_idx = obj.page_table_index - 1
+            for pi in range(start_idx, min(len(lx.pages), start_idx + obj.page_table_entries)):
+                pg = lx.pages[pi]
+                if pg.flags == 0 and pg.data_size > 0:
+                    foff = data_pages_off + pg.page_data_offset
+                    chunk = self.data[foff : min(len(self.data), foff + pg.data_size)]
+                    flat.extend(chunk)
+                    if len(chunk) < page_size:
+                        flat.extend(b'\x00' * (page_size - len(chunk)))
+                else:
+                    flat.extend(b'\x00' * page_size)
+            obj_len = len(flat) - obj_off
+            self._sections.append((obj.reloc_base_addr, obj_off, obj_len))
+            _extract_strings_into(bytes(flat[obj_off : obj_off + obj_len]), obj.reloc_base_addr, self.strings)
+            if 'EXECUTABLE' in obj.flag_names and first_code is None:
+                first_code = (obj.reloc_base_addr, obj.reloc_base_addr + obj_len)
+        if flat:
+            self.data = bytes(flat)
+        if first_code is not None:
+            self._text_start, self._text_end = first_code
+        self._func_starts = starts
+
+    def _load_dos_mz(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.rom.dos_mz import parse_dos_mz
+
+        mz = parse_dos_mz(self.data, source=self.path or '<memory>')
+        self.base_va = 0
+        self._is_pie = False
+        img_end = min(len(self.data), mz.declared_image_bytes) if mz.declared_image_bytes > mz.header_bytes else len(self.data)
+        img_len = max(0, img_end - mz.header_bytes)
+        self._sections = [(0, mz.header_bytes, img_len)]
+        self._text_start = 0
+        self._text_end = img_len
+        _extract_strings_into(self.data[mz.header_bytes : img_end], 0, self.strings)
+        entry = ((mz.init_cs & 0xFFFF) * 16 + mz.init_ip) & 0xFFFFF
+        self._func_starts = {entry} if 0 <= entry < img_len else set()
+        if 0 <= entry < img_len:
+            self._sym_names[entry] = '_mz_entry'
+
+    def _load_sunos_aout(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.sunos import parse_aout
+
+        aout = parse_aout(self.data, self.path or '<memory>')
+        self.base_va = aout.text_base
+        self._is_pie = False
+        self._sections = [(aout.text_base, 32, aout.header.text_size)]
+        self._text_start = aout.text_base
+        self._text_end = aout.text_base + aout.header.text_size
+        if aout.data_bytes:
+            _extract_strings_into(aout.data_bytes, aout.data_base, self.strings)
+        starts = {aout.header.entry} if aout.header.entry else set()
+        for sym in aout.symbols:
+            if (sym.type & 0x1E) == 0x04 and sym.name:
+                starts.add(sym.value)
+                self._sym_names[sym.value] = sym.name
+                self.plt[sym.value] = sym.name
+        self._func_starts = starts
+
+    def _load_zos_s390(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.ibm_zos.functions import recover_functions
+        from ablation.ibm_zos.loadmodule import parse_load_image
+
+        img = parse_load_image(self.data, Path(self.path).name if self.path else '<memory>')
+        rec = recover_functions(img, include_cfg=False)
+        self.data = img.text
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = [(0, 0, len(img.text))]
+        self._text_start = 0
+        self._text_end = len(img.text)
+        _extract_strings_into(img.text, 0, self.strings)
+        starts = {img.entry_rva} if 0 <= img.entry_rva < len(img.text) else set()
+        if 0 <= img.entry_rva < len(img.text):
+            self._sym_names[img.entry_rva] = '_zos_entry'
+        for fn in rec.functions:
+            starts.add(fn.entry_rva)
+            if fn.name:
+                self._sym_names[fn.entry_rva] = fn.name
+                self.plt[fn.entry_rva] = fn.name
+        self._func_starts = starts
+
+    def _load_ibm_timi(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.ibm_timi.program import recover_program
+
+        rec = recover_program(self.data, Path(self.path).name if self.path else '<memory>')
+        self.base_va = rec.code_start
+        self._is_pie = False
+        code_len = max(0, rec.code_end - rec.code_start + 1)
+        self._sections = [(rec.code_start, rec.code_start, code_len)]
+        self._text_start = rec.code_start
+        self._text_end = rec.code_end + 1
+        _extract_strings_into(self.data, 0, self.strings)
+        starts = {rec.code_start}
+        self._sym_names[rec.code_start] = rec.object_header.name
+        if hasattr(rec, 'disassemble_ppc'):
+            try:
+                ppc_res = rec.disassemble_ppc(self.data)
+                for proc in ppc_res.get('procedures', []):
+                    pstart = int(proc['code_start'])
+                    starts.add(pstart)
+                    pname = f"{rec.object_header.name}_pep" if proc.get('is_pep') else f"{rec.object_header.name}_proc_{proc['procedure_index']}"
+                    self._sym_names[pstart] = pname
+            except Exception:
+                pass
+        self._func_starts = starts
+
+    def _load_tandem_code100(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.tandem.tns import parse_tns_code100
+
+        summary = parse_tns_code100(self.data, source=self.path or '<memory>')
+        self._tns100 = summary
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = [(0, 0, len(self.data))]
+        cs_map = {cs.index: cs for cs in summary.code_spaces}
+        if summary.code_spaces:
+            self._text_start = summary.code_spaces[0].file_offset
+            self._text_end = summary.code_spaces[-1].file_offset + 0x20000
+        starts = set()
+        for proc in summary.defined_procedures:
+            cs = cs_map.get(proc.code_space)
+            if cs is None:
+                continue
+            va = cs.file_offset + proc.entry_word_addr * 2
+            starts.add(va)
+            self._sym_names[va] = proc.name
+            self.plt[va] = proc.name
+            self._tns_pep_map[(proc.code_space, proc.pep_index)] = (va, proc.name)
+        _extract_strings_into(self.data, 0, self.strings)
+        self._func_starts = starts
+
     def _load_mips(self) -> None:
         from elftools.elf.elffile import ELFFile
         from io import BytesIO
@@ -971,6 +1365,9 @@ class WindowAnalyzer:
                 start = end + 1
 
     def _build_plt(self, binary) -> None:
+        if self.arch in ('sparc', 'sparc64'):
+            self._build_plt_sparc(binary)
+            return
         if self.arch == 'arm32':
             self._build_plt_arm32(binary)
             return
@@ -1054,6 +1451,36 @@ class WindowAnalyzer:
                         self.plt[stub_va] = got_to_sym[got_va]
                 elif chunk[start:start + 2] == b'\xff\xa3':  # jmp [rbx+disp] unlikely
                     pass
+
+    def _build_plt_sparc(self, binary) -> None:
+        try:
+            rela_plt = binary.get_section('.rela.plt')
+            if rela_plt is not None:
+                raw = bytes(rela_plt.content)
+                is_64 = (self.arch == 'sparc64')
+                step = 24 if is_64 else 12
+                for off in range(0, len(raw) - step + 1, step):
+                    if is_64:
+                        r_offset, r_info = struct.unpack_from('>QQ', raw, off)
+                        sym_idx = r_info >> 32
+                    else:
+                        r_offset, r_info = struct.unpack_from('>II', raw, off)
+                        sym_idx = r_info >> 8
+                    try:
+                        sym = binary.dynamic_symbols[sym_idx]
+                        if sym.name:
+                            self.plt[r_offset] = sym.name.split('@')[0]
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not self.plt:
+            try:
+                for rel in binary.relocations:
+                    if rel.has_symbol and rel.symbol.name and 'JMP_SLOT' in str(getattr(rel, 'type', '')):
+                        self.plt[int(rel.address)] = rel.symbol.name.split('@')[0]
+            except Exception:
+                pass
 
     def _build_plt_arm32(self, binary) -> None:
         names = []
@@ -1351,6 +1778,18 @@ class WindowAnalyzer:
                 self._md = _AlphaDisassembler(self._alpha_pe.decoder)
             elif self.arch == 'alpha':
                 self._md = _AlphaDisassembler(self._alpha.decoder)
+            elif self.arch == 's390':
+                from ablation.ibm_zos.s390 import S390Decoder
+
+                self._md = _S390Disassembler(S390Decoder())
+            elif self.arch == 'tns16':
+                spaces = self._tns100.code_spaces if self._tns100 is not None else ()
+                self._md = _Tns16Disassembler(code_spaces=spaces, pep_map=self._tns_pep_map)
+            elif self.arch in ('ppc_as', 'timi_opm'):
+                self._md = _PpcAsDisassembler()
+            elif self.arch in ('sparc', 'sparc64'):
+                sp_mode = capstone.CS_MODE_BIG_ENDIAN | (capstone.CS_MODE_V9 if self.arch == 'sparc64' else 0)
+                self._md = capstone.Cs(capstone.CS_ARCH_SPARC, sp_mode)
             elif self.arch == 'arm32':
                 self._md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
             elif self.arch == 'arm64':
@@ -1475,13 +1914,17 @@ class WindowAnalyzer:
                 else:
                     nm = self._alpha.symbol_at_va(addr) if self._alpha else None
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
-            elif self.arch in ('x86_32', 'x86_16') and addr in self._func_starts:
+            elif self.arch in ('x86_32', 'x86_16', 'sparc', 'sparc64', 's390', 'tns16', 'ppc_as', 'timi_opm') and addr in self._func_starts:
                 nm = self._sym_names.get(addr)
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
 
-            if self.arch in ('x86_64', 'x86_32', 'x86_16'):
+            if self.arch in ('x86_64', 'x86_32', 'x86_16', 'sparc', 'sparc64'):
                 call_mnems = {'call'}
-            elif self.arch == 'ppc64le':
+            elif self.arch == 's390':
+                call_mnems = {'bal', 'balr', 'bas', 'basr', 'bras', 'brasl'}
+            elif self.arch == 'tns16':
+                call_mnems = {'pcal', 'xcal'}
+            elif self.arch in ('ppc64le', 'ppc_as'):
                 call_mnems = {'bl', 'bctrl'}
             elif self.arch in ('mips32', 'mips64'):
                 call_mnems = {'jal', 'jalr'}
@@ -1504,6 +1947,8 @@ class WindowAnalyzer:
                         target = insn.branch_target if insn.is_call else None
                 elif self.arch == 'pa-risc':
                     target = insn.branch_target if insn.is_call else None
+                elif self.arch in ('s390', 'tns16', 'ppc_as'):
+                    target = getattr(insn, 'branch_target', None) if getattr(insn, 'is_call', False) else None
                 elif self.arch == 'alpha':
                     target = insn.branch_target if insn.is_call else None
                     if target is None and addr in alpha_calls:

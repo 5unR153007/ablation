@@ -323,6 +323,48 @@ def cmd_xar(args):
     return xar_main(args.arguments)
 
 
+def cmd_ibm_zos(args):
+    from ablation.ibm_zos.cli import main as zos_main
+
+    return zos_main(args.arguments)
+
+
+def cmd_ibm_timi(args):
+    from ablation.ibm_timi.cli import main as timi_main
+
+    return timi_main(args.arguments)
+
+
+def cmd_os2(args):
+    from ablation.os2.cli import main as os2_main
+
+    return os2_main(args.arguments)
+
+
+def cmd_uefi(args):
+    from ablation.parsers.uefi_fv import main as uefi_main
+
+    return uefi_main(args.arguments)
+
+
+def cmd_fat(args):
+    from ablation.parsers.fat_eltorito import main as fat_main
+
+    return fat_main(args.arguments)
+
+
+def cmd_cab(args):
+    from ablation.parsers.legacy_archives import main_cab
+
+    return main_cab(args.arguments)
+
+
+def cmd_lha(args):
+    from ablation.parsers.legacy_archives import main_lha
+
+    return main_lha(args.arguments)
+
+
 def cmd_window(args):
     """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
@@ -2910,29 +2952,64 @@ def main():
     register_flexos_subparser(sub)
 
     # powerfw
-    p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, OpenPOWER STB, pSeries PPS Microcode, PReP .6xe, and mcode_ecc.outf analysis')
-    p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, stb-info, pseries-info, mcode-info, or inventory arguments')
+    p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, CHRP bootfile, OpenPOWER STB, pSeries PPS Microcode, PReP .6xe, and mcode_ecc.outf analysis')
+    p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, ui3-tarballs, chrp-info, stb-info, pseries-info, mcode-info, or inventory arguments')
     p_powerfw.set_defaults(func=cmd_powerfw)
 
     # tandem
-    p_tandem = sub.add_parser('tandem', help='Tandem / Compaq NonStop PAK, Guardian BACKUP, Code 100 TNS, and Code 700 TNS/R MIPS32-BE ELF analysis')
-    p_tandem.add_argument('arguments', nargs=argparse.REMAINDER, help='pak-info, pak-extract, obj-info, or inventory arguments')
+    p_tandem = sub.add_parser('tandem', help='Tandem / Compaq NonStop PAK, Guardian BACKUP, Code 100 TNS (plus 16-bit TNS disasm), and Code 700 TNS/R MIPS32-BE ELF analysis')
+    p_tandem.add_argument('arguments', nargs=argparse.REMAINDER, help='pak-info, pak-extract, obj-info, tns-disasm, or inventory arguments')
     p_tandem.set_defaults(func=cmd_tandem)
 
     # rom
-    p_rom = sub.add_parser('rom', help='PCI/PnP Option ROM (0x55AA/PCIR/$PnP) and real-mode x86-16 reset-vector ROM analysis')
-    p_rom.add_argument('arguments', nargs=argparse.REMAINDER, help='option-info, x86-info, disasm, or inventory arguments')
+    p_rom = sub.add_parser('rom', help='PCI/PnP Option ROM (0x55AA/PCIR/$PnP), real-mode x86-16 reset-vector ROM, and 16-bit DOS MZ analysis')
+    p_rom.add_argument('arguments', nargs=argparse.REMAINDER, help='option-info, x86-info, mz-info, disasm, or inventory arguments')
     p_rom.set_defaults(func=cmd_rom)
 
     # aix
-    p_aix = sub.add_parser('aix', help='Structural AIX BFF (dumprestor.h 60011/60012 Huffman) package analysis')
-    p_aix.add_argument('arguments', nargs=argparse.REMAINDER, help='bff-info, bff-extract, or bff-inventory arguments')
+    p_aix = sub.add_parser('aix', help='Structural AIX BFF (dumprestor.h 60011/60012), <bigaf> archive, and XCOFF32/XCOFF64 analysis')
+    p_aix.add_argument('arguments', nargs=argparse.REMAINDER, help='bff-info, bff-extract, bff-inventory, bigaf-info, bigaf-extract, or xcoff-info arguments')
     p_aix.set_defaults(func=cmd_aix)
 
     # xar
     p_xar = sub.add_parser('xar', help='Apple / macOS XAR (xar!) .pkg archive analysis and safe extraction')
     p_xar.add_argument('arguments', nargs=argparse.REMAINDER, help='info or extract arguments')
     p_xar.set_defaults(func=cmd_xar)
+
+    # ibm-zos
+    p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, SMP/E, DB2 DBRM, S/390 load module, OMF object deck, SECEX, and side-deck analysis')
+    p_zos.add_argument('arguments', nargs=argparse.REMAINDER, help='netdata-list, smpe-info, dbrm-inspect, image-info, disassemble, functions, callgraph, obj-link, secex-info, or sid-* arguments')
+    p_zos.set_defaults(func=cmd_ibm_zos)
+
+    # ibm-timi
+    p_timi = sub.add_parser('ibm-timi', help='IBM i / OS/400 SAVF, QZRDPACK, OPM CL TIMI, and PowerPC AS 64-bit program analysis')
+    p_timi.add_argument('arguments', nargs=argparse.REMAINDER, help='savf-info, savf-stream-info, qzrd-info, catalogue-info, program-info, opm-disasm, or ppc-disasm arguments')
+    p_timi.set_defaults(func=cmd_ibm_timi)
+
+    # os2
+    p_os2 = sub.add_parser('os2', help='IBM OS/2 1.x NE, OS/2 2.x LX/LE, and SaveDskF (.dsk) analysis')
+    p_os2.add_argument('arguments', nargs=argparse.REMAINDER, help='ne-info, lx-info, dsk-info, dsk-extract, dsk-binaries, or scan-dir arguments')
+    p_os2.set_defaults(func=cmd_os2)
+
+    # uefi
+    p_uefi = sub.add_parser('uefi', help='UEFI PI _FVH Firmware Volume / FFS and IBM/Lenovo BoMC .uxz/.upd analysis')
+    p_uefi.add_argument('arguments', nargs=argparse.REMAINDER, help='info or bomc-iso arguments')
+    p_uefi.set_defaults(func=cmd_uefi)
+
+    # fat
+    p_fat = sub.add_parser('fat', help='Raw FAT12/FAT16 disk image and ISO 9660 El Torito boot-catalog analysis')
+    p_fat.add_argument('arguments', nargs=argparse.REMAINDER, help='info, extract, or el-torito arguments')
+    p_fat.set_defaults(func=cmd_fat)
+
+    # cab
+    p_cab = sub.add_parser('cab', help='Microsoft Cabinet (MSCF) NONE/MSZIP archive analysis and safe extraction')
+    p_cab.add_argument('arguments', nargs=argparse.REMAINDER, help='info or extract arguments')
+    p_cab.set_defaults(func=cmd_cab)
+
+    # lha
+    p_lha = sub.add_parser('lha', help='LHA/LZH (-lh0-/-lh5-) archive and SFX analyzer, CRC-16 verifier, and extractor')
+    p_lha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, verify, or extract arguments')
+    p_lha.set_defaults(func=cmd_lha)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

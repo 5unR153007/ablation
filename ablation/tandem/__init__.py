@@ -24,6 +24,11 @@ from .tns import (
     parse_tns_code100,
     parse_tnsr_code700_elf,
 )
+from .tns_isa import (
+    TnsInstruction,
+    decode_tns_word,
+    disassemble_tns_procedure,
+)
 
 __all__ = [
     "DEFAULT_MAX_PAK_OUTPUT",
@@ -36,9 +41,12 @@ __all__ = [
     "TnsCodeSpace",
     "TnsDefinedProcedure",
     "TnsExternalSymbol",
+    "TnsInstruction",
     "TnsrElfSection",
     "TnsrElfSummary",
     "decode_guardian_edit_preview",
+    "decode_tns_word",
+    "disassemble_tns_procedure",
     "extract_tandem_pak",
     "is_tandem_pak",
     "parse_tandem_pak",

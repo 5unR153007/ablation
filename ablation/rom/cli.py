@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+from .dos_mz import is_dos_mz_exe, read_dos_mz
 from .option_rom import RomFormatError, is_option_rom, parse_option_rom, read_option_rom
 from .x86_rom import disassemble_x86_16, is_x86_reset_vector_rom, parse_x86_rom, read_x86_rom
 
@@ -23,6 +24,14 @@ def _cmd_option_info(args: argparse.Namespace) -> int:
 
 def _cmd_x86_info(args: argparse.Namespace) -> int:
     return _emit(read_x86_rom(args.input, max_insns=args.max_insns).to_dict())
+
+
+def _cmd_mz_info(args: argparse.Namespace) -> int:
+    return _emit(
+        read_dos_mz(args.input, max_insns=args.max_insns).to_dict(
+            include_relocations=args.relocations
+        )
+    )
 
 
 def _cmd_disasm(args: argparse.Namespace) -> int:
@@ -92,6 +101,12 @@ def build_parser(prog: str = "ablation rom") -> argparse.ArgumentParser:
     p_x86.add_argument("input")
     p_x86.add_argument("--max-insns", type=int, default=12)
     p_x86.set_defaults(handler=_cmd_x86_info)
+
+    p_mz = sub.add_parser("mz-info", help="parse a pure 16-bit DOS MZ executable (excluding PE/NE/LX/LE)")
+    p_mz.add_argument("input")
+    p_mz.add_argument("--max-insns", type=int, default=12)
+    p_mz.add_argument("--relocations", action="store_true")
+    p_mz.set_defaults(handler=_cmd_mz_info)
 
     p_dis = sub.add_parser("disasm", help="disassemble x86-16 bytes at a file offset in a ROM")
     p_dis.add_argument("input")

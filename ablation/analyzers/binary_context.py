@@ -137,6 +137,9 @@ def _detect_arch(binary) -> str:
         if 'PPC' in m or 'POWERPC' in m:
             cls = str(binary.header.identity_class)
             return 'ppc64' if '64' in cls else 'ppc32'
+        if 'SPARC' in m:
+            cls = str(binary.header.identity_class)
+            return 'sparc64' if '64' in cls else 'sparc'
         # EM_386 (i386/x86 32-bit): lief reports '386' or 'I386'
         if '386' in m or 'I386' in m:
             return 'x86_32'
@@ -688,6 +691,23 @@ class BinaryContext:
 
             if is_alpha_pe(data):
                 return cls._build_alpha_pe(data, path, sha)
+            e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
+            if 0x40 <= e_lfanew <= len(data) - 64 and data[e_lfanew:e_lfanew + 2] == b'NE':
+                return cls._build_os2_ne(data, path, sha)
+            if 0x40 <= e_lfanew <= len(data) - 0xC4 and data[e_lfanew:e_lfanew + 2] in (b'LX', b'LE'):
+                return cls._build_os2_lx(data, path, sha)
+            from ablation.rom.dos_mz import is_dos_mz_exe
+
+            if is_dos_mz_exe(data):
+                return cls._build_dos_mz(data, path, sha)
+        if len(data) >= 32 and struct.unpack_from('>I', data, 0)[0] == 0x01030107:
+            return cls._build_sunos_aout(data, path, sha)
+        if len(data) >= 0x78 and data[:8] == b'\xc9\xc5\xe6\xd7\xd3\xd4\xc8\x40':
+            return cls._build_zos_s390(data, path, sha)
+        if len(data) >= 0x400 and data[0x222:0x224] == b'\x02\x01':
+            timi_ctx = cls._try_build_ibm_timi(data, path, sha)
+            if timi_ctx is not None:
+                return timi_ctx
         if len(data) >= 512 and (
             (data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'))
             or (data[12:14] == b'02' and data[12:16].isdigit() and data[16] in (1, 2))
@@ -735,11 +755,15 @@ class BinaryContext:
         if isinstance(binary, lief.PE.Binary):
             return cls._build_pe(data, path, sha, binary)
         if not isinstance(binary, lief.ELF.Binary):
-            # Attempt XCOFF detection before giving up
+            # Attempt XCOFF / m88k / Tandem Code 100 TNS detection before giving up
             if data[:2] in (b'\x01\xdf', b'\x01\xf7'):
                 return cls._build_xcoff(data, path, sha)
             if data[:2] == b'\x01\x6d':
                 return cls._build_m88k(data, path, sha)
+            if len(data) >= 0x2000:
+                tns_ctx = cls._try_build_tandem_code100(data, path, sha)
+                if tns_ctx is not None:
+                    return tns_ctx
             return ctx
 
         ctx.base_va = binary.imagebase
@@ -785,6 +809,11 @@ class BinaryContext:
                     return
             except Exception:
                 pass
+
+        # SPARC / SPARC64: .rela.plt JMP_SLOT entries directly target PLT stub VAs
+        if self.arch in ('sparc', 'sparc64'):
+            self._extract_plt_sparc(binary)
+            return
 
         # Build GOT -> symbol name from .rela.plt (x86_64 / arm64)
         got_to_sym: Dict[int, str] = {}
@@ -1657,6 +1686,10 @@ class BinaryContext:
                 self._build_call_graph_mips(data, binary)
             return
 
+        if self.arch in ('sparc', 'sparc64'):
+            self._build_call_graph_sparc(data, binary)
+            return
+
         if self.arch == 'arm32':
             if _NUMPY_OK:
                 self._build_call_graph_arm32(data, binary)
@@ -2296,6 +2329,8 @@ class BinaryContext:
         if self.arch == 'arm64':
             if _NUMPY_OK:
                 self._build_string_xref_index_arm64(data, binary)
+            return
+        if self.arch in ('sparc', 'sparc64'):
             return
         if not _NUMPY_OK:
             return
@@ -3781,6 +3816,553 @@ class BinaryContext:
             owner = ctx.func_starts[idx] if idx >= 0 else call_va
             edges.append((owner, target, ""))
 
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # -- SPARC ELF PLT and call-graph support ---------------------------------
+
+    def _extract_plt_sparc(self, binary) -> None:
+        try:
+            rela_plt = binary.get_section(".rela.plt")
+            if rela_plt is not None:
+                raw = bytes(rela_plt.content)
+                is_64 = (self.arch == 'sparc64')
+                step = 24 if is_64 else 12
+                for off in range(0, len(raw) - step + 1, step):
+                    if is_64:
+                        r_offset, r_info = struct.unpack_from(">QQ", raw, off)
+                        sym_idx = r_info >> 32
+                    else:
+                        r_offset, r_info = struct.unpack_from(">II", raw, off)
+                        sym_idx = r_info >> 8
+                    try:
+                        sym = binary.dynamic_symbols[sym_idx]
+                        if sym.name:
+                            self.plt[r_offset] = sym.name.split('@')[0]
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not self.plt:
+            try:
+                for rel in binary.relocations:
+                    if rel.has_symbol and rel.symbol.name and 'JMP_SLOT' in str(getattr(rel, 'type', '')):
+                        self.plt[int(rel.address)] = rel.symbol.name.split('@')[0]
+            except Exception:
+                pass
+
+    def _build_call_graph_sparc(self, data: bytes, binary) -> None:
+        """SPARC/SPARC64 direct CALL scan (op == 1, disp30 << 2, big-endian)."""
+        import bisect
+
+        text_sec = binary.get_section(".text")
+        if not text_sec:
+            return
+        sec_data = bytes(text_sec.content)
+        sec_va = int(text_sec.virtual_address)
+        n_words = len(sec_data) // 4
+        if n_words == 0:
+            return
+        starts: Set[int] = set(self.func_starts)
+        raw_calls: List[Tuple[int, int]] = []
+        sec_end = sec_va + len(sec_data)
+        for wi in range(n_words):
+            word = struct.unpack_from(">I", sec_data, wi * 4)[0]
+            if (word >> 30) != 1:
+                continue
+            disp30 = word & 0x3FFFFFFF
+            if disp30 & 0x20000000:
+                disp30 -= 0x40000000
+            va = sec_va + wi * 4
+            target = (va + (disp30 << 2)) & 0xFFFFFFFFFFFFFFFF
+            if target == va + 8:
+                continue  # PIC get-PC idiom: call .+8
+            if target in self.plt or (sec_va <= target < sec_end):
+                if sec_va <= target < sec_end:
+                    starts.add(target)
+                raw_calls.append((va, target))
+        self.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(self.func_starts, call_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else call_va
+            label = self.plt.get(target, "") or va_to_export.get(target, "")
+            edges.append((owner, target, label))
+        self.call_edges = edges
+
+    # -- OS/2 1.x NE, OS/2 2.x LX/LE, and 16-bit DOS MZ support ---------------
+
+    @classmethod
+    def _build_os2_ne(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.os2.ne import parse_ne
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'x86_16'
+        ctx.base_va = 0
+        try:
+            ne = parse_ne(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        starts: Set[int] = set()
+        entry_cs = int(ne.header.get("entry_cs", 0) or 0)
+        entry_ip = int(ne.header.get("entry_ip", 0) or 0)
+        if entry_cs > 0:
+            entry_va = (entry_cs << 16) | entry_ip
+            starts.add(entry_va)
+            ctx.exports["_ne_entry"] = entry_va
+
+        for exp in ne.exports:
+            if exp.segment > 0:
+                eva = (exp.segment << 16) | (exp.offset & 0xFFFF)
+                starts.add(eva)
+                nm = exp.name or f"ord_{exp.ordinal}"
+                ctx.exports[nm] = eva
+
+        code_segs: List[Tuple[int, bytes]] = []
+        for seg in ne.segments:
+            if seg.file_offset <= 0 or seg.file_size <= 0 or seg.file_offset >= len(data):
+                continue
+            seg_bytes = data[seg.file_offset : min(len(data), seg.file_offset + seg.file_size)]
+            seg_va = seg.index << 16
+            _extract_strings_into(seg_bytes, seg_va, ctx.strings)
+            if "CODE" in seg.flag_names:
+                code_segs.append((seg_va, seg_bytes))
+                for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+                    pos = 0
+                    while True:
+                        idx = seg_bytes.find(pat, pos)
+                        if idx < 0:
+                            break
+                        starts.add(seg_va + idx)
+                        pos = idx + 1
+                for pos in range(max(0, len(seg_bytes) - 3)):
+                    if seg_bytes[pos] == 0xC8 and seg_bytes[pos + 3] == 0x00:
+                        starts.add(seg_va + pos)
+
+        ctx.func_starts = sorted(starts)
+        func_set = set(ctx.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for seg_va, seg_bytes in code_segs:
+            n_code = len(seg_bytes)
+            for pos in range(max(0, n_code - 2)):
+                if seg_bytes[pos] != 0xE8:
+                    continue
+                disp16 = struct.unpack_from('<h', seg_bytes, pos + 1)[0]
+                target = seg_va + ((pos + 3 + disp16) & 0xFFFF)
+                if target not in func_set and 0 <= (target - seg_va) < n_code:
+                    if seg_bytes[target - seg_va] in (0x55, 0xC8, 0x53, 0x56, 0x57, 0x8B, 0xB8):
+                        starts.add(target)
+                        func_set.add(target)
+                if target in func_set:
+                    call_va = seg_va + pos
+                    idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+                    owner = ctx.func_starts[idx] if idx >= 0 else call_va
+                    edges.append((owner, target, va_to_export.get(target, "")))
+
+        # Attribute NE import relocations to synthetic PLT addresses (0x7F000000+)
+        imp_slot: Dict[str, int] = {}
+        next_plt = 0x7F000000
+        for rel in ne.relocations:
+            if rel.target_type in ("IMPORT_ORDINAL", "IMPORT_NAME"):
+                mod = rel.module_name or f"mod{rel.module_index}"
+                sym = rel.import_name or f"@{rel.import_ordinal}"
+                label = f"{mod}.{sym}"
+                slot = imp_slot.get(label)
+                if slot is None:
+                    slot = next_plt
+                    next_plt += 4
+                    imp_slot[label] = slot
+                    ctx.plt[slot] = label
+                site_va = (rel.segment_index << 16) | (rel.source_offset & 0xFFFF)
+                idx = bisect.bisect_right(ctx.func_starts, site_va) - 1
+                owner = ctx.func_starts[idx] if idx >= 0 else site_va
+                edges.append((owner, slot, label))
+
+        ctx.func_starts = sorted(starts)
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_os2_lx(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.os2.lx import parse_lx
+        from ablation.os2.ordinals import Os2ExportIndex, resolve_lx_imports
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'x86_32'
+        try:
+            lx = parse_lx(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        obj_by_idx = {o.index: o for o in lx.objects}
+        ctx.base_va = min((o.reloc_base_addr for o in lx.objects if o.reloc_base_addr), default=0x10000)
+        page_size = int(lx.header.get("page_size", 4096) or 4096)
+        data_pages_off = int(lx.header.get("data_pages_offset", 0) or 0)
+
+        starts: Set[int] = set()
+        eip_obj = int(lx.header.get("eip_object", 0) or 0)
+        eip_off = int(lx.header.get("eip", 0) or 0)
+        if eip_obj in obj_by_idx:
+            eva = obj_by_idx[eip_obj].reloc_base_addr + eip_off
+            starts.add(eva)
+            ctx.exports["_lx_entry"] = eva
+
+        for ent in lx.entries:
+            if ent.object_index in obj_by_idx and ent.kind in ("entry16", "entry32", "callgate286"):
+                eva = obj_by_idx[ent.object_index].reloc_base_addr + ent.offset
+                starts.add(eva)
+                nm = ent.name or f"ord_{ent.ordinal}"
+                ctx.exports[nm] = eva
+
+        code_objs: List[Tuple[int, bytes]] = []
+        total_reconstructed = 0
+        for obj in lx.objects:
+            if obj.page_table_entries <= 0 or total_reconstructed > 64 * 1024 * 1024:
+                continue
+            buf = bytearray()
+            start_idx = obj.page_table_index - 1
+            for pi in range(start_idx, min(len(lx.pages), start_idx + obj.page_table_entries)):
+                pg = lx.pages[pi]
+                if pg.flags == 0 and pg.data_size > 0:
+                    foff = data_pages_off + pg.page_data_offset
+                    chunk = data[foff : min(len(data), foff + pg.data_size)]
+                    buf.extend(chunk)
+                    if len(chunk) < page_size:
+                        buf.extend(b"\x00" * (page_size - len(chunk)))
+                else:
+                    buf.extend(b"\x00" * page_size)
+            raw_obj = bytes(buf[: max(obj.virtual_size, len(buf))]) if obj.virtual_size else bytes(buf)
+            total_reconstructed += len(raw_obj)
+            _extract_strings_into(raw_obj, obj.reloc_base_addr, ctx.strings)
+            if "EXECUTABLE" in obj.flag_names:
+                code_objs.append((obj.reloc_base_addr, raw_obj))
+                for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+                    pos = 0
+                    while True:
+                        idx = raw_obj.find(pat, pos)
+                        if idx < 0:
+                            break
+                        starts.add(obj.reloc_base_addr + idx)
+                        pos = idx + 1
+
+        ctx.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for obj_va, raw_obj in code_objs:
+            n_code = len(raw_obj)
+            obj_end = obj_va + n_code
+            for pos in range(max(0, n_code - 4)):
+                if raw_obj[pos] != 0xE8:
+                    continue
+                disp32 = struct.unpack_from('<i', raw_obj, pos + 1)[0]
+                target = obj_va + pos + 5 + disp32
+                if obj_va <= target < obj_end and raw_obj[target - obj_va] in (0x55, 0x53, 0x56, 0x57, 0x83, 0x81, 0x8B, 0xE9):
+                    starts.add(target)
+                    call_va = obj_va + pos
+                    idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+                    owner = ctx.func_starts[idx] if idx >= 0 else call_va
+                    edges.append((owner, target, va_to_export.get(target, "")))
+
+        try:
+            ord_idx = Os2ExportIndex(include_system_tables=True)
+            resolved = resolve_lx_imports(lx, ord_idx)
+            next_plt = 0x7F000000
+            for item in resolved.get("imports", []):
+                mod = item.get("module", "")
+                sym = item.get("resolved_name") or (
+                    f"@{item.get('ordinal')}" if item.get("ordinal") is not None else item.get("import_name", "")
+                )
+                if mod and sym:
+                    ctx.plt[next_plt] = f"{mod}.{sym}"
+                    next_plt += 4
+        except Exception:
+            pass
+
+        ctx.func_starts = sorted(starts)
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_dos_mz(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.rom.dos_mz import parse_dos_mz
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'x86_16'
+        ctx.base_va = 0
+        try:
+            mz = parse_dos_mz(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        img_end = min(len(data), mz.declared_image_bytes) if mz.declared_image_bytes > mz.header_bytes else len(data)
+        code = data[mz.header_bytes : img_end]
+        _extract_strings_into(code, 0, ctx.strings)
+        starts: Set[int] = set()
+        entry = ((mz.init_cs & 0xFFFF) * 16 + mz.init_ip) & 0xFFFFF
+        if 0 <= entry < len(code):
+            starts.add(entry)
+            ctx.exports["_mz_entry"] = entry
+
+        n_code = len(code)
+        for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+            pos = 0
+            while True:
+                idx = code.find(pat, pos)
+                if idx < 0:
+                    break
+                starts.add(idx)
+                pos = idx + 1
+        for pos in range(max(0, n_code - 3)):
+            if code[pos] == 0xC8 and code[pos + 3] == 0x00:
+                starts.add(pos)
+
+        _VALID_16 = (0x55, 0xC8, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52, 0x83, 0x8B, 0xB8, 0x31, 0x33, 0xC3, 0xCB)
+        for pos in range(max(0, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            seg_base = pos & ~0xFFFF
+            target = seg_base + ((pos + 3 + disp16) & 0xFFFF)
+            if 0 <= target < n_code and (target in starts or code[target] in _VALID_16):
+                starts.add(target)
+
+        ctx.func_starts = sorted(starts)
+        func_set = set(ctx.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for pos in range(max(0, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            seg_base = pos & ~0xFFFF
+            target = seg_base + ((pos + 3 + disp16) & 0xFFFF)
+            if target not in func_set:
+                continue
+            idx = bisect.bisect_right(ctx.func_starts, pos) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else pos
+            edges.append((owner, target, va_to_export.get(target, "")))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # -- SunOS SPARC a.out, IBM z/OS S/390, IBM i TIMI, Tandem Code 100 TNS ---
+
+    @classmethod
+    def _build_sunos_aout(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.sunos import parse_aout
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'sparc'
+        try:
+            aout = parse_aout(data, path or "<memory>")
+        except Exception:
+            return ctx
+
+        ctx.base_va = aout.text_base
+        starts: Set[int] = {aout.header.entry} if aout.header.entry else set()
+        for sym in aout.symbols:
+            if (sym.type & 0x1E) == 0x04 and sym.name:  # N_TEXT
+                starts.add(sym.value)
+                ctx.exports[sym.name] = sym.value
+        if aout.data_bytes:
+            _extract_strings_into(aout.data_bytes, aout.data_base, ctx.strings)
+        ctx.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        ext_slot: Dict[str, int] = {}
+        next_plt = 0x7F000000
+        for call in aout.calls:
+            idx = bisect.bisect_right(ctx.func_starts, call.address) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else call.address
+            if call.target is not None:
+                edges.append((owner, call.target, va_to_export.get(call.target, "")))
+            elif call.external_symbol:
+                slot = ext_slot.get(call.external_symbol)
+                if slot is None:
+                    slot = next_plt
+                    next_plt += 4
+                    ext_slot[call.external_symbol] = slot
+                    ctx.plt[slot] = call.external_symbol
+                edges.append((owner, slot, call.external_symbol))
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_zos_s390(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.ibm_zos.callgraph import build_call_graph
+        from ablation.ibm_zos.functions import recover_functions
+        from ablation.ibm_zos.loadmodule import parse_load_image
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 's390'
+        ctx.base_va = 0
+        try:
+            img = parse_load_image(data, Path(path).name if path else "<memory>")
+            rec = recover_functions(img, include_cfg=True)
+            cg = build_call_graph(img, rec)
+        except Exception:
+            return ctx
+
+        starts: Set[int] = {img.entry_rva} if 0 <= img.entry_rva < len(img.text) else set()
+        if 0 <= img.entry_rva < len(img.text):
+            ctx.exports["_zos_entry"] = img.entry_rva
+        for fn in rec.functions:
+            starts.add(fn.entry_rva)
+            if fn.name:
+                ctx.exports[fn.name] = fn.entry_rva
+        for sym in img.symbols:
+            if sym.name and sym.address is not None and sym.address >= 0:
+                ctx.exports.setdefault(sym.name, int(sym.address))
+                starts.add(int(sym.address))
+        _extract_strings_into(img.text, 0, ctx.strings)
+        ebcdic_txt = img.text.decode("cp500", errors="replace")
+        run_start = -1
+        for i, ch in enumerate(ebcdic_txt):
+            if 0x20 <= ord(ch) < 0x7F and (ch.isalnum() or ch in " _.:/-()$,"):
+                if run_start < 0:
+                    run_start = i
+            else:
+                if run_start >= 0 and i - run_start >= 6:
+                    s = ebcdic_txt[run_start:i].strip()
+                    if len(s) >= 6 and any(c.isalpha() for c in s):
+                        ctx.strings.setdefault(run_start, s)
+                run_start = -1
+
+        ctx.func_starts = sorted(starts)
+        edges: List[Tuple[int, int, str]] = []
+        for edge in cg.edges:
+            if edge.target_rva is not None:
+                edges.append((int(edge.caller_rva), int(edge.target_rva), edge.target_name or ""))
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _try_build_ibm_timi(cls, data: bytes, path: str, sha: str) -> Optional["BinaryContext"]:
+        import bisect
+        from ablation.ibm_timi.program import recover_program
+
+        try:
+            rec = recover_program(data, Path(path).name if path else "<memory>")
+        except Exception:
+            return None
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        is_opm = hasattr(rec, "disassemble")
+        ctx.arch = 'timi_opm' if is_opm else 'ppc_as'
+        ctx.base_va = rec.code_start
+        starts: Set[int] = {rec.code_start}
+        ctx.exports[rec.object_header.name] = rec.code_start
+        _extract_strings_into(data, 0, ctx.strings)
+
+        edges: List[Tuple[int, int, str]] = []
+        if not is_opm:
+            try:
+                ppc_res = rec.disassemble_ppc(data)
+                for proc in ppc_res.get("procedures", []):
+                    pstart = int(proc["code_start"])
+                    starts.add(pstart)
+                    pname = f"{rec.object_header.name}_pep" if proc.get("is_pep") else f"{rec.object_header.name}_proc_{proc['procedure_index']}"
+                    ctx.exports[pname] = pstart
+            except Exception:
+                pass
+            code = data[rec.code_start : rec.code_end + 1]
+            raw_calls: List[Tuple[int, int]] = []
+            for wi in range(len(code) // 4):
+                w = struct.unpack_from(">I", code, wi * 4)[0]
+                va = rec.code_start + wi * 4
+                if w == 0x7C0802A6:
+                    starts.add(va)
+                elif (w & 0xFC000003) == 0x48000001:
+                    li = w & 0x03FFFFFC
+                    if li & 0x02000000:
+                        li -= 0x04000000
+                    target = va + li
+                    if rec.code_start <= target <= rec.code_end and li != 4:
+                        starts.add(target)
+                        raw_calls.append((va, target))
+            ctx.func_starts = sorted(starts)
+            for call_va, target in raw_calls:
+                idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+                owner = ctx.func_starts[idx] if idx >= 0 else call_va
+                edges.append((owner, target, ""))
+        else:
+            ctx.func_starts = sorted(starts)
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _try_build_tandem_code100(cls, data: bytes, path: str, sha: str) -> Optional["BinaryContext"]:
+        from ablation.tandem.tns import parse_tns_code100
+
+        try:
+            summary = parse_tns_code100(data, source=path or "<memory>")
+        except Exception:
+            return None
+        if not summary.binder_parsed or not summary.code_spaces:
+            return None
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'tns16'
+        ctx.base_va = 0
+        cs_map = {cs.index: cs for cs in summary.code_spaces}
+        pep_map: Dict[Tuple[int, int], Tuple[int, str]] = {}
+        starts: Set[int] = set()
+
+        for proc in summary.defined_procedures:
+            cs = cs_map.get(proc.code_space)
+            if cs is None:
+                continue
+            va = cs.file_offset + proc.entry_word_addr * 2
+            starts.add(va)
+            ctx.exports[proc.name] = va
+            pep_map[(proc.code_space, proc.pep_index)] = (va, proc.name)
+
+        edges: List[Tuple[int, int, str]] = []
+        for proc in summary.defined_procedures:
+            cs = cs_map.get(proc.code_space)
+            if cs is None or proc.word_length <= 0:
+                continue
+            owner_va = cs.file_offset + proc.entry_word_addr * 2
+            max_words = min(proc.word_length, max(0, (len(data) - owner_va) // 2))
+            for i in range(max_words):
+                foff = owner_va + i * 2
+                w = struct.unpack_from(">H", data, foff)[0]
+                if (w >> 9) == 0o027:  # PCAL pep[idx]
+                    target = pep_map.get((proc.code_space, w & 0x1FF))
+                    if target is not None:
+                        edges.append((owner_va, target[0], target[1]))
+
+        _extract_strings_into(data, 0, ctx.strings)
+        ctx.func_starts = sorted(starts)
         ctx.call_edges = edges
         ctx._build_indices()
         return ctx

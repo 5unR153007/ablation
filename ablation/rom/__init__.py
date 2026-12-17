@@ -1,6 +1,7 @@
 """Pure-stdlib PCI/PnP Option ROM and real-mode x86-16 embedded ROM analyzers."""
 from __future__ import annotations
 
+from .dos_mz import DosMzExecutable, is_dos_mz_exe, parse_dos_mz, read_dos_mz
 from .option_rom import (
     OPTION_ROM_SIGNATURE,
     PCIR_SIGNATURE,
@@ -24,6 +25,7 @@ from .x86_rom import (
 )
 
 __all__ = [
+    "DosMzExecutable",
     "OPTION_ROM_SIGNATURE",
     "PCIR_SIGNATURE",
     "PNP_SIGNATURE",
@@ -35,10 +37,13 @@ __all__ = [
     "X86RealModeRom",
     "X86ResetVector",
     "disassemble_x86_16",
+    "is_dos_mz_exe",
     "is_option_rom",
     "is_x86_reset_vector_rom",
+    "parse_dos_mz",
     "parse_option_rom",
     "parse_x86_rom",
+    "read_dos_mz",
     "read_option_rom",
     "read_x86_rom",
 ]

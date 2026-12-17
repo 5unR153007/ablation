@@ -15,6 +15,7 @@ from .pak import (
     read_tandem_pak,
 )
 from .tns import decode_guardian_edit_preview, parse_tns_code100, parse_tnsr_code700_elf
+from .tns_isa import disassemble_tns_procedure
 
 
 def _emit(payload: object) -> int:
@@ -70,6 +71,81 @@ def _cmd_obj_info(args: argparse.Namespace) -> int:
         lines = decode_guardian_edit_preview(raw, max_lines=args.max_lines)
         return _emit({"source": label, "format": "guardian_edit_code101", "size": len(raw), "preview_lines": lines})
     return _emit(parse_tns_code100(raw, source=label).to_dict(include_tables=args.include_tables, limit=args.limit))
+
+
+def _cmd_tns_disasm(args: argparse.Namespace) -> int:
+    label, raw, _fcode = _load_member_or_file(args.input)
+    if raw[:4] == b"\x7fELF":
+        raise TandemPakError(f"{label}: Code 700 ELF is TNS/R MIPS32-BE, not Code 100 TNS")
+    summary = parse_tns_code100(raw, source=label)
+    if not summary.code_spaces:
+        raise TandemPakError(f"{label}: no TNS Code 100 code spaces recovered")
+
+    cs_by_idx = {cs.index: cs for cs in summary.code_spaces}
+    pep_names: Dict[tuple[int, int], str] = {
+        (proc.code_space, proc.pep_index): proc.name for proc in summary.defined_procedures
+    }
+
+    target_proc = None
+    if args.proc:
+        want = args.proc.upper()
+        for proc in summary.defined_procedures:
+            if proc.name.upper() == want:
+                target_proc = proc
+                break
+        if target_proc is None:
+            raise TandemPakError(f"{label}: procedure {args.proc!r} not found in Code 100 symbol table")
+        cs = cs_by_idx.get(target_proc.code_space)
+        if cs is None:
+            raise TandemPakError(f"{label}: code space {target_proc.code_space} not mapped")
+        entry_word = target_proc.entry_word_addr
+        word_len = max(1, target_proc.word_length)
+    else:
+        cs_idx = args.code_space
+        if cs_idx is None:
+            if summary.defined_procedures:
+                target_proc = summary.defined_procedures[0]
+                cs_idx = target_proc.code_space
+                entry_word = target_proc.entry_word_addr
+                word_len = max(1, target_proc.word_length)
+            else:
+                cs_idx = summary.code_spaces[0].index
+                entry_word = int(args.word_addr, 0) if args.word_addr is not None else 0
+                word_len = args.limit
+        else:
+            entry_word = int(args.word_addr, 0) if args.word_addr is not None else 0
+            word_len = args.limit
+        cs = cs_by_idx.get(cs_idx)
+        if cs is None:
+            raise TandemPakError(f"{label}: code space {cs_idx} not found (available: {sorted(cs_by_idx)})")
+
+    insns = disassemble_tns_procedure(
+        raw,
+        cs.file_offset,
+        entry_word,
+        word_len,
+        max_insns=args.limit,
+    )
+    rows = []
+    for insn in insns:
+        rec = insn.to_dict()
+        if insn.pep_target is not None:
+            callee = pep_names.get((cs.index, insn.pep_target))
+            if callee:
+                rec["pep_callee"] = callee
+        rows.append(rec)
+    return _emit(
+        {
+            "source": label,
+            "format": "tandem_tns_code100_disasm",
+            "procedure": target_proc.to_dict() if target_proc is not None else None,
+            "code_space": cs.index,
+            "code_space_file_offset": f"0x{cs.file_offset:x}",
+            "entry_word_addr": f"0x{entry_word:04x}",
+            "instruction_count": len(rows),
+            "instructions": rows,
+        }
+    )
 
 
 def _cmd_inventory(args: argparse.Namespace) -> int:
@@ -157,6 +233,14 @@ def build_parser(prog: str = "ablation tandem") -> argparse.ArgumentParser:
     p_inv = sub.add_parser("inventory", help="census Tandem PAK archives and embedded Code 100/700 objects")
     p_inv.add_argument("input")
     p_inv.set_defaults(handler=_cmd_inventory)
+
+    p_dis = sub.add_parser("tns-disasm", help="disassemble a Tandem/16 Code 100 TNS procedure (supports pak::member)")
+    p_dis.add_argument("input")
+    p_dis.add_argument("--proc", default=None, help="named procedure from Binder symbol table")
+    p_dis.add_argument("--code-space", type=int, default=None, help="explicit code-space index")
+    p_dis.add_argument("--word-addr", default=None, help="explicit 16-bit word address (hex or decimal)")
+    p_dis.add_argument("--limit", type=int, default=64, help="maximum 16-bit instruction words to decode")
+    p_dis.set_defaults(handler=_cmd_tns_disasm)
     return parser
 
 
