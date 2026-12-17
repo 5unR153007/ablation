@@ -1,7 +1,7 @@
 <a id="alpha-ecoff"></a>
-# DEC Alpha OSF/1 and Tru64 ECOFF Analysis
+# DEC Alpha OSF/1, Tru64 ECOFF, and Windows NT Alpha PE Analysis
 
-`ablation.alpha` parses 64-bit little-endian DEC Alpha OSF/1 and Tru64 Unix Extended COFF (`ALPHAMAGIC` `0x0183`) executables (`F_CALL_SHARED`, `F_NO_SHARED`) and shared libraries (`F_SHARABLE`) and decodes 32-bit Alpha AXP instructions using only the Python standard library. It recovers `FILHDR`/`AOUTHDR` metadata, 64-byte section tables, `.dynamic` tags, `.liblist` shared-library dependencies, 24-byte Tru64 `.dynsym` (`<IIQIBBH>`) and `.dynstr` tables, multi-GOT `.got` slot mappings via `(DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM)`, `.rel.dyn` dynamic relocations, `.pdata`/`.xdata` runtime procedure descriptors, optional 144-byte `HDRR` (`0x1992`) `PDR`/`EXTR` symbols, and direct `bsr` plus GP-relative GOT `jsr` call sites. The same parser integrates directly into `BinaryContext`, `WindowAnalyzer`, and `ablation alpha`.
+`ablation.alpha` parses 64-bit little-endian DEC Alpha OSF/1 and Tru64 Unix Extended COFF (`ALPHAMAGIC` `0x0183`) executables (`F_CALL_SHARED`, `F_NO_SHARED`) and shared libraries (`F_SHARABLE`), as well as Windows NT on Digital Alpha PE32/PE32+ (`IMAGE_FILE_MACHINE_ALPHA` `0x0184` and `ALPHA64` `0x0284`) executables and DLLs, decoding 32-bit Alpha AXP instructions using only the Python standard library. It recovers `FILHDR`/`AOUTHDR` metadata, 64-byte section tables, `.dynamic` tags, `.liblist` shared-library dependencies, 24-byte Tru64 `.dynsym` (`<IIQIBBH>`) and `.dynstr` tables, multi-GOT `.got` slot mappings via `(DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM)`, `.rel.dyn` dynamic relocations, `.pdata`/`.xdata` runtime procedure descriptors, optional 144-byte `HDRR` (`0x1992`) `PDR`/`EXTR` symbols, Windows NT Alpha `.pdata` 20-byte `IMAGE_ALPHA_RUNTIME_FUNCTION_ENTRY` tables, PE export/import directories, and direct `bsr` plus GP-relative GOT or MSVC `ldah` + `ldl`/`ldq` IAT `jsr` call sites. Both ECOFF and Windows NT Alpha PE parsers integrate directly into `BinaryContext`, `WindowAnalyzer`, and `ablation alpha`.
 
 ## Why this exists
 
@@ -42,10 +42,17 @@ ablation alpha procedures INPUT [--limit N]
 ablation alpha disassemble INPUT 0xSTART [--length 0x80]
 ablation alpha calls INPUT [0xSTART] [--length 0x400] [--limit N]
 ablation alpha inventory INPUT
+ablation alpha pe-info INPUT [--full]
+ablation alpha pe-imports INPUT
+ablation alpha pe-exports INPUT
+ablation alpha pe-procedures INPUT [--limit N]
+ablation alpha pe-disasm INPUT 0xSTART [--length 0x80]
+ablation alpha pe-calls INPUT [0xSTART] [--length 0x400] [--limit N]
+ablation alpha pe-inventory INPUT_OR_ZIP
 ablation window INPUT 0xSTART --calls --funcs
 ```
 
-The equivalent module entry point is `python3 -m ablation.alpha`. Python callers can import `read_alpha_ecoff`, `parse_alpha_ecoff`, `AlphaDecoder`, `AlphaEcoffImage`, and `AlphaEcoffError` from `ablation.alpha`. `BinaryContext.load_or_build(path)` and `WindowAnalyzer.from_path(path)` automatically detect `0x0183` Alpha ECOFF before ELF parsing.
+The equivalent module entry point is `python3 -m ablation.alpha`. Python callers can import `read_alpha_ecoff`, `parse_alpha_ecoff`, `read_alpha_pe`, `parse_alpha_pe`, `is_alpha_pe`, `AlphaDecoder`, `AlphaEcoffImage`, `AlphaPeImage`, `AlphaEcoffError`, and `AlphaPeError` from `ablation.alpha`. `BinaryContext.load_or_build(path)` and `WindowAnalyzer.from_path(path)` automatically detect both `0x0183` Alpha ECOFF and `0x0184`/`0x0284` Windows NT Alpha PE images.
 
 ## Validated evidence
 
@@ -61,6 +68,9 @@ Highlighted verified binaries (`analysis/dxexec/3bf4ab0546ea9861/20261214T221000
   - `HDRR` (`0x1992`) with `8` `PDR`s matching `.pdata` 1-for-1 (`8/8` named) and `71` external symbols, multi-GOT `[(5, 31), (46, 71)]`, `1,088 / 1,088` instructions (`0` unknown), and `113 / 118` (`95.8%`) indirect `jsr` calls resolved via `.got`.
 - **MQSeries `libmqmr.so` (`530,608` B, Tru64 `F_SHARABLE` shared library):**
   - `19` sections, `8` needed libraries, `53` active `.rel.dyn` relocations, `412` `.dynsym` entries, `298` procedures (`208` named), `94,928 / 94,928` instructions (`0` unknown), and `3,406 / 4,051` (`84.1%`) indirect `jsr` calls resolved via `.got`.
+- **Windows NT Alpha PE32 `MQSeries-RarePlatforms/alphant2/U200084A.ZIP` (`analysis/firmware/20261217T210000Z-powerfw-secex-alpha-pe/`, Session 92):**
+  - All **`65 / 65`** Alpha PE32 (`0x0184`) binaries (`2` top-level + `63` unpacked from InstallShield 3.x `data.z` via `ablation.stirling`): **`816,920 / 816,920` (`100.000%`, `0` unknown)** Alpha AXP instructions decoded, `5,101` `.pdata` procedures, `4,163` IAT imports, `759` exports, `33,778` direct `bsr` calls, and `12,587` IAT-resolved `jsr` calls;
+  - `deinst.exe`: `BinaryContext` `arch='alpha'`, `base_va=0x400000`, `1,282` `func_starts`, `321` IAT slots, `2,279` strings, `4,316` call edges (`3,125` direct + `1,191` IAT); `amqaqm2.DLL`: `2,457 / 2,460` (`99.88%`) calls resolved (`2,111` direct + `346` IAT).
 
 These are format and structural observations, not a vulnerability verdict or proof of complete application coverage.
 

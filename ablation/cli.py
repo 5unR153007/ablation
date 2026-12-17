@@ -293,6 +293,12 @@ def cmd_flexos(args):
     return flexos_main(args.arguments)
 
 
+def cmd_powerfw(args):
+    from ablation.powerfw.cli import main as powerfw_main
+
+    return powerfw_main(args.arguments)
+
+
 def cmd_window(args):
     """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
@@ -2852,8 +2858,8 @@ def main():
     p_hpux.set_defaults(func=cmd_hpux)
 
     # alpha
-    p_alpha = sub.add_parser('alpha', help='DEC Alpha OSF/1 and Tru64 ECOFF analysis')
-    p_alpha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, sections, libraries, imports, exports, symbols, procedures, disassemble, calls, or inventory arguments')
+    p_alpha = sub.add_parser('alpha', help='DEC Alpha OSF/1, Tru64 ECOFF, and Windows NT Alpha PE analysis')
+    p_alpha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, sections, libraries, imports, exports, symbols, procedures, disassemble, calls, inventory, or pe-* arguments')
     p_alpha.set_defaults(func=cmd_alpha)
 
     # stirling
@@ -2878,6 +2884,11 @@ def main():
     # flexos
     from ablation.flexos.cli import register_flexos_subparser
     register_flexos_subparser(sub)
+
+    # powerfw
+    p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, OpenPOWER STB, pSeries PPS Microcode, PReP .6xe, and mcode_ecc.outf analysis')
+    p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, stb-info, pseries-info, mcode-info, or inventory arguments')
+    p_powerfw.set_defaults(func=cmd_powerfw)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

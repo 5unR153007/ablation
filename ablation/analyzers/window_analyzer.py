@@ -139,6 +139,13 @@ def _is_flexos_286_header(data: bytes) -> bool:
     return is_flexos_286(data)
 
 
+def _is_alpha_pe_header(data: bytes) -> bool:
+    if len(data) < 0x40 or data[:2] != b'MZ':
+        return False
+    from ablation.alpha.pe import is_alpha_pe
+    return is_alpha_pe(data)
+
+
 def _is_openvms_header(data: bytes) -> Optional[str]:
     if len(data) >= 512:
         if data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'):
@@ -159,6 +166,8 @@ def _elf_arch(data: bytes) -> str:
     if len(data) >= 128 and data[:2] in (b'\x02\x0b', b'\x02\x10', b'\x02\x11', b'\x02\x14') and data[2:4] in (b'\x01\x04', b'\x01\x07', b'\x01\x08', b'\x01\x0b', b'\x01\x0d', b'\x01\x0e'):
         return 'pa-risc'
     if len(data) >= 24 and data[:2] == b'\x83\x01':
+        return 'alpha'
+    if _is_alpha_pe_header(data):
         return 'alpha'
     vms_arch = _is_openvms_header(data)
     if vms_arch is not None:
@@ -431,6 +440,7 @@ class WindowAnalyzer:
         self._sections = []
         self._som = None
         self._alpha = None
+        self._alpha_pe = None
         self._vms = None
         self._coff = None
         self._flex286 = None
@@ -443,6 +453,8 @@ class WindowAnalyzer:
             self._load_som()
         elif data and _is_openvms_header(data) is not None:
             self._load_openvms_image()
+        elif self.arch == 'alpha' and data and _is_alpha_pe_header(data):
+            self._load_alpha_pe()
         elif self.arch == 'alpha' and data:
             self._load_alpha_ecoff()
         elif data and _is_i386_coff_header(data):
@@ -528,6 +540,33 @@ class WindowAnalyzer:
         for sec in self._alpha.sections:
             if sec.name in ('.rdata', '.rconst', '.data', '.sdata') and sec.has_file_data:
                 _extract_strings_into(self.data[sec.file_offset:sec.file_offset + sec.size], sec.vaddr, self.strings)
+
+    def _load_alpha_pe(self) -> None:
+        from ablation.alpha.pe import parse_alpha_pe
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        self._alpha_pe = parse_alpha_pe(self.data, self.path or '<memory>')
+        self.base_va = self._alpha_pe.image_base
+        exec_secs = self._alpha_pe.executable_sections()
+        if exec_secs:
+            self._text_start = exec_secs[0].vaddr
+            self._text_end = exec_secs[0].vaddr + min(exec_secs[0].virtual_size or exec_secs[0].raw_size, exec_secs[0].raw_size)
+        self._is_pie = self._alpha_pe.is_dll
+        self._sections = [
+            (sec.vaddr, sec.raw_offset, sec.raw_size)
+            for sec in self._alpha_pe.sections if sec.raw_size > 0
+        ]
+        self._func_starts = {p.begin_va for p in self._alpha_pe.procedures}
+        if self._alpha_pe.entry_va:
+            self._func_starts.add(self._alpha_pe.entry_va)
+        for imp in self._alpha_pe.imports:
+            self.plt[imp.iat_va] = imp.label
+        for exp in self._alpha_pe.exports:
+            if exp.name and not exp.forwarder:
+                self.plt.setdefault(exp.vaddr, exp.name)
+        for sec in self._alpha_pe.sections:
+            if not sec.is_executable and sec.raw_size > 0 and sec.raw_offset + sec.raw_size <= len(self.data):
+                _extract_strings_into(self.data[sec.raw_offset:sec.raw_offset + sec.raw_size], sec.vaddr, self.strings)
 
     def _load_openvms_image(self) -> None:
         from ablation.vms.image import parse_openvms_image
@@ -1220,6 +1259,8 @@ class WindowAnalyzer:
 
                 mask_vas = {p.code_va for p in self._vms.procedures if p.entry_mask is not None}
                 self._md = _VaxDisassembler(VaxDecoder(), entry_mask_vas=mask_vas)
+            elif self.arch == 'alpha' and self._alpha_pe is not None:
+                self._md = _AlphaDisassembler(self._alpha_pe.decoder)
             elif self.arch == 'alpha':
                 self._md = _AlphaDisassembler(self._alpha.decoder)
             elif self.arch == 'arm32':
@@ -1313,7 +1354,11 @@ class WindowAnalyzer:
         lines: List[str] = []
         self._direct_calls = []
         alpha_calls: Dict[int, dict] = {}
-        if self.arch == 'alpha' and self._alpha is not None and start_va % 4 == 0:
+        if self.arch == 'alpha' and self._alpha_pe is not None and start_va % 4 == 0:
+            alpha_calls = {
+                c['va']: c for c in self._alpha_pe.call_sites(start_va, start_va + len(chunk))
+            }
+        elif self.arch == 'alpha' and self._alpha is not None and start_va % 4 == 0:
             alpha_calls = {
                 c['va']: c for c in self._alpha.call_sites(start_va, start_va + len(chunk))
             }
@@ -1337,7 +1382,10 @@ class WindowAnalyzer:
                 nm = self._vms_proc_names.get(addr)
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
             elif self.arch == 'alpha' and addr in self._func_starts:
-                nm = self._alpha.symbol_at_va(addr) if self._alpha else None
+                if self._alpha_pe is not None:
+                    nm = self._alpha_pe.symbol_at_va(addr)
+                else:
+                    nm = self._alpha.symbol_at_va(addr) if self._alpha else None
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
             elif self.arch in ('x86_32', 'x86_16') and addr in self._func_starts:
                 nm = self._sym_names.get(addr)
@@ -1376,6 +1424,11 @@ class WindowAnalyzer:
                             target = ac['got_va']
                             self._direct_calls.append((addr, target, ac['name']))
                             annotations.append(f"GOT -> {ac['name']}")
+                            target = None
+                        elif ac.get('iat_va') and ac.get('name'):
+                            target = ac['iat_va']
+                            self._direct_calls.append((addr, target, ac['name']))
+                            annotations.append(f"IAT -> {ac['name']}")
                             target = None
                 else:
                     try:

@@ -30,7 +30,7 @@
 
 | ISA | Variants |
 |---|---|
-| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · [ECOFF](docs/reference-modules/alpha-ecoff.md) · [OpenVMS EIHD](docs/reference-modules/openvms.md) · ELF |
+| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · [ECOFF & NT PE32](docs/reference-modules/alpha-ecoff.md) · [OpenVMS EIHD](docs/reference-modules/openvms.md) · ELF |
 | [**ARC**](docs/reference-modules/binary-lifter.md) | ARC EM · ARC HS |
 | [**ARM**](docs/reference-modules/binary-lifter.md) | ARM-32 · ARM-64 · Thumb |
 | [**DEC VAX**](docs/reference-modules/openvms.md) | VAX CISC · OpenVMS VAX IHD · VMS BACKUP · PCSI |
@@ -186,7 +186,8 @@
 | [**HarmonyOS Apps**](docs/reference-modules/harmonyos.md) | [1](ablation/analyzers/abc_parser.py)&nbsp;[2](ablation/analyzers/abc_disasm.py)&nbsp;[3](ablation/analyzers/abc_decompiler.py) | Reconstructs ArkTS pseudocode and embedded endpoints |
 | [**IBM 4690 / FlexOS**](docs/reference-modules/ibm-4690-flexos.md) | [1](ablation/flexos/cmd286.py)&nbsp;[2](ablation/flexos/dat.py)&nbsp;[3](ablation/flexos/cli.py) | Parses FlexOS `.286`/`.SRL` binaries, `.DAT` CSD containers (`0x98765432`/`0x98765AA5`), `.386` PE32 modules, and non-mounting ISO inventories (`ablation flexos`) |
 | [**IBM AIX**](docs/reference-modules/aix-xcoff32-64-analysis.md) | [1](ablation/core/xcoff_parser.py)&nbsp;[2](ablation/core/bff_extractor.py) | Parses XCOFF sections and BFF archives |
-| [**IBM z/OS**](docs/reference-modules/ibm-zos.md) | [1](ablation/ibm_zos/netdata.py)&nbsp;[2](ablation/ibm_zos/loadmodule.py)&nbsp;[3](ablation/ibm_zos/relocation.py)&nbsp;[4](ablation/ibm_zos/callgraph.py)&nbsp;[5](ablation/ibm_zos/decompiler.py)&nbsp;[6](ablation/ibm_zos/sid.py)&nbsp;[7](ablation/ibm_zos/compare.py) | Decode z/OS binaries and compare builds |
+| [**IBM POWER Firmware & Z SecEx**](docs/reference-modules/power-firmware-secex.md) | [1](ablation/powerfw/ui3.py)&nbsp;[2](ablation/powerfw/stb.py)&nbsp;[3](ablation/powerfw/pseries.py)&nbsp;[4](ablation/ibm_zos/secex.py)&nbsp;[5](ablation/powerfw/cli.py) | Parses IBM POWER `UI\x00\x03`/LID/STB containers with MPEG-2 CRC-32 & SHA-512 verification, RS/6000 PPS Microcode & PReP `.6xe`, `mcode_ecc.outf`, and IBM Z `IBMSecEx` P-521 headers (`ablation powerfw`, `ablation ibm-zos secex-info`) |
+| [**IBM z/OS**](docs/reference-modules/ibm-zos.md) | [1](ablation/ibm_zos/netdata.py)&nbsp;[2](ablation/ibm_zos/loadmodule.py)&nbsp;[3](ablation/ibm_zos/relocation.py)&nbsp;[4](ablation/ibm_zos/callgraph.py)&nbsp;[5](ablation/ibm_zos/decompiler.py)&nbsp;[6](ablation/ibm_zos/sid.py)&nbsp;[7](ablation/ibm_zos/compare.py)&nbsp;[8](ablation/ibm_zos/secex.py) | Decode z/OS binaries, SMP/E OMF decks, `IBMSecEx` headers, and compare builds |
 | [**Java/Spring**](docs/reference-modules/java-class-jar-parsing.md) | [1](modules/java_re.py)&nbsp;[2](modules/java_decompiler.py) | Parses Java artifacts and detects deserialization gadgets |
 | [**LoongArch/nanoMIPS**](docs/reference-modules/loongarch64-2.md) | [1](ablation/analyzers/loongarch_decoder.py)&nbsp;[2](ablation/analyzers/nanomips_decoder.py)&nbsp;[3](ablation/analyzers/sink_arg_classifier_loongarch64.py) | Decodes and analyzes LoongArch and nanoMIPS |
 | [**PowerPC Calls**](docs/reference-modules/ppc32-got2-resolver.md) | [1](modules/ppc32_got2_resolver.py)&nbsp;[2](ablation/analyzers/ppc32_plt_tracer.py)&nbsp;[3](ablation/analyzers/ppc64_vmx_density.py) | Resolves PowerPC indirect calls and trampolines |

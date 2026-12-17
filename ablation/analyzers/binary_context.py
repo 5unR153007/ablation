@@ -167,6 +167,8 @@ def _detect_arch_pe(binary) -> str:
         m = binary.header.machine
         _NUMERIC_MAP = {
             0x014C: 'x86_32',
+            0x0184: 'alpha',
+            0x0284: 'alpha',
             0x8664: 'x86_64',
             0xAA64: 'arm64',
             0x01C4: 'arm32',
@@ -681,6 +683,11 @@ class BinaryContext:
             return cls._build_som(data, path, sha)
         if len(data) >= 24 and data[:2] == b'\x83\x01':
             return cls._build_alpha_ecoff(data, path, sha)
+        if len(data) >= 0x40 and data[:2] == b'MZ':
+            from ablation.alpha.pe import is_alpha_pe
+
+            if is_alpha_pe(data):
+                return cls._build_alpha_pe(data, path, sha)
         if len(data) >= 512 and (
             (data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'))
             or (data[12:14] == b'02' and data[12:16].isdigit() and data[16] in (1, 2))
@@ -3250,6 +3257,56 @@ class BinaryContext:
                 owner = call['owner_start'] if call['owner_start'] is not None else text.vaddr
                 label = call['name'] or f'sub_{target:012x}'
                 edges.append((owner, target, label))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_alpha_pe(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.alpha.pe import parse_alpha_pe
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            image = parse_alpha_pe(data, path)
+        except Exception:
+            return ctx
+
+        ctx.arch = 'alpha'
+        ctx.base_va = image.image_base
+
+        for exp in image.exports:
+            if exp.name and not exp.forwarder:
+                ctx.exports.setdefault(exp.name, exp.vaddr)
+        for imp in image.imports:
+            ctx.plt.setdefault(imp.iat_va, imp.label)
+
+        for sec in image.sections:
+            if not sec.is_executable and sec.raw_size > 0 and sec.raw_offset + sec.raw_size <= len(data):
+                _extract_strings_into(
+                    data[sec.raw_offset : sec.raw_offset + sec.raw_size],
+                    sec.vaddr,
+                    ctx.strings,
+                )
+
+        starts = {p.begin_va for p in image.procedures}
+        if image.entry_va:
+            starts.add(image.entry_va)
+        for exp in image.exports:
+            if exp.vaddr and not exp.forwarder:
+                starts.add(exp.vaddr)
+        ctx.func_starts = sorted(starts)
+
+        edges: List[Tuple[int, int, str]] = []
+        for call in image.call_sites():
+            target = call['iat_va'] if call['resolution'] == 'iat_import' else call['target_va']
+            if target is None:
+                continue
+            owner = call['owner_start'] if call['owner_start'] is not None else image.image_base
+            label = call['name'] or f'sub_{target:08x}'
+            edges.append((owner, target, label))
 
         ctx.call_edges = edges
         ctx._build_indices()

@@ -14,6 +14,7 @@ from .netdata import extract_dataset, read_netdata
 from .objdeck import read_object_decks
 from .relocation import relocate_image
 from .s390 import S390Decoder
+from .secex import read_secex_header
 from .sid import correlate_functions, read_side_deck
 from .smpe import extract_smpe, is_smpe_stream, parse_smpe, read_smpe
 
@@ -320,6 +321,15 @@ def _obj_disasm(args):
     return 0
 
 
+def _secex_info(args):
+    hdr = read_secex_header(args.input)
+    payload = hdr.to_dict()
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_zos", description="Dependency-free z/OS artifact analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -342,6 +352,7 @@ def build_parser():
         ("smpe-extract", _smpe_extract, "input output"),
         ("obj-inspect", _obj_inspect, "input"),
         ("obj-disasm", _obj_disasm, "input"),
+        ("secex-info", _secex_info, "input"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
@@ -389,6 +400,7 @@ def build_parser():
     obj_dis.add_argument("--json", action="store_true")
     obj_dis.add_argument("--inventory", action="store_true")
     obj_dis.add_argument("--output")
+    subparsers.choices["secex-info"].add_argument("--output")
     return parser
 
 

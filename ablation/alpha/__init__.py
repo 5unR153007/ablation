@@ -1,4 +1,4 @@
-"""Pure-stdlib DEC Alpha OSF/1 and Tru64 ECOFF static binary analysis package."""
+"""Pure-stdlib DEC Alpha OSF/1, Tru64 ECOFF, and Windows NT Alpha PE analysis package."""
 from __future__ import annotations
 
 from .decoder import AlphaDecoder, AlphaInstruction
@@ -17,14 +17,35 @@ from .ecoff import (
     parse_alpha_ecoff,
     read_alpha_ecoff,
 )
+from .pe import (
+    IMAGE_FILE_MACHINE_ALPHA,
+    IMAGE_FILE_MACHINE_ALPHA64,
+    AlphaPeError,
+    AlphaPeExport,
+    AlphaPeImage,
+    AlphaPeImport,
+    AlphaPeProcedure,
+    AlphaPeSection,
+    is_alpha_pe,
+    parse_alpha_pe,
+    read_alpha_pe,
+)
 
 __all__ = [
     "ALPHA_MAGIC",
     "HDRR_MAGIC",
+    "IMAGE_FILE_MACHINE_ALPHA",
+    "IMAGE_FILE_MACHINE_ALPHA64",
     "AlphaDecoder",
     "AlphaEcoffError",
     "AlphaEcoffImage",
     "AlphaInstruction",
+    "AlphaPeError",
+    "AlphaPeExport",
+    "AlphaPeImage",
+    "AlphaPeImport",
+    "AlphaPeProcedure",
+    "AlphaPeSection",
     "DynamicEntry",
     "DynamicRelocation",
     "DynamicSymbol",
@@ -32,6 +53,9 @@ __all__ = [
     "HdrrExternalSymbol",
     "LibListEntry",
     "ProcedureRange",
+    "is_alpha_pe",
     "parse_alpha_ecoff",
+    "parse_alpha_pe",
     "read_alpha_ecoff",
+    "read_alpha_pe",
 ]

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import zipfile
+from pathlib import Path
 
 from .ecoff import AlphaEcoffError, read_alpha_ecoff
+from .pe import AlphaPeError, is_alpha_pe, parse_alpha_pe, read_alpha_pe
 
 
 def _parse_int(value: str) -> int:
@@ -131,6 +134,172 @@ def _inventory(args) -> int:
     return 0
 
 
+def _pe_info(args) -> int:
+    img = read_alpha_pe(args.input)
+    _print(img.to_dict(full=args.full))
+    return 0
+
+
+def _pe_imports(args) -> int:
+    img = read_alpha_pe(args.input)
+    _print(
+        {
+            "source": img.source,
+            "sha256": img.sha256,
+            "needed_dlls": img.needed_dlls,
+            "count": len(img.imports),
+            "imports": [i.to_dict() for i in img.imports],
+        }
+    )
+    return 0
+
+
+def _pe_exports(args) -> int:
+    img = read_alpha_pe(args.input)
+    _print(
+        {
+            "source": img.source,
+            "sha256": img.sha256,
+            "count": len(img.exports),
+            "exports": [e.to_dict() for e in img.exports],
+        }
+    )
+    return 0
+
+
+def _pe_procedures(args) -> int:
+    img = read_alpha_pe(args.input)
+    procs = img.procedures[: args.limit] if args.limit is not None else img.procedures
+    _print(
+        {
+            "source": img.source,
+            "sha256": img.sha256,
+            "total_procedures": len(img.procedures),
+            "named_procedures": sum(1 for p in img.procedures if p.name),
+            "returned": len(procs),
+            "procedures": [p.to_dict() for p in procs],
+        }
+    )
+    return 0
+
+
+def _pe_disasm(args) -> int:
+    img = read_alpha_pe(args.input)
+    start = _parse_int(args.start)
+    length = _parse_int(args.length)
+    insns = [i.to_dict() for i in img.instructions(start, start + length)]
+    _print(
+        {
+            "source": img.source,
+            "sha256": img.sha256,
+            "start_va": f"0x{start:x}",
+            "length": length,
+            "count": len(insns),
+            "instructions": insns,
+        }
+    )
+    return 0
+
+
+def _pe_calls(args) -> int:
+    img = read_alpha_pe(args.input)
+    if args.start is not None:
+        start = _parse_int(args.start)
+        length = _parse_int(args.length)
+        calls = img.call_sites(start, start + length, limit=args.limit)
+    else:
+        calls = img.call_sites(limit=args.limit)
+    direct = sum(1 for c in calls if c["resolution"] == "direct")
+    iat = sum(1 for c in calls if c["resolution"] == "iat_import")
+    unres = sum(1 for c in calls if c["resolution"] == "indirect_unresolved")
+    _print(
+        {
+            "source": img.source,
+            "sha256": img.sha256,
+            "count": len(calls),
+            "direct_count": direct,
+            "iat_import_count": iat,
+            "indirect_unresolved_count": unres,
+            "calls": calls,
+        }
+    )
+    return 0
+
+
+def _summarize_alpha_pe_blob(label: str, blob: bytes) -> dict:
+    img = parse_alpha_pe(blob, source=label)
+    inv = img.code_inventory()
+    calls = img.call_sites()
+    return {
+        "source": label,
+        "sha256": img.sha256,
+        "file_size": img.file_size,
+        "machine": f"0x{img.machine:04x}",
+        "is_dll": img.is_dll,
+        "image_base": f"0x{img.image_base:x}",
+        "entry_va": f"0x{img.entry_va:x}",
+        "procedures": len(img.procedures),
+        "imports": len(img.imports),
+        "exports": len(img.exports),
+        "total_instructions": inv["total_instructions"],
+        "unknown_instructions": inv["unknown_instructions"],
+        "direct_calls": sum(1 for c in calls if c["resolution"] == "direct"),
+        "iat_calls": sum(1 for c in calls if c["resolution"] == "iat_import"),
+        "unresolved_indirect_calls": sum(1 for c in calls if c["resolution"] == "indirect_unresolved"),
+    }
+
+
+def _pe_inventory(args) -> int:
+    root = Path(args.input)
+    if not root.exists():
+        raise AlphaPeError(f"Path does not exist: {root}")
+    records = []
+
+    def _scan_blob(label: str, blob: bytes) -> None:
+        if is_alpha_pe(blob):
+            records.append(_summarize_alpha_pe_blob(label, blob))
+        elif blob[:4] == b"\x13\x5d\x65\x8c":
+            from ablation.stirling import parse_installshield_z
+
+            isz = parse_installshield_z(blob, source=label)
+            for member in isz.members:
+                mbytes = isz.read_member_bytes(member)
+                if is_alpha_pe(mbytes):
+                    records.append(_summarize_alpha_pe_blob(f"{label}::{member.relpath}", mbytes))
+
+    max_member_bytes = 128 * 1024 * 1024
+    paths = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+    for p in paths:
+        rel = p.name if root.is_file() else str(p.relative_to(root))
+        if zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p) as zf:
+                for nm in sorted(zf.namelist()):
+                    if nm.endswith("/"):
+                        continue
+                    info = zf.getinfo(nm)
+                    if info.file_size > max_member_bytes:
+                        continue
+                    _scan_blob(f"{rel}::{nm}", zf.read(nm))
+        elif p.stat().st_size <= max_member_bytes:
+            _scan_blob(rel, p.read_bytes())
+
+    _print(
+        {
+            "root": str(root),
+            "alpha_pe_count": len(records),
+            "total_procedures": sum(r["procedures"] for r in records),
+            "total_imports": sum(r["imports"] for r in records),
+            "total_exports": sum(r["exports"] for r in records),
+            "total_instructions": sum(r["total_instructions"] for r in records),
+            "unknown_instructions": sum(r["unknown_instructions"] for r in records),
+            "total_direct_calls": sum(r["direct_calls"] for r in records),
+            "total_iat_calls": sum(r["iat_calls"] for r in records),
+            "binaries": records,
+        }
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m ablation.alpha",
@@ -187,6 +356,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_inv = sub.add_parser("inventory")
     p_inv.add_argument("input")
     p_inv.set_defaults(handler=_inventory)
+
+    p_pe_info = sub.add_parser("pe-info")
+    p_pe_info.add_argument("input")
+    p_pe_info.add_argument("--full", action="store_true")
+    p_pe_info.set_defaults(handler=_pe_info)
+
+    p_pe_imp = sub.add_parser("pe-imports")
+    p_pe_imp.add_argument("input")
+    p_pe_imp.set_defaults(handler=_pe_imports)
+
+    p_pe_exp = sub.add_parser("pe-exports")
+    p_pe_exp.add_argument("input")
+    p_pe_exp.set_defaults(handler=_pe_exports)
+
+    p_pe_proc = sub.add_parser("pe-procedures")
+    p_pe_proc.add_argument("input")
+    p_pe_proc.add_argument("--limit", type=int, default=None)
+    p_pe_proc.set_defaults(handler=_pe_procedures)
+
+    p_pe_dis = sub.add_parser("pe-disasm")
+    p_pe_dis.add_argument("input")
+    p_pe_dis.add_argument("start")
+    p_pe_dis.add_argument("--length", default="0x80")
+    p_pe_dis.set_defaults(handler=_pe_disasm)
+
+    p_pe_calls = sub.add_parser("pe-calls")
+    p_pe_calls.add_argument("input")
+    p_pe_calls.add_argument("start", nargs="?", default=None)
+    p_pe_calls.add_argument("--length", default="0x400")
+    p_pe_calls.add_argument("--limit", type=int, default=None)
+    p_pe_calls.set_defaults(handler=_pe_calls)
+
+    p_pe_inv = sub.add_parser("pe-inventory")
+    p_pe_inv.add_argument("input")
+    p_pe_inv.set_defaults(handler=_pe_inventory)
 
     return parser
 
