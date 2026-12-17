@@ -86,12 +86,51 @@ class _AlphaDisassembler:
             )
 
 
+class _VaxDisassembler:
+    def __init__(self, decoder, entry_mask_vas=None):
+        self.decoder = decoder
+        self.entry_mask_vas = set(entry_mask_vas or ())
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        mask_offs = {va - address for va in self.entry_mask_vas if address <= va < address + len(data)}
+        for instruction in self.decoder.decode_range(data, address, entry_mask_offsets=mask_offs):
+            yield SimpleNamespace(
+                address=instruction.va,
+                mnemonic=instruction.mnemonic,
+                op_str=instruction.operands.strip(),
+                bytes=instruction.raw_bytes,
+                size=instruction.size,
+                branch_target=instruction.target_va if instruction.target_va is not None else instruction.indirect_va,
+                is_call=instruction.is_call,
+            )
+
+
+def _is_openvms_header(data: bytes) -> Optional[str]:
+    if len(data) >= 512:
+        if data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'):
+            from ablation.vms.image import is_openvms_eihd
+
+            if is_openvms_eihd(data):
+                return 'alpha'
+        if data[12:14] == b'02' and data[12:16].isdigit() and data[16] in (1, 2):
+            from ablation.vms.image import is_openvms_vax_ihd
+
+            if is_openvms_vax_ihd(data):
+                return 'vax'
+    return None
+
+
 def _elf_arch(data: bytes) -> str:
-    """Return arch string from ELF e_machine or XCOFF/SOM/ECOFF magic, respecting byte order."""
+    """Return arch string from ELF e_machine or XCOFF/SOM/ECOFF/OpenVMS magic, respecting byte order."""
     if len(data) >= 128 and data[:2] in (b'\x02\x0b', b'\x02\x10', b'\x02\x11', b'\x02\x14') and data[2:4] in (b'\x01\x04', b'\x01\x07', b'\x01\x08', b'\x01\x0b', b'\x01\x0d', b'\x01\x0e'):
         return 'pa-risc'
     if len(data) >= 24 and data[:2] == b'\x83\x01':
         return 'alpha'
+    vms_arch = _is_openvms_header(data)
+    if vms_arch is not None:
+        return vms_arch
     if len(data) < 20:
         return 'x86_64'
     if data[:2] == b'\x01\xdf':   # XCOFF32
@@ -356,10 +395,15 @@ class WindowAnalyzer:
         self._sections = []
         self._som = None
         self._alpha = None
+        self._vms = None
+        self._vms_proc_names: Dict[int, str] = {}
+        self._vms_calls: Dict[int, Tuple[int, str]] = {}
         self._alpha_got_calls: Dict[int, Tuple[int, str]] = {}
         self._func_starts = set()
         if self.arch == 'pa-risc' and data:
             self._load_som()
+        elif data and _is_openvms_header(data) is not None:
+            self._load_openvms_image()
         elif self.arch == 'alpha' and data:
             self._load_alpha_ecoff()
         elif self.arch in ('mips32', 'mips64') and data:
@@ -441,6 +485,42 @@ class WindowAnalyzer:
         for sec in self._alpha.sections:
             if sec.name in ('.rdata', '.rconst', '.data', '.sdata') and sec.has_file_data:
                 _extract_strings_into(self.data[sec.file_offset:sec.file_offset + sec.size], sec.vaddr, self.strings)
+
+    def _load_openvms_image(self) -> None:
+        from ablation.vms.image import parse_openvms_image
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        self._vms = parse_openvms_image(self.data, self.path or '<memory>')
+        code_secs = self._vms.code_sections()
+        if code_secs:
+            self.base_va = code_secs[0].vaddr
+            self._text_start = code_secs[0].vaddr
+            self._text_end = code_secs[-1].end_va
+        self._is_pie = self._vms.image_type == 2
+        self._sections = [
+            (sec.vaddr, sec.file_offset, sec.file_size)
+            for sec in self._vms.sections if sec.has_file_data
+        ]
+        self._func_starts = {p.code_va for p in self._vms.procedures}
+        self._vms_proc_names = {p.code_va: p.name for p in self._vms.procedures if p.name}
+        if self._vms.entry_code_va is not None:
+            self._func_starts.add(self._vms.entry_code_va)
+        for imp in self._vms.imports:
+            self.plt.setdefault(imp.slot_va, imp.label)
+        for proc in self._vms.procedures:
+            if proc.name and not proc.name.startswith('sub_'):
+                self.plt.setdefault(proc.code_va, proc.name)
+        for c in self._vms.call_sites():
+            tva = c.target_va if c.target_va is not None else c.indirect_va
+            if tva is not None and c.target_name:
+                self._vms_calls[c.va] = (tva, c.target_name)
+        for sec in self._vms.sections:
+            if sec.has_file_data and not sec.is_fixup and (not sec.is_code or self._vms.arch == 'vax'):
+                _extract_strings_into(
+                    self.data[sec.file_offset:sec.file_offset + sec.file_size],
+                    sec.vaddr,
+                    self.strings,
+                )
 
     def _load_mips(self) -> None:
         from elftools.elf.elffile import ELFFile
@@ -953,6 +1033,15 @@ class WindowAnalyzer:
         if self._md is None:
             if self.arch == 'pa-risc':
                 self._md = _PaRiscDisassembler(self._som.decoder)
+            elif self.arch == 'alpha' and self._vms is not None:
+                from ablation.alpha.decoder import AlphaDecoder
+
+                self._md = _AlphaDisassembler(AlphaDecoder())
+            elif self.arch == 'vax' and self._vms is not None:
+                from ablation.vms.vax import VaxDecoder
+
+                mask_vas = {p.code_va for p in self._vms.procedures if p.entry_mask is not None}
+                self._md = _VaxDisassembler(VaxDecoder(), entry_mask_vas=mask_vas)
             elif self.arch == 'alpha':
                 self._md = _AlphaDisassembler(self._alpha.decoder)
             elif self.arch == 'arm32':
@@ -1062,6 +1151,9 @@ class WindowAnalyzer:
                     annotations.append("[FUNC_START?]")
             elif self.arch == 'pa-risc' and addr in self._func_starts:
                 annotations.append("[FUNC_START?]")
+            elif self.arch in ('alpha', 'vax') and self._vms is not None and addr in self._func_starts:
+                nm = self._vms_proc_names.get(addr)
+                annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
             elif self.arch == 'alpha' and addr in self._func_starts:
                 nm = self._alpha.symbol_at_va(addr) if self._alpha else None
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
@@ -1076,10 +1168,20 @@ class WindowAnalyzer:
                 call_mnems = {'b', 'bl', 'ble', 'bve'}
             elif self.arch == 'alpha':
                 call_mnems = {'bsr', 'jsr', 'jsr_coroutine'}
+            elif self.arch == 'vax':
+                call_mnems = {'calls', 'callg', 'jsb', 'bsbb', 'bsbw'}
             else:
                 call_mnems = {'bl', 'blx', 'blr'}
             if mnemonic.lower().split('.')[0] in call_mnems:
-                if self.arch == 'pa-risc':
+                if self._vms is not None:
+                    if addr in self._vms_calls:
+                        tva, tname = self._vms_calls[addr]
+                        self._direct_calls.append((addr, tva, tname))
+                        annotations.append(f"VMS -> {tname}")
+                        target = None
+                    else:
+                        target = insn.branch_target if insn.is_call else None
+                elif self.arch == 'pa-risc':
                     target = insn.branch_target if insn.is_call else None
                 elif self.arch == 'alpha':
                     target = insn.branch_target if insn.is_call else None

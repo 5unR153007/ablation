@@ -11,6 +11,7 @@ Usage:
     ablation hpux     info|imports|disassemble|calls|functions  HP-UX SOM / PA-RISC
     ablation alpha    info|sections|imports|exports|procedures|disassemble|calls|inventory  DEC Alpha Tru64 ECOFF
     ablation stirling tscomp-info|tscomp-extract|isz-info|isz-extract|explode  Stirling TSComp / InstallShield Z
+    ablation vms      backup-info|backup-extract|pcsi-info|pcsi-extract|info|disassemble|calls|inventory  OpenVMS & DEC VAX
     ablation sunos    info|calls|render|dispatch    SunOS SPARC a.out
     ablation window   <binary> <va>         annotated disassembly window around a VA
     ablation profile  <binary> <va>         full function profile: strings + call args + sinks
@@ -264,6 +265,12 @@ def cmd_stirling(args):
     from ablation.stirling.cli import main as stirling_main
 
     return stirling_main(args.arguments)
+
+
+def cmd_vms(args):
+    from ablation.vms.cli import main as vms_main
+
+    return vms_main(args.arguments)
 
 
 def cmd_sunos(args):
@@ -2839,6 +2846,11 @@ def main():
     p_stirling = sub.add_parser('stirling', help='Stirling TSComp, InstallShield 3.x Z, and PKWARE DCL unpacking')
     p_stirling.add_argument('arguments', nargs=argparse.REMAINDER, help='tscomp-info, tscomp-extract, isz-info, isz-extract, or explode arguments')
     p_stirling.set_defaults(func=cmd_stirling)
+
+    # vms
+    p_vms = sub.add_parser('vms', help='OpenVMS BACKUP, PCSI, Alpha EIHD, VAX IHD, and DEC VAX analysis')
+    p_vms.add_argument('arguments', nargs=argparse.REMAINDER, help='backup-info, backup-extract, pcsi-info, pcsi-extract, info, sections, libraries, imports, exports, symbols, procedures, disassemble, calls, or inventory arguments')
+    p_vms.set_defaults(func=cmd_vms)
 
     # sunos
     p_sunos = sub.add_parser('sunos', help='SunOS SPARC a.out analysis')

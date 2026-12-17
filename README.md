@@ -30,9 +30,10 @@
 
 | ISA | Variants |
 |---|---|
-| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · ECOFF · ELF |
+| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · [ECOFF](docs/reference-modules/alpha-ecoff.md) · [OpenVMS EIHD](docs/reference-modules/openvms.md) · ELF |
 | [**ARC**](docs/reference-modules/binary-lifter.md) | ARC EM · ARC HS |
 | [**ARM**](docs/reference-modules/binary-lifter.md) | ARM-32 · ARM-64 · Thumb |
+| [**DEC VAX**](docs/reference-modules/openvms.md) | VAX CISC · OpenVMS VAX IHD · VMS BACKUP · PCSI |
 | [**Intel MCS**](docs/reference-modules/isa-8051.md) | 8051 / MCS-51 · CC254x |
 | [**LoongArch**](docs/reference-modules/loongarch.md) | LoongArch64 · [KASAN/KCOV V2](docs/reference-modules/loongarch64-v2.md) |
 | [**MIPS**](docs/reference-modules/mips.md) | MIPS-32 · [nanoMIPS](docs/reference-modules/nanomips.md) · MIPS-64 |

@@ -649,6 +649,14 @@ class BinaryContext:
             return cls._build_som(data, path, sha)
         if len(data) >= 24 and data[:2] == b'\x83\x01':
             return cls._build_alpha_ecoff(data, path, sha)
+        if len(data) >= 512 and (
+            (data[:4] == b'\x03\x00\x00\x00' and data[0x34:0x38] in (b'\x01\x00\x00\x00', b'\x02\x00\x00\x00'))
+            or (data[12:14] == b'02' and data[12:16].isdigit() and data[16] in (1, 2))
+        ):
+            from ablation.vms.image import is_openvms_image
+
+            if is_openvms_image(data):
+                return cls._build_openvms_image(data, path, sha)
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
 
@@ -3195,6 +3203,64 @@ class BinaryContext:
                 owner = call['owner_start'] if call['owner_start'] is not None else text.vaddr
                 label = call['name'] or f'sub_{target:012x}'
                 edges.append((owner, target, label))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── OpenVMS Alpha EIHD & VAX IHD support ──────────────────────────────────
+
+    @classmethod
+    def _build_openvms_image(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.vms.image import parse_openvms_image
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            image = parse_openvms_image(data, path)
+        except Exception:
+            return ctx
+
+        ctx.arch = image.arch
+        code_secs = image.code_sections()
+        if code_secs:
+            ctx.base_va = code_secs[0].vaddr
+        elif image.sections:
+            ctx.base_va = min((s.vaddr for s in image.sections if s.vaddr), default=0)
+
+        for exp in image.exports:
+            if exp.name and exp.value_va:
+                ctx.exports.setdefault(exp.name, exp.value_va)
+        for proc in image.procedures:
+            if proc.name and not proc.name.startswith("sub_"):
+                ctx.exports.setdefault(proc.name, proc.code_va)
+        for imp in image.imports:
+            ctx.plt.setdefault(imp.slot_va, imp.label)
+
+        for sec in image.sections:
+            if not sec.has_file_data or sec.is_fixup:
+                continue
+            if not sec.is_code or image.arch == "vax":
+                _extract_strings_into(
+                    data[sec.file_offset : sec.file_offset + sec.file_size],
+                    sec.vaddr,
+                    ctx.strings,
+                )
+
+        starts = {p.code_va for p in image.procedures}
+        if image.entry_code_va is not None:
+            starts.add(image.entry_code_va)
+        ctx.func_starts = sorted(starts)
+
+        edges: List[Tuple[int, int, str]] = []
+        for call in image.call_sites():
+            target = call.target_va if call.target_va is not None else call.indirect_va
+            if target is None:
+                continue
+            owner = call.owner_va if call.owner_va is not None else ctx.base_va
+            label = call.target_name or f"sub_{target:08x}"
+            edges.append((owner, target, label))
 
         ctx.call_edges = edges
         ctx._build_indices()
