@@ -41,7 +41,7 @@ Format layout
 Inside the decompressed chunks Guardian BACKUP tape records appear.  Each
 record carries a 2-byte type code followed by a 2-byte big-endian size.
 
-IMPORTANT: the 2-byte type codes are NOT stable across archive runs — the
+IMPORTANT: the 2-byte type codes are NOT stable across archive runs; the
 same record class carries different codes in different PTF archives
 (confirmed: tape-label code is 0x6891 in one archive, 0x1F1A in another).
 All record detection in this module is therefore content-based:
@@ -76,7 +76,7 @@ from typing import Iterator, List
 GUARDIAN_PAK_MAGIC = b'PAK '
 
 # Guardian BACKUP record detection uses content signatures, not type-code values.
-# The 2-byte "type" field in Guardian BACKUP records is NOT stable — it varies
+# The 2-byte "type" field in Guardian BACKUP records is NOT stable; it varies
 # across archive runs (different timestamps, CRC seeds, etc.).  All detection
 # must be based on the record content and size.
 
@@ -103,6 +103,8 @@ class GuardianFile:
     filename:  str           # filename component, e.g. "1EALTMQF"
     data:      bytes = field(repr=False)
     arch:      str   = "mips32be"   # Himalaya K-series is MIPS32 big-endian
+    file_code: int   = 0
+    declared_eof: int = 0
 
 
 def _parse_guardian_path(record: bytes) -> tuple[str, str, str]:
@@ -139,7 +141,8 @@ def iter_chunks(data: bytes) -> Iterator[bytes]:
             f"not a Guardian PAK archive: magic={data[:4]!r}, expected b'PAK '"
         )
 
-    pos = 10  # skip 8-byte header + 2-byte subtype field
+    hdr_len = struct.unpack_from('>H', data, 8)[0]
+    pos = hdr_len if 10 <= hdr_len < len(data) else 10
     while pos < len(data) - 1:
         if pos + 2 > len(data):
             break
@@ -192,44 +195,71 @@ def iter_files(data: bytes) -> Iterator[GuardianFile]:
     current_vol:   str        = ''
     current_subvol: str       = ''
     current_fname: str        = ''
+    current_code:  int        = 0
+    current_eof:   int        = 0
     current_data:  List[bytes] = []
 
     def _flush() -> Iterator[GuardianFile]:
         if current_fname and current_data:
             combined = b''.join(current_data)
+            if current_eof > 0 and current_eof <= len(combined) and current_code in (100, 700, 800, 180):
+                combined = combined[:current_eof]
             path = f"{current_vol}.{current_subvol}.{current_fname}"
+            arch = "mips32be"
+            if current_code == 100:
+                arch = "tns_cisc"
+            elif current_code == 101:
+                arch = "guardian_edit"
+            elif current_code == 800:
+                arch = "ia64"
             yield GuardianFile(
                 path=path,
                 volume=current_vol,
                 subvolume=current_subvol,
                 filename=current_fname,
                 data=combined,
+                arch=arch,
+                file_code=current_code,
+                declared_eof=current_eof,
             )
 
     for chunk in iter_chunks(data):
         if not chunk:
             continue
 
-        if _is_tape_label(chunk) or _is_file_catalog(chunk):
-            # Archive metadata — not file data; flush any accumulated file
+        if _is_tape_label(chunk) or _is_file_catalog(chunk) or len(chunk) == 80:
+            # Archive metadata or trailer record: flush any accumulated file
             yield from _flush()
             current_vol = current_subvol = current_fname = ''
+            current_code = current_eof = 0
             current_data = []
             continue
 
         if _is_file_header(chunk):
-            # Start of a new Guardian file — flush previous if any
+            # Start of a new Guardian file: flush previous if any
             yield from _flush()
             vol, subvol, fname = _parse_guardian_path(chunk)
             current_vol    = vol
             current_subvol = subvol
             current_fname  = fname
+            current_code   = struct.unpack_from('>H', chunk, 0x90)[0] if len(chunk) >= 0x92 else 0
+            eof1 = struct.unpack_from('>I', chunk, 0x1E)[0] if len(chunk) >= 0x22 else 0
+            eof2 = struct.unpack_from('>I', chunk, 0xEE)[0] if len(chunk) >= 0xF2 else 0
+            current_eof = eof1 if (eof1 > 0 and eof1 == eof2) else 0
             current_data   = []
             continue
 
-        # Raw file data — accumulate entire chunk (no record header to strip)
+        # Strip 10-byte Guardian BACKUP data-record framing when present:
+        # [rec_tag:2][rec_len == len(chunk):2][seq_no:4][rec_flags == 0x0005:2]
         if current_fname:
-            current_data.append(chunk)
+            if (
+                len(chunk) > 10
+                and struct.unpack_from('>H', chunk, 2)[0] == len(chunk)
+                and struct.unpack_from('>H', chunk, 8)[0] == 0x0005
+            ):
+                current_data.append(chunk[10:])
+            else:
+                current_data.append(chunk)
 
     yield from _flush()
 

@@ -299,6 +299,30 @@ def cmd_powerfw(args):
     return powerfw_main(args.arguments)
 
 
+def cmd_tandem(args):
+    from ablation.tandem.cli import main as tandem_main
+
+    return tandem_main(args.arguments)
+
+
+def cmd_rom(args):
+    from ablation.rom.cli import main as rom_main
+
+    return rom_main(args.arguments)
+
+
+def cmd_aix(args):
+    from ablation.aix.cli import main as aix_main
+
+    return aix_main(args.arguments)
+
+
+def cmd_xar(args):
+    from ablation.parsers.xar import main as xar_main
+
+    return xar_main(args.arguments)
+
+
 def cmd_window(args):
     """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
@@ -2889,6 +2913,26 @@ def main():
     p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, OpenPOWER STB, pSeries PPS Microcode, PReP .6xe, and mcode_ecc.outf analysis')
     p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, stb-info, pseries-info, mcode-info, or inventory arguments')
     p_powerfw.set_defaults(func=cmd_powerfw)
+
+    # tandem
+    p_tandem = sub.add_parser('tandem', help='Tandem / Compaq NonStop PAK, Guardian BACKUP, Code 100 TNS, and Code 700 TNS/R MIPS32-BE ELF analysis')
+    p_tandem.add_argument('arguments', nargs=argparse.REMAINDER, help='pak-info, pak-extract, obj-info, or inventory arguments')
+    p_tandem.set_defaults(func=cmd_tandem)
+
+    # rom
+    p_rom = sub.add_parser('rom', help='PCI/PnP Option ROM (0x55AA/PCIR/$PnP) and real-mode x86-16 reset-vector ROM analysis')
+    p_rom.add_argument('arguments', nargs=argparse.REMAINDER, help='option-info, x86-info, disasm, or inventory arguments')
+    p_rom.set_defaults(func=cmd_rom)
+
+    # aix
+    p_aix = sub.add_parser('aix', help='Structural AIX BFF (dumprestor.h 60011/60012 Huffman) package analysis')
+    p_aix.add_argument('arguments', nargs=argparse.REMAINDER, help='bff-info, bff-extract, or bff-inventory arguments')
+    p_aix.set_defaults(func=cmd_aix)
+
+    # xar
+    p_xar = sub.add_parser('xar', help='Apple / macOS XAR (xar!) .pkg archive analysis and safe extraction')
+    p_xar.add_argument('arguments', nargs=argparse.REMAINDER, help='info or extract arguments')
+    p_xar.set_defaults(func=cmd_xar)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

@@ -9,6 +9,7 @@ from .errors import IbmZosError
 from .functions import recover_functions
 from .inventory import instruction_inventory
 from .io_utils import ensure_directory, write_bytes, write_text
+from .linker import link_object_decks, link_object_modules
 from .loadmodule import parse_load_image, read_load_image
 from .netdata import extract_dataset, read_netdata
 from .objdeck import read_object_decks
@@ -330,6 +331,34 @@ def _secex_info(args):
     return 0
 
 
+def _obj_link(args):
+    raw = Path(args.input).read_bytes()
+    base = int(args.base, 0)
+    if is_smpe_stream(raw):
+        pkg = parse_smpe(raw, source_name=str(args.input))
+        mods = []
+        if args.mod:
+            elem = pkg.find_mod(args.mod)
+            if elem is None:
+                raise IbmZosError(f"++MOD {args.mod!r} not found in {args.input}")
+            mods.extend(elem.object_modules)
+            label = f"{args.input}:{elem.name}"
+        else:
+            for sm in pkg.sysmods:
+                for elem in sm.elements:
+                    if elem.verb == "MOD" and elem.object_modules:
+                        mods.extend(elem.object_modules)
+            label = f"{args.input}:all_mods"
+        linked = link_object_modules(mods, base_address=base, source_name=label)
+    else:
+        linked = link_object_decks(raw, base_address=base, source_name=str(args.input))
+    payload = linked.to_dict(include_relocations=args.relocations, limit=args.limit)
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_zos", description="Dependency-free z/OS artifact analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -352,6 +381,7 @@ def build_parser():
         ("smpe-extract", _smpe_extract, "input output"),
         ("obj-inspect", _obj_inspect, "input"),
         ("obj-disasm", _obj_disasm, "input"),
+        ("obj-link", _obj_link, "input"),
         ("secex-info", _secex_info, "input"),
     )
     for name, handler, arguments in commands:
@@ -401,6 +431,12 @@ def build_parser():
     obj_dis.add_argument("--inventory", action="store_true")
     obj_dis.add_argument("--output")
     subparsers.choices["secex-info"].add_argument("--output")
+    obj_lnk = subparsers.choices["obj-link"]
+    obj_lnk.add_argument("--mod")
+    obj_lnk.add_argument("--base", default="0x10000")
+    obj_lnk.add_argument("--relocations", action="store_true")
+    obj_lnk.add_argument("--limit", type=int, default=100)
+    obj_lnk.add_argument("--output")
     return parser
 
 
