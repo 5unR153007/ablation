@@ -698,6 +698,11 @@ class BinaryContext:
                 return cls._build_openvms_image(data, path, sha)
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
+        if len(data) >= 52 and data[:6] == b'\x7fELF\x01\x02' and int.from_bytes(data[18:20], 'big') == 20 and int.from_bytes(data[48:50], 'big') == 0:
+            from ablation.powerfw.chrp import is_chrp_boot_image
+
+            if is_chrp_boot_image(data):
+                return cls._build_chrp_ppc32_boot(data, path, sha)
         if len(data) >= 20:
             from ablation.dynix.coff import is_i386_coff
             if is_i386_coff(data):
@@ -706,6 +711,10 @@ class BinaryContext:
             from ablation.flexos.cmd286 import is_flexos_286
             if is_flexos_286(data):
                 return cls._build_flexos_286(data, path, sha)
+            from ablation.rom.option_rom import is_option_rom
+            from ablation.rom.x86_rom import is_x86_reset_vector_rom
+            if is_option_rom(data) or is_x86_reset_vector_rom(data):
+                return cls._build_x86_rom(data, path, sha)
 
         if not _LIEF_OK:
             return ctx
@@ -3607,6 +3616,170 @@ class BinaryContext:
             owner = ctx.func_starts[idx] if idx >= 0 else pos
             label = va_to_export.get(target, "")
             edges.append((owner, target, label))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── x86-16 PCI/PnP Option ROM & Flat Reset-Vector ROM support ─────────────
+
+    @classmethod
+    def _build_x86_rom(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.rom.option_rom import is_option_rom, parse_option_rom
+        from ablation.rom.x86_rom import parse_x86_rom
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'x86_16'
+        starts: Set[int] = set()
+
+        if is_option_rom(data):
+            try:
+                bundle = parse_option_rom(data, source=path or "<memory>")
+            except Exception:
+                return ctx
+            ctx.base_va = 0
+            code_len = bundle.images[0].declared_size if bundle.images else len(data)
+            code = data[:code_len]
+            _extract_strings_into(code, 0, ctx.strings)
+            for img in bundle.images:
+                base = img.file_offset
+                starts.add(base + img.init_entry_offset)
+                ctx.exports[f"_rom{img.index}_init"] = base + img.init_entry_offset
+                if img.init_jump_target is not None:
+                    starts.add(base + img.init_jump_target)
+                    ctx.exports[f"_rom{img.index}_init_target"] = base + img.init_jump_target
+        else:
+            try:
+                rom = parse_x86_rom(data, source=path or "<memory>", max_insns=8)
+            except Exception:
+                return ctx
+            ctx.base_va = 0
+            code = data
+            _extract_strings_into(code, 0, ctx.strings)
+            starts.add(rom.reset_vector.file_offset)
+            ctx.exports["_rom_reset_vector"] = rom.reset_vector.file_offset
+            if rom.reset_vector.target_file_offset is not None:
+                starts.add(rom.reset_vector.target_file_offset)
+                ctx.exports["_rom_reset_entry"] = rom.reset_vector.target_file_offset
+            if rom.offset0_disasm:
+                starts.add(0)
+                ctx.exports["_rom_offset0_entry"] = 0
+
+        n_code = len(code)
+        for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
+            pos = 0
+            while True:
+                idx = code.find(pat, pos)
+                if idx < 0:
+                    break
+                starts.add(idx)
+                pos = idx + 1
+        for pos in range(max(0, n_code - 3)):
+            if code[pos] == 0xC8 and code[pos + 3] == 0x00:
+                starts.add(pos)
+
+        _VALID_16_OPCODES = (
+            0x55, 0xC8, 0x53, 0x56, 0x57, 0x50, 0x51, 0x52,
+            0x83, 0x81, 0x8B, 0xB8, 0x31, 0x33, 0xC3, 0xCB, 0xE9, 0xEB, 0xFA,
+        )
+        for pos in range(max(0, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            seg_base = pos & ~0xFFFF
+            target = seg_base + ((pos + 3 + disp16) & 0xFFFF)
+            if 0 <= target < n_code and (target in starts or code[target] in _VALID_16_OPCODES):
+                starts.add(target)
+
+        ctx.func_starts = sorted(starts)
+        func_set = set(ctx.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+
+        edges: List[Tuple[int, int, str]] = []
+        for pos in range(max(0, n_code - 2)):
+            if code[pos] != 0xE8:
+                continue
+            disp16 = struct.unpack_from('<h', code, pos + 1)[0]
+            seg_base = pos & ~0xFFFF
+            target = seg_base + ((pos + 3 + disp16) & 0xFFFF)
+            if target not in func_set:
+                continue
+            idx = bisect.bisect_right(ctx.func_starts, pos) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else pos
+            edges.append((owner, target, va_to_export.get(target, "")))
+
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── IBM CHRP PPC32 sectionless boot image support ─────────────────────────
+
+    @classmethod
+    def _build_chrp_ppc32_boot(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        import bisect
+        from ablation.powerfw.chrp import parse_chrp_boot_image
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            chrp = parse_chrp_boot_image(data, source=path or "<memory>", decompress_kernel=False)
+        except Exception:
+            return ctx
+
+        ctx.arch = 'ppc32'
+        ctx.base_va = chrp.entry_va
+        ctx.exports["_chrp_entry"] = chrp.entry_va
+
+        # Identify the bootstrap stub span inside the primary PT_LOAD segment
+        # (stop before compressed kernel payload when a bosboot descriptor is present).
+        stub_ph = None
+        for ph in chrp.program_headers:
+            if ph.p_type == 1 and ph.p_vaddr <= chrp.entry_va < ph.p_vaddr + ph.p_filesz:
+                stub_ph = ph
+                break
+        if stub_ph is None:
+            ctx.func_starts = [chrp.entry_va]
+            ctx._build_indices()
+            return ctx
+
+        stub_file_start = stub_ph.p_offset
+        stub_file_end = min(len(data), stub_ph.p_offset + stub_ph.p_filesz)
+        if chrp.bosboot is not None and stub_file_start < chrp.bosboot.kernel_offset < stub_file_end:
+            stub_file_end = chrp.bosboot.kernel_offset
+        stub_bytes = data[stub_file_start:stub_file_end]
+        stub_va = stub_ph.p_vaddr
+        stub_end_va = stub_va + len(stub_bytes)
+
+        _extract_strings_into(stub_bytes, stub_va, ctx.strings)
+
+        starts: Set[int] = {chrp.entry_va}
+        # PPC32 prologues (mflr r0 = 0x7c0802a6) and direct bl call targets
+        raw_calls: List[Tuple[int, int]] = []
+        n_words = len(stub_bytes) // 4
+        for wi in range(n_words):
+            w = struct.unpack_from(">I", stub_bytes, wi * 4)[0]
+            va = stub_va + wi * 4
+            if w == 0x7C0802A6:
+                starts.add(va)
+            elif (w & 0xFC000003) == 0x48000001:  # bl rel26 (AA=0, LK=1)
+                li = w & 0x03FFFFFC
+                if li & 0x02000000:
+                    li -= 0x04000000
+                target = va + li
+                if stub_va <= target < stub_end_va and li != 4:
+                    starts.add(target)
+                    raw_calls.append((va, target))
+
+        ctx.func_starts = sorted(starts)
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else call_va
+            edges.append((owner, target, ""))
 
         ctx.call_edges = edges
         ctx._build_indices()

@@ -139,6 +139,23 @@ def _is_flexos_286_header(data: bytes) -> bool:
     return is_flexos_286(data)
 
 
+def _is_x86_rom_header(data: bytes) -> bool:
+    if len(data) < 128 or data[:4] == b'\x7fELF' or data[:2] == b'MZ':
+        return False
+    from ablation.rom.option_rom import is_option_rom
+    from ablation.rom.x86_rom import is_x86_reset_vector_rom
+    return is_option_rom(data) or is_x86_reset_vector_rom(data)
+
+
+def _is_chrp_boot_header(data: bytes) -> bool:
+    if len(data) < 52 or data[:6] != b'\x7fELF\x01\x02':
+        return False
+    if int.from_bytes(data[18:20], 'big') != 20 or int.from_bytes(data[48:50], 'big') != 0:
+        return False
+    from ablation.powerfw.chrp import is_chrp_boot_image
+    return is_chrp_boot_image(data)
+
+
 def _is_alpha_pe_header(data: bytes) -> bool:
     if len(data) < 0x40 or data[:2] != b'MZ':
         return False
@@ -181,6 +198,8 @@ def _elf_arch(data: bytes) -> str:
     if _is_i386_coff_header(data):
         return 'x86_32'
     if _is_flexos_286_header(data):
+        return 'x86_16'
+    if _is_x86_rom_header(data):
         return 'x86_16'
     if data[:4] != b'\x7fELF':
         return 'x86_64'
@@ -459,8 +478,12 @@ class WindowAnalyzer:
             self._load_alpha_ecoff()
         elif data and _is_i386_coff_header(data):
             self._load_i386_coff()
-        elif self.arch == 'x86_16' and data:
+        elif self.arch == 'x86_16' and data and _is_flexos_286_header(data):
             self._load_flexos_286()
+        elif self.arch == 'x86_16' and data and _is_x86_rom_header(data):
+            self._load_x86_rom()
+        elif data and _is_chrp_boot_header(data):
+            self._load_chrp_boot()
         elif self.arch in ('mips32', 'mips64') and data:
             self._load_mips()
         elif _LIEF_OK and data:
@@ -736,6 +759,71 @@ class WindowAnalyzer:
             if entry <= target < n_code and (target in starts or code[target] in _VALID_16_OPCODES):
                 starts.add(target)
 
+        self._func_starts = starts
+
+    def _load_x86_rom(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.rom.option_rom import is_option_rom, parse_option_rom
+        from ablation.rom.x86_rom import parse_x86_rom
+
+        self.base_va = 0
+        self._is_pie = False
+        starts = set()
+        if is_option_rom(self.data):
+            bundle = parse_option_rom(self.data, source=self.path or '<memory>')
+            code_len = bundle.images[0].declared_size if bundle.images else len(self.data)
+            self._sections = [(0, 0, code_len)]
+            self._text_start = 0
+            self._text_end = code_len
+            _extract_strings_into(self.data[:code_len], 0, self.strings)
+            for img in bundle.images:
+                starts.add(img.file_offset + img.init_entry_offset)
+                self._sym_names[img.file_offset + img.init_entry_offset] = f'_rom{img.index}_init'
+                if img.init_jump_target is not None:
+                    starts.add(img.file_offset + img.init_jump_target)
+                    self._sym_names[img.file_offset + img.init_jump_target] = f'_rom{img.index}_init_target'
+        else:
+            rom = parse_x86_rom(self.data, source=self.path or '<memory>', max_insns=8)
+            self._sections = [(0, 0, len(self.data))]
+            self._text_start = 0
+            self._text_end = len(self.data)
+            _extract_strings_into(self.data, 0, self.strings)
+            starts.add(rom.reset_vector.file_offset)
+            self._sym_names[rom.reset_vector.file_offset] = '_rom_reset_vector'
+            if rom.reset_vector.target_file_offset is not None:
+                starts.add(rom.reset_vector.target_file_offset)
+                self._sym_names[rom.reset_vector.target_file_offset] = '_rom_reset_entry'
+            if rom.offset0_disasm:
+                starts.add(0)
+                self._sym_names[0] = '_rom_offset0_entry'
+        self._func_starts = starts
+
+    def _load_chrp_boot(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.powerfw.chrp import parse_chrp_boot_image
+
+        chrp = parse_chrp_boot_image(self.data, source=self.path or '<memory>', decompress_kernel=False)
+        self.base_va = chrp.entry_va
+        self._is_pie = False
+        self._sym_names[chrp.entry_va] = '_chrp_entry'
+        starts = {chrp.entry_va}
+        self._sections = []
+        for ph in chrp.program_headers:
+            if ph.p_type == 1 and ph.p_filesz > 0:
+                end_off = min(len(self.data), ph.p_offset + ph.p_filesz)
+                if chrp.bosboot is not None and ph.p_offset < chrp.bosboot.kernel_offset < end_off:
+                    end_off = chrp.bosboot.kernel_offset
+                seg_len = max(0, end_off - ph.p_offset)
+                self._sections.append((ph.p_vaddr, ph.p_offset, seg_len))
+                if ph.p_vaddr <= chrp.entry_va < ph.p_vaddr + seg_len:
+                    self._text_start = ph.p_vaddr
+                    self._text_end = ph.p_vaddr + seg_len
+                    stub = self.data[ph.p_offset : ph.p_offset + seg_len]
+                    _extract_strings_into(stub, ph.p_vaddr, self.strings)
+                    for wi in range(len(stub) // 4):
+                        w = struct.unpack_from('>I', stub, wi * 4)[0]
+                        if w == 0x7C0802A6:
+                            starts.add(ph.p_vaddr + wi * 4)
         self._func_starts = starts
 
     def _load_mips(self) -> None:

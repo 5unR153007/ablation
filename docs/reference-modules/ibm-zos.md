@@ -69,7 +69,8 @@ flowchart TD
 | IEBCOPY PDS/PDSE | Direct `INMUTILN=IEBCOPY` and embedded `0xCA6D0F` `COPYR1` streams inside `INMCOPY` `PS/VS` transfers, primary reconstruction, TTR aliases, and raw extraction | Bounds are checked; aliases need one primary target |
 | Traditional PDS load module | CESD, IDR, TEXT, control/RLD records, EOM, symbols, and mappings | Text is preserved; RLD application is a separate optional operation |
 | S/390 80-byte OMF object deck | Single or concatenated `0x02` `ESD`/`TXT`/`RLD`/`SYM`/`END` decks (`SD`/`LD`/`ER`/`PC`/`CM`/`PR`/`WX`, `END` `len28` CSECT override, IDR compiler stamps, binder control cards) | Multi-module concatenated streams require `obj-inspect`/`obj-disasm`; single decks convert directly to `LoadImage` (`OMF_OBJ`) |
-| IBM SMP/E MCS (`++PTF`/`++APAR`) | 80-byte CP037 MCS headers (`++VER`, `++IF`, `++HOLD`, nested `/* ... */` comments) and inline elements (`++MOD`, `++MAC`, `++DATA*`, `++JCLIN`, `++SAMP`, `++SRCUPD`) | Non-OMF `++DATA` payloads (such as DB2 DBRMs) are preserved as raw bytes without forced decoding |
+| IBM SMP/E MCS (`++PTF`/`++APAR`) | 80-byte CP037 MCS headers (`++VER`, `++IF`, `++HOLD`, nested `/* ... */` comments) and inline elements (`++MOD`, `++MAC`, `++DATA*`, `++JCLIN`, `++SAMP`, `++SRCUPD`) | `++DATA` DB2 DBRM payloads decode natively via `dbrm-inspect`; other non-OMF `++DATA` payloads remain raw bytes |
+| IBM DB2 DBRM (`++DATA` / standalone) | 160-byte `DBRM` header (`user_id`, `program_name`, 8-byte `CONTOKEN`, language code), 80-byte card-aligned SQL statement records (`sect_no`, `stmt_no`, CP037 SQL text, verb classification), and binary host-variable descriptors (`sql_offset`, IN/OUT direction, `data_len`, IBM DB2 `SQLTYPE`, CP037 host-variable name) | Static structure and SQL recovery only; no DB2 catalog execution or bind claim |
 | RLD entries | Full eight-byte and repeated-pointer four-byte entries, including continuation across records | External targets and invalid ranges remain explicit |
 | `IEWPLMH` program object | `IEWPSEGM`, LMH type-7 fallback, and `IEWBXLF NAME` inventories | Fallback entry is `null`; name records do not imply addresses |
 | FB80 definition side-deck | CP1140 CODE/DATA imports, two syntaxes, and continuations | Input must be nonempty complete 80-byte records with imports |
@@ -107,6 +108,8 @@ Run from the Ablation repository root. No package installation or external RE to
 | Extract SMP/E elements and `++MOD` decks | `python3 -m ablation.ibm_zos smpe-extract INPUT.ptf OUTPUT_DIR` |
 | Inspect standalone or `++MOD` OMF decks | `python3 -m ablation.ibm_zos obj-inspect INPUT [--mod NAME]` |
 | Disassemble or inventory an OMF module | `python3 -m ablation.ibm_zos obj-disasm INPUT [--mod NAME] [--module 0] [--inventory]` |
+| Statically link multi-CSECT OMF decks | `python3 -m ablation.ibm_zos obj-link INPUT [--mod NAME] [--base 0x10000]` |
+| Inspect DB2 DBRMs (standalone or SMP/E `++DATA`) | `python3 -m ablation.ibm_zos dbrm-inspect INPUT [--data NAME] [--summary-only]` |
 
 Use `python3 -m ablation.ibm_zos COMMAND --help` for authoritative options. Executable commands accept an extracted member or standalone load image, not the enclosing `.xmit` file. Analysis commands that decode functions accept `--maximum`, defaulting to 20,000 instructions per function.
 

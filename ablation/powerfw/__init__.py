@@ -1,6 +1,22 @@
 """Pure-stdlib IBM POWER system firmware and RS/6000 pSeries static parsers."""
 from __future__ import annotations
 
+from .chrp import (
+    AIX_RAMFS_BLOCK_SIZE,
+    AIX_RAMFS_MAGIC,
+    BOSBOOT_HDR_SIZE,
+    BOSBOOT_MAGIC,
+    AixRamfsSummary,
+    BosbootHeader,
+    ChrpBootImage,
+    ChrpKernelSummary,
+    ChrpNote,
+    ChrpProgramHeader,
+    extract_chrp_kernel,
+    is_chrp_boot_image,
+    parse_chrp_boot_image,
+    read_chrp_boot_image,
+)
 from .mcode import McodeCatalog, McodeEntry, parse_mcode_catalog, read_mcode_catalog
 from .pseries import (
     Prep6xeImage,
@@ -35,6 +51,7 @@ from .ui3 import (
     crc32_mpeg2_bytes,
     crc32_mpeg2_stream,
     extract_ui3_lids,
+    inspect_ui3_tarballs,
     is_power_ui3,
     open_power_ui3,
     parse_power_ui3_stream,
@@ -42,6 +59,10 @@ from .ui3 import (
 )
 
 __all__ = [
+    "AIX_RAMFS_BLOCK_SIZE",
+    "AIX_RAMFS_MAGIC",
+    "BOSBOOT_HDR_SIZE",
+    "BOSBOOT_MAGIC",
     "DEFAULT_MAX_EXTRACT_BYTES",
     "LID_HEADER_MAGIC",
     "MARKER_LID_ID",
@@ -50,6 +71,12 @@ __all__ = [
     "STB_MAGIC",
     "STB_MAGIC_INT",
     "UI3_MAGIC",
+    "AixRamfsSummary",
+    "BosbootHeader",
+    "ChrpBootImage",
+    "ChrpKernelSummary",
+    "ChrpNote",
+    "ChrpProgramHeader",
     "MarkerLidInfo",
     "MasterContainerComponent",
     "McodeCatalog",
@@ -62,17 +89,22 @@ __all__ = [
     "Ui3LidEntry",
     "crc32_mpeg2_bytes",
     "crc32_mpeg2_stream",
+    "extract_chrp_kernel",
     "extract_ui3_lids",
+    "inspect_ui3_tarballs",
+    "is_chrp_boot_image",
     "is_power_ui3",
     "is_prep_6xe",
     "is_pseries_flash",
     "is_stb_container",
     "open_power_ui3",
+    "parse_chrp_boot_image",
     "parse_mcode_catalog",
     "parse_power_ui3_stream",
     "parse_prep_6xe",
     "parse_pseries_flash",
     "parse_stb_header",
+    "read_chrp_boot_image",
     "read_mcode_catalog",
     "read_prep_6xe",
     "read_pseries_flash",

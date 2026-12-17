@@ -69,7 +69,7 @@ def _cmd_obj_info(args: argparse.Namespace) -> int:
     if fcode == 101:
         lines = decode_guardian_edit_preview(raw, max_lines=args.max_lines)
         return _emit({"source": label, "format": "guardian_edit_code101", "size": len(raw), "preview_lines": lines})
-    return _emit(parse_tns_code100(raw, source=label).to_dict())
+    return _emit(parse_tns_code100(raw, source=label).to_dict(include_tables=args.include_tables, limit=args.limit))
 
 
 def _cmd_inventory(args: argparse.Namespace) -> int:
@@ -103,6 +103,13 @@ def _cmd_inventory(args: argparse.Namespace) -> int:
             elif m.file_code == 100:
                 c100 = parse_tns_code100(m.data, source=m.guardian_path)
                 rec["code100_summary"] = {
+                    "binder_parsed": c100.binder_parsed,
+                    "code_space_count": len(c100.code_spaces),
+                    "total_pep_entries": sum(cs.pep_count for cs in c100.code_spaces),
+                    "defined_procedure_count": len(c100.defined_procedures),
+                    "pep_verified_procedure_count": sum(1 for proc in c100.defined_procedures if proc.pep_verified),
+                    "external_symbol_count": len(c100.external_symbols),
+                    "compiler_stamps": list(c100.compiler_stamps),
                     "ascii_string_count": c100.ascii_string_count,
                     "sample_identifiers": list(c100.sample_identifiers[:8]),
                 }
@@ -143,6 +150,8 @@ def build_parser(prog: str = "ablation tandem") -> argparse.ArgumentParser:
     p_obj = sub.add_parser("obj-info", help="analyze a Tandem Code 700 ELF, Code 100 TNS object, or Code 101 EDIT file (supports pak::member)")
     p_obj.add_argument("input")
     p_obj.add_argument("--max-lines", type=int, default=40)
+    p_obj.add_argument("--include-tables", action="store_true", help="include full Code 100 procedure and external symbol tables")
+    p_obj.add_argument("--limit", type=int, default=40, help="max sample entries in Code 100 summary")
     p_obj.set_defaults(handler=_cmd_obj_info)
 
     p_inv = sub.add_parser("inventory", help="census Tandem PAK archives and embedded Code 100/700 objects")

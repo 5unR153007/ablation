@@ -92,6 +92,12 @@ _FILE_HDR_SZ64  = 24
 # XCOFF32 optional header: 72 bytes (only first 48 parsed here)
 _OPT_HDR32_FMT = '>HHIIIIII'   # magic, vstamp, tsize, dsize, bsize, entry, text_start, data_start
 _OPT_HDR32_TOC_OFF = 28        # o_toc is at byte 28 within the optional header (4 bytes)
+# XCOFF64 optional header: 120 bytes (IBM <aouthdr.h> aouthdr_64)
+# +0: o_mflag(H), o_vstamp(H), o_debugger(I), o_text_start(Q), o_data_start(Q), o_toc(Q)
+# +56: o_tsize(Q), o_dsize(Q), o_bsize(Q), o_entry(Q)
+_OPT_HDR64_HEAD_FMT = '>HHIQQQ'
+_OPT_HDR64_ENTRY_OFF = 80
+_OPT_HDR64_MIN_SZ = 88
 
 # XCOFF32 section header: 40 bytes
 _SCNHDR32_FMT = '>8sIIIIIIHHI'
@@ -109,11 +115,19 @@ _LDHDR32_FMT = '>IIIIIIII'   # version, nsyms, nreloc, istlen, nimpid, impoff, s
 _LDSYM32_TAIL_FMT = '>IHBBI'   # value, scnum, smtype, smclas, ifile
 _LDSYM32_SZ = 24
 
-# XCOFF64 .loader section header: 56 bytes (version=2)
-# l_version(4) l_nsyms(4) l_nreloc(4) l_istlen(4) l_nimpid(4) l_impoff(4)
-# l_stlen(8) l_stoff(8) l_symoff(8) l_rldoff(8)
+# XCOFF64 .loader section header: 56 bytes (ldhdr_64)
+# l_version(4) l_nsyms(4) l_nreloc(4) l_istlen(4) l_nimpid(4) l_stlen(4)
+# l_impoff(8) l_stoff(8) l_symoff(8) l_rldoff(8)
 _LDHDR64_FMT = '>IIIIIIQQQQ'
 _LDHDR64_SZ  = 56
+# XCOFF64 loader symbol: 24 bytes (ldsym_64)
+# l_value(8) + l_offset(4) + l_scnum(2) + l_smtype(1) + l_smclas(1) + l_ifile(4) + l_parm(4)
+_LDSYM64_FMT = '>QIhBBiI'
+_LDSYM64_SZ  = 24
+# XCOFF64 main symbol table entry: 18 bytes (syment_64)
+# n_value(8) + n_offset(4) + n_scnum(2) + n_type(2) + n_sclass(1) + n_numaux(1)
+_SYMENT64_FMT = '>QIhHBB'
+_SYMENT64_SZ  = 18
 
 
 # XCOFF32 loader relocation: 12 bytes
@@ -309,12 +323,13 @@ def _parse_loader32(ldr: bytes, sections: List[XcoffSection]) -> tuple:
 
 
 def _parse_loader64(ldr: bytes, sections: List[XcoffSection]) -> tuple:
-    """Parse XCOFF64 .loader section (56-byte LDHDR64, version 1 or 2); return (exports, imports).
+    """Parse XCOFF64 .loader section (56-byte LDHDR64 + 24-byte ldsym_64); return (exports, imports).
 
-    LDHDR64 field layout (empirically verified against AIX 5.x shr_64.o):
-      I×6: l_version, l_nsyms, l_nreloc, l_istlen, l_nimpid, l_stlen(compat-4B)
-      Q×4: l_impoff(import-IDs start), l_stoff(sym-name-strtab start), l_symoff, l_rldoff
-    Symbols remain 24 bytes (XCOFF32 ldsym format); only LDHDR addresses are widened.
+    LDHDR64 field layout:
+      I*6: l_version, l_nsyms, l_nreloc, l_istlen, l_nimpid, l_stlen
+      Q*4: l_impoff, l_stoff, l_symoff, l_rldoff
+    LDSYM64 field layout (24 bytes, IBM <ldsym.h>):
+      Q: l_value, I: l_offset (strtab offset), h: l_scnum, B: l_smtype, B: l_smclas, i: l_ifile, I: l_parm
     """
     if len(ldr) < _LDHDR64_SZ:
         return [], []
@@ -331,30 +346,22 @@ def _parse_loader64(ldr: bytes, sections: List[XcoffSection]) -> tuple:
 
     sym_base = l_symoff
     for i in range(l_nsyms):
-        off = sym_base + i * _LDSYM32_SZ
-        if off + _LDSYM32_SZ > len(ldr):
+        off = sym_base + i * _LDSYM64_SZ
+        if off + _LDSYM64_SZ > len(ldr):
             break
 
-        name8    = ldr[off:off + 8]
-        l_zeroes = struct.unpack_from('>I', name8, 0)[0]
-        l_noff   = struct.unpack_from('>I', name8, 4)[0]
+        l_value, l_noff, l_scnum, l_smtype, l_smclas, l_ifile, _l_parm = struct.unpack_from(
+            _LDSYM64_FMT, ldr, off
+        )
 
-        if l_zeroes != 0:
-            sym_name = name8.rstrip(b'\x00').decode('ascii', errors='replace')
-        elif l_noff < len(stab):
-            try:
-                null_pos = stab.index(b'\x00', l_noff)
-                sym_name = stab[l_noff:null_pos].decode('utf-8', errors='replace')
-            except ValueError:
-                sym_name = stab[l_noff:].decode('utf-8', errors='replace')
-            if not _VALID_LDSYM_NAME.match(sym_name):
+        if l_noff < len(stab):
+            null_pos = stab.find(b'\x00', l_noff)
+            raw_name = stab[l_noff:null_pos] if null_pos >= 0 else stab[l_noff:]
+            sym_name = raw_name.decode('utf-8', errors='replace')
+            if not sym_name or not _VALID_LDSYM_NAME.match(sym_name):
                 sym_name = f'_sym_{i}'
         else:
             sym_name = f'_sym_{i}'
-
-        l_value, l_scnum, l_smtype, l_smclas, l_ifile = struct.unpack_from(
-            _LDSYM32_TAIL_FMT, ldr, off + 8
-        )
 
         if l_ifile > 0:
             lib = imp_ids[l_ifile] if l_ifile < len(imp_ids) else f'ifile_{l_ifile}'
@@ -542,34 +549,11 @@ def _parse_symtab64(
     if symptr == 0 or nsyms == 0:
         return []
 
-    strtab_off = symptr + nsyms * _SYMENT32_SZ
+    strtab_off = symptr + nsyms * _SYMENT64_SZ
     strtab: bytes = b''
     if strtab_off + 4 <= len(data):
         stlen = struct.unpack_from('>I', data, strtab_off)[0]
         strtab = data[strtab_off: strtab_off + stlen]
-
-    # Forward-scan strtab to build offset → string_start map.
-    # Every byte of each null-terminated string maps back to that string's start.
-    # This recovers full names when n_offset lands in the middle of a suffix-
-    # compressed entry (AIX linker reuses string tails rather than duplicating them).
-    string_start: Dict[int, int] = {}
-    pos = 4   # skip 4-byte length prefix
-    while pos < len(strtab):
-        start = pos
-        end = strtab.find(b'\x00', pos)
-        if end < 0:
-            end = len(strtab)
-        for p in range(start, end + 1):
-            string_start[p] = start
-        pos = end + 1
-
-    def _full_name(n_offset: int) -> str:
-        s = string_start.get(n_offset)
-        if s is None:
-            return ''
-        end = strtab.find(b'\x00', s)
-        raw = strtab[s: end if end >= 0 else len(strtab)]
-        return raw.decode('utf-8', errors='replace')
 
     text_scnums: set = {i + 1 for i, s in enumerate(sections) if s.flags & STYP_TEXT}
 
@@ -577,24 +561,25 @@ def _parse_symtab64(
     seen: set = set()
     i = 0
     while i < nsyms:
-        off = symptr + i * _SYMENT32_SZ
-        if off + _SYMENT32_SZ > len(data):
+        off = symptr + i * _SYMENT64_SZ
+        if off + _SYMENT64_SZ > len(data):
             break
 
-        name_bytes, value, scnum, _, sclass, numaux = struct.unpack_from(
-            _SYMENT32_FMT, data, off
+        value, n_offset, scnum, _, sclass, numaux = struct.unpack_from(
+            _SYMENT64_FMT, data, off
         )
 
         if sclass in (_C_EXT, _C_HIDEXT) and scnum in text_scnums and value != _XCOFF64_SENTINEL_VA and value != 0:
-            if name_bytes[:4] == b'\x00\x00\x00\x00':
-                n_offset = struct.unpack_from('>I', name_bytes, 4)[0]
-                sym_name = _full_name(n_offset) if n_offset >= 4 else ''
+            if 4 <= n_offset < len(strtab):
+                end = strtab.find(b'\x00', n_offset)
+                raw = strtab[n_offset: end if end >= 0 else len(strtab)]
+                sym_name = raw.decode('utf-8', errors='replace')
             else:
-                sym_name = name_bytes.rstrip(b'\x00').decode('ascii', errors='replace')
+                sym_name = ''
 
             if sym_name and _VALID_LDSYM_NAME.match(sym_name):
                 sec_va = sections[scnum - 1].vaddr if scnum - 1 < len(sections) else 0
-                code_va = sec_va + value
+                code_va = value if (sec_va == 0 or value >= sec_va) else (sec_va + value)
                 key = (sym_name, code_va)
                 if key not in seen:
                     seen.add(key)
@@ -772,14 +757,22 @@ def parse(path: str | Path, data: Optional[bytes] = None) -> XcoffBinary:
     else:
         raise ValueError(f"not an XCOFF binary: magic={magic_raw:#06x} (expected 0x01df, 0x01f7, or 0x01ef)")
 
-    # Optional header — parse entry, text_start, data_start, toc (XCOFF32 only; .o files skip)
+    # Optional header - parse entry, text_start, data_start, toc
     entry = text_start = data_start = toc_va = 0
-    if opthdr_sz >= 28 and len(data) >= file_hdr_sz + 28:
-        _, _, _, _, _, entry, text_start, data_start = struct.unpack_from(
-            _OPT_HDR32_FMT, data, file_hdr_sz
-        )
-    if opthdr_sz >= 32 and len(data) >= file_hdr_sz + 32:
-        toc_va = struct.unpack_from('>I', data, file_hdr_sz + _OPT_HDR32_TOC_OFF)[0]
+    if arch == 'ppc64':
+        if opthdr_sz >= 32 and len(data) >= file_hdr_sz + 32:
+            _, _, _, text_start, data_start, toc_va = struct.unpack_from(
+                _OPT_HDR64_HEAD_FMT, data, file_hdr_sz
+            )
+        if opthdr_sz >= _OPT_HDR64_MIN_SZ and len(data) >= file_hdr_sz + _OPT_HDR64_MIN_SZ:
+            entry = struct.unpack_from('>Q', data, file_hdr_sz + _OPT_HDR64_ENTRY_OFF)[0]
+    else:
+        if opthdr_sz >= 28 and len(data) >= file_hdr_sz + 28:
+            _, _, _, _, _, entry, text_start, data_start = struct.unpack_from(
+                _OPT_HDR32_FMT, data, file_hdr_sz
+            )
+        if opthdr_sz >= 32 and len(data) >= file_hdr_sz + 32:
+            toc_va = struct.unpack_from('>I', data, file_hdr_sz + _OPT_HDR32_TOC_OFF)[0]
 
     # Section headers
     scn_base = file_hdr_sz + opthdr_sz

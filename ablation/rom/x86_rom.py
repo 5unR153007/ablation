@@ -57,8 +57,11 @@ class X86RealModeRom:
     banner: str
     cpu_hints: Tuple[str, ...]
     sum8: int
+    sum8_excluding_last: int
     sum16_le: int
     sum16_be: int
+    last_two_bytes_hex: str
+    ibm_7527_checksum_valid: bool
     reset_target_disasm: Tuple[str, ...]
     offset0_disasm: Tuple[str, ...]
 
@@ -75,8 +78,11 @@ class X86RealModeRom:
             "cpu_hints": list(self.cpu_hints),
             "checksums": {
                 "sum8": f"0x{self.sum8:02x}",
+                "sum8_excluding_last": f"0x{self.sum8_excluding_last:02x}",
                 "sum16_le": f"0x{self.sum16_le:04x}",
                 "sum16_be": f"0x{self.sum16_be:04x}",
+                "last_two_bytes": self.last_two_bytes_hex,
+                "ibm_7527_sum8_minus_last_zero": self.ibm_7527_checksum_valid,
             },
             "reset_target_disasm": list(self.reset_target_disasm),
             "offset0_disasm": list(self.offset0_disasm),
@@ -194,8 +200,11 @@ def parse_x86_rom(data: bytes, *, source: str = "<memory>", max_insns: int = 12)
             hints.append(label)
 
     s8 = sum(data) & 0xFF
+    s8_ex_last = sum(data[:-1]) & 0xFF
     s16_le = sum(struct.unpack(f"<{n // 2}H", data)) & 0xFFFF
     s16_be = sum(struct.unpack(f">{n // 2}H", data)) & 0xFFFF
+    last2_hex = data[-2:].hex()
+    is_7527_ck = (n == 131072) and (s8_ex_last == 0)
 
     target_dis = (
         tuple(disassemble_x86_16(data, target_off, ip or 0, max_insns=max_insns))
@@ -217,8 +226,11 @@ def parse_x86_rom(data: bytes, *, source: str = "<memory>", max_insns: int = 12)
         banner=banner,
         cpu_hints=tuple(hints),
         sum8=s8,
+        sum8_excluding_last=s8_ex_last,
         sum16_le=s16_le,
         sum16_be=s16_be,
+        last_two_bytes_hex=last2_hex,
+        ibm_7527_checksum_valid=is_7527_ck,
         reset_target_disasm=target_dis,
         offset0_disasm=off0_dis,
     )

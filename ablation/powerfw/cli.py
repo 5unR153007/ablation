@@ -8,12 +8,19 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+from .chrp import (
+    DEFAULT_MAX_KERNEL_BYTES,
+    extract_chrp_kernel,
+    is_chrp_boot_image,
+    read_chrp_boot_image,
+)
 from .mcode import read_mcode_catalog
 from .pseries import is_prep_6xe, is_pseries_flash, read_prep_6xe, read_pseries_flash
 from .stb import PowerFwError, is_stb_container, parse_stb_header
 from .ui3 import (
     DEFAULT_MAX_EXTRACT_BYTES,
     extract_ui3_lids,
+    inspect_ui3_tarballs,
     is_power_ui3,
     open_power_ui3,
     verify_power_ui3,
@@ -84,6 +91,34 @@ def _cmd_pseries_info(args: argparse.Namespace) -> int:
 def _cmd_mcode_info(args: argparse.Namespace) -> int:
     cat = read_mcode_catalog(args.input)
     return _emit(cat.to_dict(include_entries=args.include_entries, limit=args.limit))
+
+
+def _cmd_ui3_tarballs(args: argparse.Namespace) -> int:
+    result = inspect_ui3_tarballs(
+        args.input,
+        components=args.component or None,
+        sample_limit=args.sample_limit,
+    )
+    return _emit(result)
+
+
+def _cmd_chrp_info(args: argparse.Namespace) -> int:
+    img = read_chrp_boot_image(
+        args.input,
+        decompress_kernel=not args.skip_kernel,
+        max_kernel_bytes=args.max_kernel_bytes,
+    )
+    return _emit(img.to_dict())
+
+
+def _cmd_chrp_extract_kernel(args: argparse.Namespace) -> int:
+    result = extract_chrp_kernel(
+        args.input,
+        args.output,
+        overwrite=args.overwrite,
+        max_kernel_bytes=args.max_kernel_bytes,
+    )
+    return _emit(result)
 
 
 def _inspect_iso_summary(iso_path: Path) -> Dict[str, object]:
@@ -245,6 +280,25 @@ def build_parser(prog: str = "ablation powerfw") -> argparse.ArgumentParser:
     p_mc.add_argument("--include-entries", action="store_true", help="include parsed sample entries")
     p_mc.add_argument("--limit", type=int, default=25, help="max entries when --include-entries is set")
     p_mc.set_defaults(handler=_cmd_mcode_info)
+
+    p_tb = sub.add_parser("ui3-tarballs", help="non-mounting inventory of gzipped POSIX tarball LIDs (FIPSFS/ROOTFS)")
+    p_tb.add_argument("input", help="path to .img UI3 firmware image")
+    p_tb.add_argument("--component", action="append", default=[], help="filter by MSTCONT component name (repeatable)")
+    p_tb.add_argument("--sample-limit", type=int, default=12, help="sample member paths per LID")
+    p_tb.set_defaults(handler=_cmd_ui3_tarballs)
+
+    p_ch = sub.add_parser("chrp-info", help="parse an IBM CHRP PPC32 boot image (bosboot LZW kernel + AIX RAMFS table)")
+    p_ch.add_argument("input", help="path to CHRP boot image (e.g. cd7200_bootfile.exe)")
+    p_ch.add_argument("--skip-kernel", action="store_true", help="skip in-memory LZW kernel decompression")
+    p_ch.add_argument("--max-kernel-bytes", type=int, default=DEFAULT_MAX_KERNEL_BYTES)
+    p_ch.set_defaults(handler=_cmd_chrp_info)
+
+    p_ck = sub.add_parser("chrp-extract-kernel", help="safely decompress the LZW AIX kernel from a CHRP boot image")
+    p_ck.add_argument("input", help="path to CHRP boot image")
+    p_ck.add_argument("output", help="output kernel file path")
+    p_ck.add_argument("--overwrite", action="store_true")
+    p_ck.add_argument("--max-kernel-bytes", type=int, default=DEFAULT_MAX_KERNEL_BYTES)
+    p_ck.set_defaults(handler=_cmd_chrp_extract_kernel)
 
     p_inv = sub.add_parser("inventory", help="non-mounting static inventory of IBM POWER firmware directories")
     p_inv.add_argument("input", help="directory or file to inventory")

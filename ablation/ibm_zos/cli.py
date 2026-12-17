@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .callgraph import build_call_graph
 from .compare import compare_images, compare_side_decks
+from .dbrm import is_dbrm_stream, parse_dbrm
 from .decompiler import S390Decompiler
 from .errors import IbmZosError
 from .functions import recover_functions
@@ -359,6 +360,76 @@ def _obj_link(args):
     return 0
 
 
+def _dbrm_inspect(args):
+    raw = Path(args.input).read_bytes()
+    include_stmts = not args.summary_only
+    include_sql = not args.no_sql
+    include_hvs = not args.no_host_vars
+    if is_dbrm_stream(raw):
+        mod = parse_dbrm(raw, source_name=str(args.input))
+        payload = mod.to_dict(
+            include_statements=include_stmts,
+            include_sql=include_sql,
+            include_host_vars=include_hvs,
+            limit=args.limit,
+        )
+    elif is_smpe_stream(raw):
+        pkg = parse_smpe(raw, source_name=str(args.input), parse_objects=False)
+        dbrms = []
+        for sm in pkg.sysmods:
+            for elem in sm.elements:
+                if elem.verb != "DATA" or not is_dbrm_stream(elem.payload_bytes):
+                    continue
+                if args.data and elem.name.upper() != args.data.upper():
+                    continue
+                mod = parse_dbrm(elem.payload_bytes, source_name=f"{args.input}::{elem.name}")
+                dbrms.append(mod)
+        if args.data:
+            if not dbrms:
+                raise IbmZosError(f"++DATA DBRM {args.data!r} not found in {args.input}")
+            payload = dbrms[0].to_dict(
+                include_statements=include_stmts,
+                include_sql=include_sql,
+                include_host_vars=include_hvs,
+                limit=args.limit,
+            )
+        else:
+            total_stmts = sum(len(m.statements) for m in dbrms)
+            total_hvs = sum(sum(len(s.host_variables) for s in m.statements) for m in dbrms)
+            all_verbs = {}
+            all_sqltypes = {}
+            for m in dbrms:
+                for k, v in m.verb_counts().items():
+                    all_verbs[k] = all_verbs.get(k, 0) + v
+                for k, v in m.sqltype_counts().items():
+                    all_sqltypes[k] = all_sqltypes.get(k, 0) + v
+            payload = {
+                "source": str(args.input),
+                "format": "ibm_zos_smpe_dbrm_collection",
+                "dbrm_count": len(dbrms),
+                "fully_covered_count": sum(1 for m in dbrms if m.fully_covered),
+                "total_statements": total_stmts,
+                "total_host_variables": total_hvs,
+                "verb_counts": dict(sorted(all_verbs.items())),
+                "sqltype_counts": dict(sorted(all_sqltypes.items())),
+                "dbrms": [
+                    m.to_dict(
+                        include_statements=include_stmts,
+                        include_sql=include_sql,
+                        include_host_vars=include_hvs,
+                        limit=args.limit,
+                    )
+                    for m in dbrms
+                ],
+            }
+    else:
+        raise IbmZosError(f"{args.input}: neither a standalone DB2 DBRM nor an SMP/E stream")
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="python3 -m ablation.ibm_zos", description="Dependency-free z/OS artifact analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -382,6 +453,7 @@ def build_parser():
         ("obj-inspect", _obj_inspect, "input"),
         ("obj-disasm", _obj_disasm, "input"),
         ("obj-link", _obj_link, "input"),
+        ("dbrm-inspect", _dbrm_inspect, "input"),
         ("secex-info", _secex_info, "input"),
     )
     for name, handler, arguments in commands:
@@ -437,6 +509,13 @@ def build_parser():
     obj_lnk.add_argument("--relocations", action="store_true")
     obj_lnk.add_argument("--limit", type=int, default=100)
     obj_lnk.add_argument("--output")
+    dbrm_insp = subparsers.choices["dbrm-inspect"]
+    dbrm_insp.add_argument("--data", help="select one ++DATA DBRM member inside an SMP/E PTF")
+    dbrm_insp.add_argument("--summary-only", action="store_true")
+    dbrm_insp.add_argument("--no-sql", action="store_true")
+    dbrm_insp.add_argument("--no-host-vars", action="store_true")
+    dbrm_insp.add_argument("--limit", type=int, default=None)
+    dbrm_insp.add_argument("--output")
     return parser
 
 

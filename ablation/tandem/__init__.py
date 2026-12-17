@@ -15,6 +15,9 @@ from .pak import (
 )
 from .tns import (
     TnsCode100Summary,
+    TnsCodeSpace,
+    TnsDefinedProcedure,
+    TnsExternalSymbol,
     TnsrElfSection,
     TnsrElfSummary,
     decode_guardian_edit_preview,
@@ -30,6 +33,9 @@ __all__ = [
     "TandemPakArchive",
     "TandemPakError",
     "TnsCode100Summary",
+    "TnsCodeSpace",
+    "TnsDefinedProcedure",
+    "TnsExternalSymbol",
     "TnsrElfSection",
     "TnsrElfSummary",
     "decode_guardian_edit_preview",

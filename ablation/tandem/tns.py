@@ -1,4 +1,4 @@
-"""Pure-stdlib Tandem NonStop Code 700 (TNS/R MIPS32-BE ELF), Code 100 (TNS), and Code 101 (EDIT) analyzers."""
+"""Pure-stdlib Tandem NonStop Code 700 (TNS/R MIPS32-BE ELF), Code 100 (TNS Binder), and Code 101 (EDIT) analyzers."""
 from __future__ import annotations
 
 import hashlib
@@ -10,6 +10,12 @@ from typing import Dict, List, Optional, Tuple
 from .pak import TandemPakError
 
 _ASCII_RUN_RE = re.compile(rb"[A-Za-z0-9_.$:/-]{5,80}")
+_TANDEM_STAMP_RE = re.compile(rb"T[0-9]{4}[A-Z][0-9]{2}")
+
+_TNS_CODE_SPACE_STRIDE = 0x20000  # 128 KiB (64K 16-bit instruction words per TNS code space)
+_TNS_MAX_CODE_SPACES = 64
+_TNS_MAX_PEPS_PER_SPACE = 512
+_TNS_MAX_SYMBOLS = 100_000
 
 _ELF_TYPES = {
     0: "ET_NONE",
@@ -107,8 +113,58 @@ class TnsrElfSummary:
 
 
 @dataclass(frozen=True)
+class TnsCodeSpace:
+    index: int
+    file_offset: int
+    pep_count: int
+    sample_peps: Tuple[int, ...]
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "index": self.index,
+            "file_offset": f"0x{self.file_offset:x}",
+            "pep_count": self.pep_count,
+            "sample_peps": [f"0x{w:04x}" for w in self.sample_peps],
+        }
+
+
+@dataclass(frozen=True)
+class TnsDefinedProcedure:
+    name: str
+    code_space: int
+    pep_index: int
+    entry_word_addr: int
+    word_length: int
+    ref_count: int
+    pep_verified: bool
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "name": self.name,
+            "code_space": self.code_space,
+            "pep_index": self.pep_index,
+            "entry_word_addr": f"0x{self.entry_word_addr:04x}",
+            "word_length": self.word_length,
+            "ref_count": self.ref_count,
+            "pep_verified": self.pep_verified,
+        }
+
+
+@dataclass(frozen=True)
+class TnsExternalSymbol:
+    name: str
+    descriptor_u32: int
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "name": self.name,
+            "descriptor": f"0x{self.descriptor_u32:08x}",
+        }
+
+
+@dataclass(frozen=True)
 class TnsCode100Summary:
-    """Static summary of a Tandem NonStop Code 100 native TNS object library."""
+    """Static summary of a Tandem NonStop Code 100 native TNS Binder object library."""
 
     source: str
     file_size: int
@@ -116,9 +172,18 @@ class TnsCode100Summary:
     header_words: Tuple[int, ...]
     ascii_string_count: int
     sample_identifiers: Tuple[str, ...]
+    binder_parsed: bool = False
+    region_offsets: Dict[str, int] = None  # type: ignore[assignment]
+    code_spaces: Tuple[TnsCodeSpace, ...] = ()
+    defined_procedures: Tuple[TnsDefinedProcedure, ...] = ()
+    external_symbols: Tuple[TnsExternalSymbol, ...] = ()
+    compiler_stamps: Tuple[str, ...] = ()
 
-    def to_dict(self) -> Dict[str, object]:
-        return {
+    def to_dict(self, *, include_tables: bool = False, limit: int = 40) -> Dict[str, object]:
+        offsets = self.region_offsets or {}
+        total_peps = sum(cs.pep_count for cs in self.code_spaces)
+        pep_verified = sum(1 for proc in self.defined_procedures if proc.pep_verified)
+        payload: Dict[str, object] = {
             "source": self.source,
             "format": "tandem_tns_code100_object",
             "file_size": self.file_size,
@@ -126,7 +191,22 @@ class TnsCode100Summary:
             "header_words": [f"0x{w:04x}" for w in self.header_words],
             "ascii_string_count": self.ascii_string_count,
             "sample_identifiers": list(self.sample_identifiers),
+            "binder_parsed": self.binder_parsed,
+            "region_offsets": {k: f"0x{v:x}" for k, v in offsets.items()},
+            "code_space_count": len(self.code_spaces),
+            "total_pep_entries": total_peps,
+            "defined_procedure_count": len(self.defined_procedures),
+            "pep_verified_procedure_count": pep_verified,
+            "external_symbol_count": len(self.external_symbols),
+            "compiler_stamps": list(self.compiler_stamps),
+            "code_spaces": [cs.to_dict() for cs in self.code_spaces],
+            "sample_defined_procedures": [p.to_dict() for p in self.defined_procedures[:limit]],
+            "sample_external_symbols": [s.to_dict() for s in self.external_symbols[:limit]],
         }
+        if include_tables:
+            payload["defined_procedures"] = [p.to_dict() for p in self.defined_procedures]
+            payload["external_symbols"] = [s.to_dict() for s in self.external_symbols]
+        return payload
 
 
 def parse_tnsr_code700_elf(data: bytes, *, source: str = "<memory>") -> TnsrElfSummary:
@@ -225,8 +305,109 @@ def parse_tnsr_code700_elf(data: bytes, *, source: str = "<memory>") -> TnsrElfS
     )
 
 
+def _parse_tns_code100_binder_tables(
+    data: bytes,
+) -> Tuple[bool, Dict[str, int], Tuple[TnsCodeSpace, ...], Tuple[TnsDefinedProcedure, ...], Tuple[TnsExternalSymbol, ...]]:
+    """Parse Tandem Guardian Code 100 TNS Binder header, code spaces, PEP tables, and symbol directories."""
+    if len(data) < 64:
+        return False, {}, (), (), ()
+    ext_off, ext_hash_off, def_off, def_hash_off, bnd_off, _bnd_off2, data_off, code_off = struct.unpack_from(
+        ">8I", data, 0
+    )
+    n = len(data)
+    if not (
+        0 < code_off < data_off <= ext_off <= ext_hash_off <= def_off <= def_hash_off <= bnd_off <= n
+    ):
+        return False, {}, (), (), ()
+
+    region_offsets = {
+        "code_space_0": code_off,
+        "data_block": data_off,
+        "external_symbols": ext_off,
+        "external_hash": ext_hash_off,
+        "defined_procedures": def_off,
+        "defined_hash": def_hash_off,
+        "binder_region_map": bnd_off,
+    }
+
+    # Walk TNS 128 KiB code spaces starting at code_off up to data_off
+    code_spaces: List[TnsCodeSpace] = []
+    pep_sets: List[set[int]] = []
+    for cs_idx in range(_TNS_MAX_CODE_SPACES):
+        off = code_off + cs_idx * _TNS_CODE_SPACE_STRIDE
+        if off + 4 > data_off:
+            break
+        npep0, npep1 = struct.unpack_from(">HH", data, off)
+        if npep0 == 0 or npep0 != npep1 or npep0 > _TNS_MAX_PEPS_PER_SPACE:
+            break
+        if off + 4 + npep0 * 2 > n:
+            break
+        peps = struct.unpack_from(f">{npep0}H", data, off + 4)
+        code_spaces.append(
+            TnsCodeSpace(
+                index=cs_idx,
+                file_offset=off,
+                pep_count=npep0,
+                sample_peps=tuple(peps[:8]),
+            )
+        )
+        pep_sets.append(set(peps))
+
+    # Parse External Symbol Directory [ext_off .. ext_hash_off)
+    externals: List[TnsExternalSymbol] = []
+    pos = ext_off
+    while pos < ext_hash_off and len(externals) < _TNS_MAX_SYMBOLS:
+        nlen = data[pos]
+        if nlen == 0 or pos + 1 + nlen > ext_hash_off:
+            break
+        name = data[pos + 1 : pos + 1 + nlen].decode("ascii", errors="replace")
+        end = pos + 1 + nlen
+        if end & 1:
+            end += 1
+        if end + 4 > ext_hash_off:
+            break
+        desc_u32 = struct.unpack_from(">I", data, end)[0]
+        externals.append(TnsExternalSymbol(name=name, descriptor_u32=desc_u32))
+        pos = end + 4
+    ext_exact = (pos == ext_hash_off)
+
+    # Parse Defined Procedure Directory [def_off .. def_hash_off)
+    procedures: List[TnsDefinedProcedure] = []
+    pos = def_off
+    while pos < def_hash_off and len(procedures) < _TNS_MAX_SYMBOLS:
+        nlen = data[pos]
+        if nlen == 0 or pos + 1 + nlen > def_hash_off:
+            break
+        name = data[pos + 1 : pos + 1 + nlen].decode("ascii", errors="replace")
+        end = pos + 1 + nlen
+        if end & 1:
+            end += 1
+        if end + 12 > def_hash_off:
+            break
+        word_len, entry_word_addr, pep_idx, h4, _h5 = struct.unpack_from(">HHIHH", data, end)
+        cs_idx = (h4 >> 11) & 0x1F
+        ref_count = h4 & 0xFF
+        pep_ok = cs_idx < len(pep_sets) and (entry_word_addr in pep_sets[cs_idx])
+        procedures.append(
+            TnsDefinedProcedure(
+                name=name,
+                code_space=cs_idx,
+                pep_index=pep_idx,
+                entry_word_addr=entry_word_addr,
+                word_length=word_len,
+                ref_count=ref_count,
+                pep_verified=pep_ok,
+            )
+        )
+        pos = end + 12
+    def_exact = (pos == def_hash_off)
+
+    binder_ok = bool(code_spaces) and ext_exact and def_exact
+    return binder_ok, region_offsets, tuple(code_spaces), tuple(procedures), tuple(externals)
+
+
 def parse_tns_code100(data: bytes, *, source: str = "<memory>") -> TnsCode100Summary:
-    """Summarize a Tandem NonStop Code 100 TNS object library."""
+    """Parse and summarize a Tandem NonStop Code 100 native TNS Binder object library."""
     if len(data) < 32:
         raise TandemPakError(f"{source}: too short for Tandem Code 100 object")
     words = struct.unpack_from(">16H", data, 0)
@@ -239,6 +420,9 @@ def parse_tns_code100(data: bytes, *, source: str = "<memory>") -> TnsCode100Sum
             seen.add(s)
             if len(uniq) < 30:
                 uniq.append(s)
+
+    binder_ok, region_offsets, code_spaces, procedures, externals = _parse_tns_code100_binder_tables(data)
+    stamps = tuple(sorted({m.decode("ascii") for m in _TANDEM_STAMP_RE.findall(data)}))
     return TnsCode100Summary(
         source=source,
         file_size=len(data),
@@ -246,18 +430,23 @@ def parse_tns_code100(data: bytes, *, source: str = "<memory>") -> TnsCode100Sum
         header_words=words,
         ascii_string_count=len(seen),
         sample_identifiers=tuple(uniq),
+        binder_parsed=binder_ok,
+        region_offsets=region_offsets,
+        code_spaces=code_spaces,
+        defined_procedures=procedures,
+        external_symbols=externals,
+        compiler_stamps=stamps,
     )
 
 
 def decode_guardian_edit_preview(data: bytes, *, max_lines: int = 80) -> List[str]:
     """Decode readable text runs from a Tandem Guardian Code 101 EDIT file."""
-    # Guardian EDIT (Code 101) stores compressed space-coded lines (0x80+N spaces) inside 2KB pages
     lines: List[str] = []
     cur: List[str] = []
     for b in data:
         if 32 <= b < 127:
             cur.append(chr(b))
-        elif b >= 0x80 and b < 0xC0:
+        elif 0x80 <= b < 0xC0:
             cur.append(" " * min(b - 0x80, 16))
         else:
             if cur:

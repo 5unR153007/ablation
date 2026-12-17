@@ -10,9 +10,12 @@ SHA-512 digests without executing or mounting any target artifact.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import os
 import struct
+import tarfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -709,3 +712,135 @@ def extract_ui3_lids(
                 }
             )
     return extracted
+
+
+def _bounded_gzip_decompress(raw: bytes, max_bytes: int, label: str) -> bytes:
+    """Decompress a gzip payload with a hard upper byte bound to prevent zip-bomb OOM."""
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gzf:
+        while True:
+            chunk = gzf.read(1 << 20)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > max_bytes:
+                raise PowerFwError(
+                    f"{label}: decompressed gzip payload exceeds ceiling ({max_bytes} bytes)"
+                )
+            out.extend(chunk)
+    return bytes(out)
+
+
+def inspect_ui3_tarballs(
+    path: Union[str, Path],
+    *,
+    components: Optional[Iterable[str]] = None,
+    max_tar_bytes_per_lid: int = 256 * 1024 * 1024,
+    sample_limit: int = 12,
+) -> Dict[str, object]:
+    """Non-mounting static inventory of gzipped POSIX tarballs inside UI\\x00\\x03 LIDs (e.g. FIPSFS, ROOTFS)."""
+    p = Path(path)
+    if not p.is_file():
+        raise PowerFwError(f"Not a regular file: {p}")
+
+    wanted = {c.upper() for c in components} if components else None
+    lid_to_comp: Dict[int, str] = {}
+    records: List[Dict[str, object]] = []
+    comp_totals: Dict[str, Dict[str, int]] = {}
+
+    with p.open("rb") as fh:
+        img = parse_power_ui3_stream(fh, p.stat().st_size, source=str(p))
+        for comp in img.components:
+            for lid_id in comp.lid_ids:
+                lid_to_comp.setdefault(lid_id, comp.name)
+
+        for entry in img.lids:
+            if entry.payload_kind != "GZIP":
+                continue
+            comp_name = lid_to_comp.get(entry.lid_id, "UNASSIGNED")
+            if wanted is not None and comp_name.upper() not in wanted:
+                continue
+            fh.seek(entry.payload_offset)
+            raw = fh.read(entry.payload_size)
+            try:
+                decompressed = _bounded_gzip_decompress(raw, max_tar_bytes_per_lid, entry.lid_hex)
+            except (OSError, EOFError, zlib.error) as exc:
+                records.append(
+                    {
+                        "lid_id": entry.lid_hex,
+                        "component": comp_name,
+                        "compressed_bytes": len(raw),
+                        "is_tar": False,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            try:
+                with tarfile.open(fileobj=io.BytesIO(decompressed), mode="r:") as tf:
+                    members = tf.getmembers()
+            except (tarfile.TarError, OSError) as exc:
+                records.append(
+                    {
+                        "lid_id": entry.lid_hex,
+                        "component": comp_name,
+                        "compressed_bytes": len(raw),
+                        "decompressed_bytes": len(decompressed),
+                        "is_tar": False,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            regular = [m for m in members if m.isfile()]
+            dirs = [m for m in members if m.isdir()]
+            symlinks = [m for m in members if m.issym() or m.islnk()]
+            elf_members = 0
+            with tarfile.open(fileobj=io.BytesIO(decompressed), mode="r:") as tf:
+                for m in regular:
+                    if m.size >= 4:
+                        mf = tf.extractfile(m)
+                        if mf is not None and mf.read(4) == b"\x7fELF":
+                            elf_members += 1
+
+            bucket = comp_totals.setdefault(
+                comp_name,
+                {"lid_count": 0, "compressed_bytes": 0, "decompressed_bytes": 0, "member_count": 0, "regular_files": 0, "elf_files": 0},
+            )
+            bucket["lid_count"] += 1
+            bucket["compressed_bytes"] += len(raw)
+            bucket["decompressed_bytes"] += len(decompressed)
+            bucket["member_count"] += len(members)
+            bucket["regular_files"] += len(regular)
+            bucket["elf_files"] += elf_members
+
+            records.append(
+                {
+                    "lid_id": entry.lid_hex,
+                    "component": comp_name,
+                    "compressed_bytes": len(raw),
+                    "decompressed_bytes": len(decompressed),
+                    "tar_sha256": hashlib.sha256(decompressed).hexdigest(),
+                    "is_tar": True,
+                    "member_count": len(members),
+                    "regular_file_count": len(regular),
+                    "directory_count": len(dirs),
+                    "link_count": len(symlinks),
+                    "elf_file_count": elf_members,
+                    "sample_members": [m.name for m in members[:sample_limit]],
+                }
+            )
+
+    return {
+        "source": str(p),
+        "format": "ibm_power_ui3_gzip_tarballs",
+        "image_version": img.image_version,
+        "fw_level": img.fw_level,
+        "gzip_lid_count": len(records),
+        "tar_lid_count": sum(1 for r in records if r.get("is_tar")),
+        "total_members": sum(int(r.get("member_count", 0)) for r in records if r.get("is_tar")),
+        "total_regular_files": sum(int(r.get("regular_file_count", 0)) for r in records if r.get("is_tar")),
+        "total_elf_files": sum(int(r.get("elf_file_count", 0)) for r in records if r.get("is_tar")),
+        "total_decompressed_bytes": sum(int(r.get("decompressed_bytes", 0)) for r in records if r.get("is_tar")),
+        "by_component": comp_totals,
+        "lids": records,
+    }
