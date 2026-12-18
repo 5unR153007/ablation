@@ -82,6 +82,8 @@ HIGH_RISK_RESIDUAL_SINKS: frozenset[str] = frozenset({
 _DEFAULT_ZOE_STATE_DIR = Path(os.environ.get("ZOE_STATE_DIR", Path.home() / ".zoe"))
 DEFAULT_PARTITION_CACHE_PATH = _DEFAULT_ZOE_STATE_DIR / "ablation_partition_cache.jsonl"
 DEFAULT_PARTITION_LEDGER_PATH = _DEFAULT_ZOE_STATE_DIR / "ablation_partition_ledger.db"
+DEFAULT_INVERSE_SPINE_LOG_PATH = _DEFAULT_ZOE_STATE_DIR / "ablation_inverse_spine_ledger.jsonl"
+DEFAULT_PRIME_CRUX_CACHE_PATH = _DEFAULT_ZOE_STATE_DIR / "verified_prime_crux_cache.sqlite3"
 
 _NOP_OR_PROLOGUE_RE = re.compile(
     r"^\s*(?:\+[0-9a-fA-F]+\s+|0x[0-9a-fA-F]+:?\s+)?"
@@ -141,6 +143,9 @@ class PartitionConfig:
     inverse_spine_precompress: bool = False
     cache_path: Optional[Path] = None
     ledger_path: Optional[str] = None
+    prime_crux_cache_path: Optional[Path] = None
+    enable_prime_crux_cache: bool = True
+    spine_log_path: Optional[Path] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.tau, bool) or not (0.01 <= float(self.tau) <= 0.5):
@@ -262,9 +267,23 @@ class PartitionAnswerCache:
 
 
 class PartitionLedger:
-    """Thread-safe SQLite ledger recording local vs escalated tokens and cumulative token savings."""
+    """Thread-safe SQLite + JSONL ledger recording token savings and inverse-spine SHA-384 receipts."""
 
-    def __init__(self, db_path: Optional[str] = None) -> None:
+    _EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
+        ("ts_utc", "TEXT DEFAULT ''"),
+        ("contract", "TEXT DEFAULT ''"),
+        ("escalated_slice_tokens", "INTEGER DEFAULT 0"),
+        ("mcc_v2", "INTEGER DEFAULT 0"),
+        ("collapsed_primes", "INTEGER DEFAULT 0"),
+        ("irreducible_cruxes", "INTEGER DEFAULT 0"),
+        ("semiring_log_depth", "INTEGER DEFAULT 0"),
+        ("yao_lb_bits", "INTEGER DEFAULT 0"),
+        ("active_engines", "INTEGER DEFAULT 0"),
+        ("prime_crux_cache_hit", "INTEGER DEFAULT 0"),
+        ("receipt_sha384", "TEXT DEFAULT ''"),
+    )
+
+    def __init__(self, db_path: Optional[str] = None, jsonl_log_path: Optional[Path] = None) -> None:
         resolved = db_path or str(DEFAULT_PARTITION_LEDGER_PATH)
         if resolved != ":memory:":
             try:
@@ -272,7 +291,14 @@ class PartitionLedger:
             except OSError:
                 resolved = ":memory:"
         self.db_path = resolved
+        if jsonl_log_path is not None:
+            self.jsonl_log_path: Optional[Path] = Path(jsonl_log_path)
+        elif resolved != ":memory:":
+            self.jsonl_log_path = Path(resolved).with_name("ablation_inverse_spine_ledger.jsonl")
+        else:
+            self.jsonl_log_path = None
         self._lock = threading.Lock()
+        self._last_row_id: Optional[int] = None
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._init_schema()
 
@@ -294,31 +320,227 @@ class PartitionLedger:
                 )
                 """
             )
+            existing = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(partition_events)").fetchall()
+            }
+            for col_name, col_def in self._EXTRA_COLUMNS:
+                if col_name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE partition_events ADD COLUMN {col_name} {col_def}"
+                    )
+            self._conn.execute(
+                "CREATE VIEW IF NOT EXISTS partition_runs AS SELECT * FROM partition_events"
+            )
             self._conn.commit()
 
-    def record(self, dec: PartitionDecision, cloud_tokens_used: int) -> None:
+    @staticmethod
+    def _compute_receipt_sha384(fields: Mapping[str, Any]) -> str:
+        body = json.dumps(dict(fields), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha384(body.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _extract_spine_fields(spine_info: Optional[Mapping[str, Any]]) -> Tuple[int, int, int, int, int, int]:
+        sp = dict(spine_info or {})
+        fold = sp.get("semiring_fold") or {}
+        engines_raw = sp.get("active_engines")
+        if engines_raw is None:
+            engines_raw = sum(
+                1
+                for k in (
+                    "hromkovic_cc_v1",
+                    "cosnard_dist_v1",
+                    "leighton_par_v1",
+                    "zuse_complexity_v1",
+                    "crc_prob_method_v1",
+                    "crc_membrane_otis_v1",
+                )
+                if sp.get(k)
+            )
+        return (
+            int(sp.get("mcc_v2", 0) or 0),
+            int(sp.get("structured_collapsed_primes", 0) or 0),
+            int(sp.get("irreducible_crux_count", 0) or 0),
+            int(fold.get("log_depth", 0) or 0),
+            int(sp.get("yao_cut_lower_bound_bits", 0) or 0),
+            int(engines_raw or 0),
+        )
+
+    def _append_jsonl_receipt(self, receipt: Mapping[str, Any]) -> None:
+        if self.jsonl_log_path is None:
+            return
+        try:
+            self.jsonl_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.jsonl_log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(dict(receipt), sort_keys=True, ensure_ascii=True) + "\n")
+        except OSError:
+            pass
+
+    def record(
+        self,
+        dec: PartitionDecision,
+        cloud_tokens_used: int,
+        *,
+        spine_info: Optional[Mapping[str, Any]] = None,
+        prime_crux_cache_hit: bool = False,
+    ) -> int:
         saved = max(0, int(dec.raw_baseline_tokens) - int(cloud_tokens_used))
+        now = time.time()
+        ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        mcc_v2, collapsed_primes, irred_cruxes, log_depth, yao_lb, active_engines = (
+            self._extract_spine_fields(spine_info)
+        )
+        receipt_body = {
+            "ts": round(now, 6),
+            "ts_utc": ts_utc,
+            "contract": str(dec.contract or PARTITION_CONTRACT),
+            "action": str(dec.action),
+            "escalated": int(1 if dec.escalated else 0),
+            "target": str(dec.escalation_target or "zoe-local"),
+            "a_tau": int(dec.a_tau),
+            "phi4": round(float(dec.phi4_sharpness), 6),
+            "raw_baseline_tokens": int(dec.raw_baseline_tokens),
+            "escalated_slice_tokens": int(dec.escalated_slice_tokens),
+            "cloud_tokens_used": int(cloud_tokens_used),
+            "tokens_saved": int(saved),
+            "mcc_v2": mcc_v2,
+            "collapsed_primes": collapsed_primes,
+            "irreducible_cruxes": irred_cruxes,
+            "semiring_log_depth": log_depth,
+            "yao_lb_bits": yao_lb,
+            "active_engines": active_engines,
+            "prime_crux_cache_hit": int(1 if prime_crux_cache_hit else 0),
+        }
+        receipt_sha = self._compute_receipt_sha384(receipt_body)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO partition_events (
                     ts, action, escalated, target, a_tau, phi4,
-                    raw_baseline_tokens, cloud_tokens_used, tokens_saved
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_baseline_tokens, cloud_tokens_used, tokens_saved,
+                    ts_utc, contract, escalated_slice_tokens,
+                    mcc_v2, collapsed_primes, irreducible_cruxes,
+                    semiring_log_depth, yao_lb_bits, active_engines,
+                    prime_crux_cache_hit, receipt_sha384
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    time.time(),
-                    dec.action,
-                    1 if dec.escalated else 0,
-                    str(dec.escalation_target or "zoe-local"),
-                    int(dec.a_tau),
+                    now,
+                    receipt_body["action"],
+                    receipt_body["escalated"],
+                    receipt_body["target"],
+                    receipt_body["a_tau"],
                     float(dec.phi4_sharpness),
-                    int(dec.raw_baseline_tokens),
-                    int(cloud_tokens_used),
-                    int(saved),
+                    receipt_body["raw_baseline_tokens"],
+                    receipt_body["cloud_tokens_used"],
+                    receipt_body["tokens_saved"],
+                    ts_utc,
+                    receipt_body["contract"],
+                    receipt_body["escalated_slice_tokens"],
+                    mcc_v2,
+                    collapsed_primes,
+                    irred_cruxes,
+                    log_depth,
+                    yao_lb,
+                    active_engines,
+                    receipt_body["prime_crux_cache_hit"],
+                    receipt_sha,
                 ),
             )
             self._conn.commit()
+            row_id = int(cur.lastrowid or 0)
+            self._last_row_id = row_id
+        if spine_info is not None:
+            self._append_jsonl_receipt({"row_id": row_id, **receipt_body, "receipt_sha384": receipt_sha})
+        return row_id
+
+    def update_row_inverse_spine(
+        self,
+        row_id: Optional[int],
+        dec: PartitionDecision,
+        spine_info: Optional[Mapping[str, Any]],
+        *,
+        prime_crux_cache_hit: bool = False,
+    ) -> str:
+        """Update an existing partition_events row with inverse-spine metrics and emit signed JSONL receipt."""
+        target_id = row_id if row_id is not None else self._last_row_id
+        if not target_id:
+            return ""
+        mcc_v2, collapsed_primes, irred_cruxes, log_depth, yao_lb, active_engines = (
+            self._extract_spine_fields(spine_info)
+        )
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT ts, ts_utc, cloud_tokens_used FROM partition_events WHERE id = ?",
+                (int(target_id),),
+            ).fetchone()
+            if existing is None:
+                return ""
+            ts_val = float(existing[0] or time.time())
+            ts_utc = str(existing[1] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_val)))
+            recorded_cloud = int(existing[2] or 0)
+            billed_dec = int(getattr(dec, "total_billed_tokens", 0) or 0)
+            eff_cloud = billed_dec if dec.escalated else recorded_cloud
+            saved = int(dec.tokens_saved)
+            receipt_body = {
+                "ts": round(ts_val, 6),
+                "ts_utc": ts_utc,
+                "contract": str(dec.contract or PARTITION_CONTRACT),
+                "action": str(dec.action),
+                "escalated": int(1 if dec.escalated else 0),
+                "target": str(dec.escalation_target or "zoe-local"),
+                "a_tau": int(dec.a_tau),
+                "phi4": round(float(dec.phi4_sharpness), 6),
+                "raw_baseline_tokens": int(dec.raw_baseline_tokens),
+                "escalated_slice_tokens": int(dec.escalated_slice_tokens),
+                "cloud_tokens_used": eff_cloud,
+                "tokens_saved": saved,
+                "mcc_v2": mcc_v2,
+                "collapsed_primes": collapsed_primes,
+                "irreducible_cruxes": irred_cruxes,
+                "semiring_log_depth": log_depth,
+                "yao_lb_bits": yao_lb,
+                "active_engines": active_engines,
+                "prime_crux_cache_hit": int(1 if prime_crux_cache_hit else 0),
+            }
+            receipt_sha = self._compute_receipt_sha384(receipt_body)
+            self._conn.execute(
+                """
+                UPDATE partition_events
+                SET action = ?, escalated = ?, target = ?, a_tau = ?, phi4 = ?,
+                    raw_baseline_tokens = ?, cloud_tokens_used = ?, tokens_saved = ?,
+                    ts_utc = ?, contract = ?, escalated_slice_tokens = ?,
+                    mcc_v2 = ?, collapsed_primes = ?, irreducible_cruxes = ?,
+                    semiring_log_depth = ?, yao_lb_bits = ?, active_engines = ?,
+                    prime_crux_cache_hit = ?, receipt_sha384 = ?
+                WHERE id = ?
+                """,
+                (
+                    receipt_body["action"],
+                    receipt_body["escalated"],
+                    receipt_body["target"],
+                    receipt_body["a_tau"],
+                    float(dec.phi4_sharpness),
+                    receipt_body["raw_baseline_tokens"],
+                    eff_cloud,
+                    saved,
+                    ts_utc,
+                    receipt_body["contract"],
+                    receipt_body["escalated_slice_tokens"],
+                    mcc_v2,
+                    collapsed_primes,
+                    irred_cruxes,
+                    log_depth,
+                    yao_lb,
+                    active_engines,
+                    receipt_body["prime_crux_cache_hit"],
+                    receipt_sha,
+                    int(target_id),
+                ),
+            )
+            self._conn.commit()
+        self._append_jsonl_receipt({"row_id": int(target_id), **receipt_body, "receipt_sha384": receipt_sha})
+        return receipt_sha
 
     def summary(self) -> Dict[str, Any]:
         with self._lock:
@@ -327,9 +549,18 @@ class PartitionLedger:
                 SELECT COUNT(*), COALESCE(SUM(escalated), 0),
                        COALESCE(SUM(raw_baseline_tokens), 0),
                        COALESCE(SUM(cloud_tokens_used), 0),
-                       COALESCE(SUM(tokens_saved), 0)
+                       COALESCE(SUM(tokens_saved), 0),
+                       COALESCE(SUM(escalated_slice_tokens), 0),
+                       COALESCE(SUM(collapsed_primes), 0),
+                       COALESCE(SUM(irreducible_cruxes), 0),
+                       COALESCE(SUM(yao_lb_bits), 0),
+                       COALESCE(SUM(prime_crux_cache_hit), 0),
+                       COALESCE(MAX(active_engines), 0)
                 FROM partition_events
                 """
+            ).fetchone()
+            latest = self._conn.execute(
+                "SELECT receipt_sha384, ts_utc FROM partition_events ORDER BY id DESC LIMIT 1"
             ).fetchone()
         total = int(row[0] or 0)
         esc = int(row[1] or 0)
@@ -345,7 +576,187 @@ class PartitionLedger:
             "cloud_tokens_used": cloud_tok,
             "tokens_saved": saved_tok,
             "token_savings_ratio": round(saved_tok / base_tok, 4) if base_tok else 1.0,
+            "total_escalated_slice_tokens": int(row[5] or 0),
+            "total_collapsed_primes": int(row[6] or 0),
+            "total_irreducible_cruxes": int(row[7] or 0),
+            "sum_yao_lb_bits": int(row[8] or 0),
+            "prime_crux_cache_hits": int(row[9] or 0),
+            "max_active_engines": int(row[10] or 0),
+            "latest_receipt_sha384": str(latest[0] or "") if latest else "",
+            "latest_ts_utc": str(latest[1] or "") if latest else "",
         }
+
+
+class RuntimePrimeCruxCache:
+    """SQLite structural episodic cache keyed by Zuse prime + Leighton semiring + sink signature."""
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
+        resolved = str(db_path) if db_path is not None else str(DEFAULT_PRIME_CRUX_CACHE_PATH)
+        if resolved != ":memory:":
+            try:
+                Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                resolved = ":memory:"
+        self.db_path = resolved
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS prime_crux_cache (
+                    crux_key TEXT PRIMARY KEY,
+                    isa TEXT NOT NULL DEFAULT 'unknown',
+                    function_name TEXT NOT NULL DEFAULT '',
+                    sink_sig TEXT NOT NULL DEFAULT '',
+                    a_tau_target INTEGER NOT NULL DEFAULT 1,
+                    invariant_json TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    sha384 TEXT NOT NULL,
+                    ts_utc TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            existing = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(prime_crux_cache)").fetchall()
+            }
+            for col_name, col_def in (
+                ("sink_sig", "TEXT NOT NULL DEFAULT ''"),
+                ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("ts_utc", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE prime_crux_cache ADD COLUMN {col_name} {col_def}"
+                    )
+            self._conn.commit()
+
+    @staticmethod
+    def _sink_signature(context: Optional[Mapping[str, Any]]) -> str:
+        ctx = dict(context or {})
+        imps = sorted(str(x).strip().lower() for x in (ctx.get("imports") or []) if str(x).strip())
+        cals = sorted(str(x).strip().lower() for x in (ctx.get("callees") or []) if str(x).strip())
+        sc = str(ctx.get("sink_class") or "").strip().upper()
+        return hashlib.sha256(
+            json.dumps({"imports": imps, "callees": cals, "sink_class": sc}, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+
+    @classmethod
+    def compute_crux_key(
+        cls,
+        spine_info: Mapping[str, Any],
+        context: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        fold = spine_info.get("semiring_fold") or {}
+        norm = {
+            "mcc_v2": int(spine_info.get("mcc_v2", 0) or 0),
+            "violations": int(spine_info.get("piwowarski_unstructured_violations", 0) or 0),
+            "prime_count": int(spine_info.get("prime_count", 0) or 0),
+            "irreducible_crux_count": int(spine_info.get("irreducible_crux_count", 0) or 0),
+            "A_hex": str(fold.get("A_hex", "0x1")),
+            "B_hex": str(fold.get("B_hex", "0x0")),
+            "log_depth": int(fold.get("log_depth", 0) or 0),
+            "sink_sig": cls._sink_signature(context),
+        }
+        body = json.dumps(norm, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha384(body).hexdigest()
+
+    def lookup(
+        self,
+        spine_info: Mapping[str, Any],
+        context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not spine_info.get("available") or int(spine_info.get("edge_count", 0) or 0) <= 0:
+            return None
+        key = self.compute_crux_key(spine_info, context)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT isa, function_name, a_tau_target, invariant_json, sha384, hit_count "
+                "FROM prime_crux_cache WHERE crux_key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            new_hits = int(row[5] or 0) + 1
+            self._conn.execute(
+                "UPDATE prime_crux_cache SET hit_count = ? WHERE crux_key = ?",
+                (new_hits, key),
+            )
+            self._conn.commit()
+        try:
+            inv = json.loads(str(row[3]))
+        except Exception:
+            return None
+        expected_sha = hashlib.sha384(
+            json.dumps(inv, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if expected_sha != str(row[4]):
+            return None
+        return {
+            "crux_key": key,
+            "cache_hit": True,
+            "hit_count": new_hits,
+            "tokens_used": 0,
+            "isa": str(row[0]),
+            "function_name": str(row[1]),
+            "a_tau_target": int(row[2]),
+            "invariant": inv,
+            "sha384": str(row[4]),
+        }
+
+    def put(
+        self,
+        spine_info: Mapping[str, Any],
+        context: Optional[Mapping[str, Any]],
+        *,
+        text: str,
+        action: str,
+        a_tau: int,
+        phi4: float,
+        residual_sinks: Sequence[str],
+        model: str,
+    ) -> str:
+        if not spine_info.get("available") or int(spine_info.get("edge_count", 0) or 0) <= 0:
+            return ""
+        ctx = dict(context or {})
+        key = self.compute_crux_key(spine_info, ctx)
+        sink_sig = self._sink_signature(ctx)
+        ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        inv = {
+            "text": str(text),
+            "action": str(action),
+            "a_tau": int(a_tau),
+            "phi4": round(float(phi4), 4),
+            "residual_sinks": list(residual_sinks),
+            "model": str(model),
+            "sink_sig": sink_sig,
+        }
+        inv_json = json.dumps(inv, sort_keys=True, separators=(",", ":"))
+        sha = hashlib.sha384(inv_json.encode("utf-8")).hexdigest()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO prime_crux_cache
+                    (crux_key, isa, function_name, sink_sig, a_tau_target, invariant_json, hit_count, sha384, ts_utc)
+                VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM prime_crux_cache WHERE crux_key = ?), 0), ?, ?)
+                """,
+                (
+                    key,
+                    str(ctx.get("isa") or "multi-isa"),
+                    str(ctx.get("func_addr") or ctx.get("function_name") or "structural_crux"),
+                    sink_sig,
+                    int(a_tau),
+                    inv_json,
+                    key,
+                    sha,
+                    ts_utc,
+                ),
+            )
+            self._conn.commit()
+        return key
 
 
 def _build_hypothesis_distribution(
@@ -582,12 +993,24 @@ class PartitionedAgentWrapper:
         safety_net: Optional[ZoeSafetyNet] = None,
         cache: Optional[PartitionAnswerCache] = None,
         ledger: Optional[PartitionLedger] = None,
+        prime_crux_cache: Optional[RuntimePrimeCruxCache] = None,
         remote_Transport: Optional[Callable[[str, str], Tuple[str, int, int, str, str]]] = None,
     ) -> None:
         self.config = config or PartitionConfig()
         self.safety_net = safety_net or ZoeSafetyNet()
         self.cache = cache or PartitionAnswerCache(self.config.cache_path)
-        self.ledger = ledger or PartitionLedger(self.config.ledger_path)
+        self.ledger = ledger or PartitionLedger(
+            self.config.ledger_path,
+            jsonl_log_path=self.config.spine_log_path,
+        )
+        if prime_crux_cache is not None:
+            self.prime_crux_cache = prime_crux_cache
+        elif self.config.prime_crux_cache_path is not None:
+            self.prime_crux_cache = RuntimePrimeCruxCache(str(self.config.prime_crux_cache_path))
+        elif self.config.ledger_path == ":memory:":
+            self.prime_crux_cache = RuntimePrimeCruxCache(":memory:")
+        else:
+            self.prime_crux_cache = RuntimePrimeCruxCache(str(DEFAULT_PRIME_CRUX_CACHE_PATH))
         self._remote_transport = remote_Transport
 
     def run(
@@ -897,8 +1320,10 @@ class PartitionedAgentWrapper:
 
 __all__ = [
     "BOILERPLATE_SAFE_ROLES",
+    "DEFAULT_INVERSE_SPINE_LOG_PATH",
     "DEFAULT_PARTITION_CACHE_PATH",
     "DEFAULT_PARTITION_LEDGER_PATH",
+    "DEFAULT_PRIME_CRUX_CACHE_PATH",
     "HIGH_RISK_RESIDUAL_SINKS",
     "PARTITION_CONTRACT",
     "PartitionAnswerCache",
@@ -906,6 +1331,7 @@ __all__ = [
     "PartitionDecision",
     "PartitionLedger",
     "PartitionedAgentWrapper",
+    "RuntimePrimeCruxCache",
     "VALID_ESCALATION_TARGETS",
     "build_residual_slice_packet",
     "build_target_cli_command",
@@ -1226,9 +1652,22 @@ def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[s
 
     a_tot, b_tot, log_depth = mod.semiring_fold_straight_line(affine_steps)
     can_collapse_structured = bool(primes_out) and irreducible_count == 0 and violations == 0
+    active_engines = sum(
+        1
+        for eng in (
+            hromkovic_cut,
+            cosnard_cfg,
+            leighton_cfg,
+            zuse_cfg,
+            crc_prob_cfg,
+            crc_mo_cfg,
+        )
+        if eng
+    )
 
     return {
         "available": True,
+        "active_engines": active_engines,
         "node_count": len(nodes_seen),
         "edge_count": len(clean_edges),
         "mcc_v2": mcc_v2,
@@ -1297,13 +1736,85 @@ if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrappe
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        from .agent_provider import ProviderResult
+
         spine_info = preprocess_cfg_inverse_spine(context)
         cfg_obj = getattr(self, "config", None)
         precompress = bool(getattr(cfg_obj, "inverse_spine_precompress", False))
+        use_crux_cache = bool(getattr(cfg_obj, "enable_prime_crux_cache", True))
+        system_arg = str(kwargs.get("system") or "")
+
+        # Check exact prompt cache only first via normal path if no structural crux cache hit;
+        # when exact cache misses and CFG structural crux matches RuntimePrimeCruxCache, return 0 tokens!
+        exact_hit = None
+        if hasattr(self, "cache") and self.cache is not None:
+            exact_key = self.cache.compute_key(prompt, context)
+            exact_hit = self.cache.lookup(exact_key)
+
+        crux_cache = getattr(self, "prime_crux_cache", None)
+        if exact_hit is None and use_crux_cache and crux_cache is not None and spine_info.get("available"):
+            crux_hit = crux_cache.lookup(spine_info, context)
+            if crux_hit is not None:
+                raw_full = f"{system_arg}\n{prompt}\n{json.dumps(dict(context), default=str) if context else ''}"
+                raw_baseline_tokens = estimate_token_count(raw_full)
+                inv = crux_hit["invariant"]
+                target = None if getattr(cfg_obj, "offline_only", False) else normalize_escalation_target(
+                    getattr(cfg_obj, "escalate_to", None)
+                )
+                dec = PartitionDecision(
+                    contract=PARTITION_CONTRACT,
+                    action="LOCAL_CACHE_HIT",
+                    escalated=False,
+                    escalation_target=target,
+                    a_tau=int(inv.get("a_tau", crux_hit["a_tau_target"])),
+                    phi4_sharpness=float(inv.get("phi4", 1.0)),
+                    k_phi=1.0,
+                    divergence_dk=0.0,
+                    top_hypotheses=[{"label": "PRIME_CRUX_CACHE", "probability": 1.0}],
+                    residual_sinks=list(inv.get("residual_sinks") or []),
+                    mincut_blocks_kept=0,
+                    total_blocks_seen=int(spine_info.get("node_count", 0)),
+                    raw_baseline_tokens=raw_baseline_tokens,
+                    escalated_slice_tokens=0,
+                    tokens_saved=raw_baseline_tokens,
+                    savings_ratio=1.0,
+                    rationale=(
+                        f"Matched SHA-384 VerifiedPrimeCruxCache ({crux_hit['crux_key'][:12]}...) "
+                        f"at $0.00 (0 LLM tokens, hit #{crux_hit['hit_count']})."
+                    ),
+                )
+                ledger_obj = getattr(self, "ledger", None)
+                receipt_sha = ""
+                if ledger_obj is not None:
+                    ledger_obj.record(
+                        dec,
+                        cloud_tokens_used=0,
+                        spine_info=spine_info,
+                        prime_crux_cache_hit=True,
+                    )
+                    receipt_sha = str(ledger_obj.summary().get("latest_receipt_sha384") or "")
+                stem_doc = dec.to_dict()
+                stem_doc["inverse_spine_v1"] = spine_info
+                stem_doc["prime_crux_cache_hit"] = True
+                stem_doc["prime_crux_key"] = crux_hit["crux_key"]
+                stem_doc["receipt_sha384"] = receipt_sha
+                res = ProviderResult(
+                    text=str(inv.get("text") or ""),
+                    provider="zoe-prime-crux-cache",
+                    model=str(inv.get("model") or "verified-prime-crux-cache"),
+                    tier="prime_crux_cache",
+                    input_tokens=0,
+                    output_tokens=0,
+                    cloud_tokens_used=0,
+                    stem_decision=stem_doc,
+                    constitutional=constitutional_flags(cloud_tokens_used=0),
+                )
+                return res, dec
 
         res, dec = _inv_orig_partition_run(self, prompt, context=context, *args, **kwargs)
         stem = dict(getattr(res, "stem_decision", None) or {})
         stem["inverse_spine_v1"] = spine_info
+        stem["prime_crux_cache_hit"] = False
 
         if precompress and dec.action == "ESCALATE_RESIDUAL_SLICE" and spine_info.get("available"):
             hyps = [(str(h["label"]), float(h["probability"])) for h in (dec.top_hypotheses or [])]
@@ -1321,6 +1832,12 @@ if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrappe
             if compact_in_tokens < dec.escalated_slice_tokens:
                 saved = max(0, dec.raw_baseline_tokens - compact_in_tokens)
                 ratio = round(saved / max(1, dec.raw_baseline_tokens), 4)
+                old_billed = int(getattr(dec, "total_billed_tokens", 0) or 0)
+                new_billed = (
+                    max(compact_in_tokens, old_billed - (dec.escalated_slice_tokens - compact_in_tokens))
+                    if old_billed > 0
+                    else compact_in_tokens
+                )
                 dec = PartitionDecision(
                     contract=dec.contract,
                     action=dec.action,
@@ -1344,10 +1861,42 @@ if "PartitionedAgentWrapper" in globals() and not getattr(PartitionedAgentWrappe
                         f"semiring_depth={spine_info.get('semiring_fold', {}).get('log_depth')}, "
                         f"yao_lb={spine_info.get('yao_cut_lower_bound_bits')}b]"
                     ),
-                    total_billed_tokens=getattr(dec, "total_billed_tokens", 0),
+                    total_billed_tokens=new_billed,
                     whitebox_sensor=getattr(dec, "whitebox_sensor", None),
                 )
                 stem["inverse_spine_compact_slice_tokens"] = compact_in_tokens
+
+        ledger_obj = getattr(self, "ledger", None)
+        if ledger_obj is not None and hasattr(ledger_obj, "update_row_inverse_spine"):
+            last_id = getattr(ledger_obj, "_last_row_id", None)
+            receipt_sha = ledger_obj.update_row_inverse_spine(
+                last_id,
+                dec,
+                spine_info,
+                prime_crux_cache_hit=False,
+            )
+            if receipt_sha:
+                stem["receipt_sha384"] = receipt_sha
+
+        if (
+            use_crux_cache
+            and crux_cache is not None
+            and spine_info.get("available")
+            and int(spine_info.get("edge_count", 0) or 0) > 0
+            and dec.action in ("LOCAL_COMMIT", "ESCALATE_RESIDUAL_SLICE")
+        ):
+            crux_key = crux_cache.put(
+                spine_info,
+                context,
+                text=str(getattr(res, "text", "") or ""),
+                action=dec.action,
+                a_tau=dec.a_tau,
+                phi4=dec.phi4_sharpness,
+                residual_sinks=list(dec.residual_sinks or []),
+                model=str(getattr(res, "model", "") or "zoe-local"),
+            )
+            if crux_key:
+                stem["prime_crux_key"] = crux_key
 
         try:
             res.stem_decision = stem

@@ -519,3 +519,85 @@ def test_metacognition_layer_cake_pigeonhole_and_brier_primitives() -> None:
     assert dk_b["lipschitz_l1_constant"] == 1.0
     assert dk_b["dk_lower"] <= dk_b["dk_upper"]
 
+
+def test_inverse_spine_ledger_view_jsonl_and_prime_crux_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify inverse-spine ledger logging (SQLite + view + JSONL SHA-384) and RuntimePrimeCruxCache 0-token hits."""
+    import sqlite3
+    from gem.safety import read_partition_ledger_totals
+
+    ledger_db = tmp_path / "ablation_partition_ledger.db"
+    cache_jsonl = tmp_path / "ablation_partition_cache.jsonl"
+    crux_db = tmp_path / "verified_prime_crux_cache.sqlite3"
+    paid_calls: list[str] = []
+
+    def _fake_paid(slice_prompt: str, system: str):
+        paid_calls.append(slice_prompt)
+        return ('{"role":"RECV_MEMCPY_CRUX","confidence":0.94}', 140, 28, "agy", "agy-pro")
+
+    filler = "\n".join(f"+{i*4:04x} nop" for i in range(130))
+    cfg = PartitionConfig(
+        escalate_to="agy",
+        probe_local=False,
+        inverse_spine_precompress=True,
+        cache_path=cache_jsonl,
+        ledger_path=str(ledger_db),
+        prime_crux_cache_path=crux_db,
+    )
+    wrapper = PartitionedAgentWrapper(cfg, remote_Transport=_fake_paid)
+
+    ctx_base = {
+        "func_addr": "0x401000",
+        "isa": "x86_64",
+        "imports": ["recv", "memcpy"],
+        "cfg_edges": [("entry", "if_hdr"), ("if_hdr", "sink"), ("entry", "sink")],
+        "entry_block": "entry",
+        "sink_block": "sink",
+        "disasm": filler + "\ncall recv\ncall memcpy\nret",
+    }
+    res1, dec1 = wrapper.run(
+        "Two possibilities indirect call arg_propagated recv to memcpy unknown_sink",
+        context=ctx_base,
+    )
+    assert dec1.action == "ESCALATE_RESIDUAL_SLICE"
+    assert len(paid_calls) == 1
+    assert res1.stem_decision.get("receipt_sha384")
+
+    # Different func_addr, ISA, and rephrased prompt -> misses exact PartitionAnswerCache,
+    # MUST hit structural RuntimePrimeCruxCache at $0.00 / 0 tokens!
+    ctx_cross_isa = dict(ctx_base)
+    ctx_cross_isa["func_addr"] = "0x809000"
+    ctx_cross_isa["isa"] = "aarch64"
+    res2, dec2 = wrapper.run(
+        "Cross-ISA ARM64 homolog arg_propagated recv memcpy indirect call unknown_sink",
+        context=ctx_cross_isa,
+    )
+    assert dec2.action == "LOCAL_CACHE_HIT"
+    assert res2.provider == "zoe-prime-crux-cache"
+    assert res2.cloud_tokens_used == 0
+    assert len(paid_calls) == 1
+    assert res2.stem_decision.get("prime_crux_cache_hit") is True
+
+    # Verify SQLite table + compatibility partition_runs view + JSONL SHA-384 log + gem reader
+    con = sqlite3.connect(str(ledger_db))
+    try:
+        rows_events = con.execute("SELECT COUNT(*), SUM(prime_crux_cache_hit) FROM partition_events").fetchone()
+        rows_view = con.execute("SELECT COUNT(*) FROM partition_runs").fetchone()
+        assert int(rows_events[0]) == 2
+        assert int(rows_events[1]) == 1
+        assert int(rows_view[0]) == 2
+    finally:
+        con.close()
+
+    jsonl_path = tmp_path / "ablation_inverse_spine_ledger.jsonl"
+    assert jsonl_path.is_file()
+    jsonl_lines = [json.loads(x) for x in jsonl_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(jsonl_lines) == 2
+    assert all(len(str(row.get("receipt_sha384", ""))) == 96 for row in jsonl_lines)
+
+    monkeypatch.setenv("ZOE_STATE_DIR", str(tmp_path))
+    totals = read_partition_ledger_totals(ledger_db)
+    assert totals["total_runs"] == 2
+    assert totals["prime_crux_cache_hits"] == 1
+    assert totals["latest_receipt_sha384"]
+
+

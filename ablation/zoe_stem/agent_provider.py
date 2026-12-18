@@ -1064,6 +1064,7 @@ if "AgentProvider" in globals() and not getattr(AgentProvider, "_v31_whitebox_wi
                     if isinstance(body, dict) and not body.get("stream", False):
                         body.setdefault("logprobs", True)
                         body.setdefault("top_logprobs", 16)
+                        body.setdefault("max_tokens", 256)
                         body.setdefault("chat_template_kwargs", {"enable_thinking": False})
                         encoded = _v31_json.dumps(body).encode("utf-8")
                         req.data = encoded

@@ -59,10 +59,18 @@ All benchmark artifacts are committed under [`evidence/partition-benchmark/`](..
 
 ```bash
 python3 tools/run_partition_benchmark.py --verify
+python3 tools/run_partition_benchmark.py --verify --inverse-spine --out-dir ../Zoe/evidence/qwen4-partition-benchmark
 python3 -m pytest tests/test_whitebox_control_gate_v31.py tests/test_zoe_default_and_partition_wrapper.py -q
 ```
 
 Standalone white-box top-`K=16` control gate kernel: `ablation/zoe_stem/whitebox_control.py` (wired into `agent_provider.py`, `partition_wrapper.py`, and `__init__.py`), with live `:8088` SHA-384 receipt sealed at [`evidence/whitebox-control-gate-v31/verification_receipt_v31.json`](../../evidence/whitebox-control-gate-v31/verification_receipt_v31.json).
+
+### Live Runtime Telemetry & Cross-ISA Structural Caching
+
+`PartitionedAgentWrapper` (`ablation/zoe_stem/partition_wrapper.py`) records every live call with post-compression savings and 6-engine inverse-spine telemetry (`mcc_v2`, `collapsed_primes`, `irreducible_cruxes`, `semiring_log_depth`, `yao_lb_bits`, `active_engines`, `prime_crux_cache_hit`, and canonical `receipt_sha384`) into:
+- `~/.zoe/ablation_partition_ledger.db` (`partition_events` table + `partition_runs` compatibility view)
+- `~/.zoe/ablation_inverse_spine_ledger.jsonl` (SHA-384-signed append-only JSONL receipts)
+- `~/.zoe/verified_prime_crux_cache.sqlite3` (`RuntimePrimeCruxCache`, delivering `$0.00` `0`-token hits across functions and ISAs that share identical Zuse prime + Leighton semiring + sink signatures).
 
 ## CLI, Python API, and GEM Workbench Usage
 

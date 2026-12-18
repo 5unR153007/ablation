@@ -193,7 +193,7 @@ def _merkle_sha384(hex_leaves: list[str]) -> str:
     return layer[0].hex()
 
 
-def execute_benchmark(out_dir: Path) -> dict[str, Any]:
+def execute_benchmark(out_dir: Path, *, inverse_spine: bool = False) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     corpus = build_benchmark_corpus()
 
@@ -217,14 +217,16 @@ def execute_benchmark(out_dir: Path) -> dict[str, Any]:
         cfg = PartitionConfig(
             escalate_to="agy",
             probe_local=False,
+            inverse_spine_precompress=inverse_spine,
             cache_path=tmp / "slice_cache.json",
             ledger_path=str(tmp / "partition_ledger.sqlite3"),
+            prime_crux_cache_path=tmp / "prime_crux_cache.sqlite3",
         )
         wrapper = PartitionedAgentWrapper(cfg, remote_Transport=_deterministic_paid_stub)
 
         for item in corpus:
-            _res, dec = wrapper.run(item["prompt"], context=item["context"])
-            row = {
+            res, dec = wrapper.run(item["prompt"], context=item["context"])
+            row: dict[str, Any] = {
                 "task_id": item["task_id"],
                 "category": item["category"],
                 "action": dec.action,
@@ -240,11 +242,21 @@ def execute_benchmark(out_dir: Path) -> dict[str, Any]:
                 "tokens_saved": dec.tokens_saved,
                 "savings_ratio": round(dec.savings_ratio, 4),
             }
+            if inverse_spine:
+                sp = dict((getattr(res, "stem_decision", None) or {}).get("inverse_spine_v1") or {})
+                row["zuse_mcc_v2"] = int(sp.get("mcc_v2", 0))
+                row["piwowarski_violations"] = int(sp.get("piwowarski_unstructured_violations", 0))
+                row["structured_collapsed_primes"] = int(sp.get("structured_collapsed_primes", 0))
+                row["semiring_fold_depth"] = int((sp.get("semiring_fold") or {}).get("log_depth", 0))
+                row["yao_cut_lower_bound_bits"] = int(sp.get("yao_cut_lower_bound_bits", 0))
             rows.append(row)
             canonical = json.dumps(row, sort_keys=True, separators=(",", ":")).encode("utf-8")
             leaf_hashes.append(hashlib.sha384(canonical).hexdigest())
 
-    csv_path = out_dir / "partition_corpus_results.csv"
+    csv_name = "inverse_spine_v1_results.csv" if inverse_spine else "partition_corpus_results.csv"
+    sum_name = "inverse_spine_v1_summary.json" if inverse_spine else "partition_corpus_summary.json"
+    man_name = "VERIFICATION_MANIFEST_inverse_spine_v1.json" if inverse_spine else "VERIFICATION_MANIFEST.json"
+    csv_path = out_dir / csv_name
     fieldnames = list(rows[0].keys())
     with open(csv_path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -266,8 +278,8 @@ def execute_benchmark(out_dir: Path) -> dict[str, Any]:
 
     merkle_root = _merkle_sha384(leaf_hashes)
 
-    summary = {
-        "contract": BENCHMARK_CONTRACT,
+    summary: dict[str, Any] = {
+        "contract": "nuclide-zoe-inverse-spine-partition-benchmark/v1" if inverse_spine else BENCHMARK_CONTRACT,
         "corpus_size": len(rows),
         "breakdown": {
             "local_zero_cost_commits": local_commits,
@@ -292,36 +304,54 @@ def execute_benchmark(out_dir: Path) -> dict[str, Any]:
         },
         "merkle_sha384_root": merkle_root,
     }
+    if inverse_spine:
+        baseline_v1_paid = 1217
+        delta_vs_v1 = baseline_v1_paid - total_paid_slice
+        summary["inverse_spine_v1_telemetry"] = {
+            "v1_paid_tokens_baseline": baseline_v1_paid,
+            "inverse_spine_paid_tokens": total_paid_slice,
+            "additional_tokens_saved_vs_v1": delta_vs_v1,
+            "additional_reduction_percent_vs_v1": round(100.0 * delta_vs_v1 / baseline_v1_paid, 2),
+            "total_structured_collapsed_primes": sum(int(r.get("structured_collapsed_primes", 0)) for r in rows),
+            "total_piwowarski_violations": sum(int(r.get("piwowarski_violations", 0)) for r in rows),
+            "max_semiring_fold_depth": max((int(r.get("semiring_fold_depth", 0)) for r in rows), default=0),
+            "sum_yao_cut_lower_bound_bits": sum(int(r.get("yao_cut_lower_bound_bits", 0)) for r in rows),
+        }
 
-    summary_path = out_dir / "partition_corpus_summary.json"
+    summary_path = out_dir / sum_name
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     csv_sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     sum_sha256 = hashlib.sha256(summary_path.read_bytes()).hexdigest()
 
     manifest = {
-        "contract": BENCHMARK_CONTRACT,
+        "contract": summary["contract"],
         "merkle_sha384_root": merkle_root,
-        "reproduce_command": "python3 tools/run_partition_benchmark.py --verify",
+        "reproduce_command": (
+            "python3 tools/run_partition_benchmark.py --inverse-spine"
+            if inverse_spine
+            else "python3 tools/run_partition_benchmark.py --verify"
+        ),
         "artifacts": [
             {
-                "file": "partition_corpus_results.csv",
+                "file": csv_name,
                 "sha256": csv_sha256,
                 "rows": len(rows),
             },
             {
-                "file": "partition_corpus_summary.json",
+                "file": sum_name,
                 "sha256": sum_sha256,
             },
         ],
     }
-    manifest_path = out_dir / "VERIFICATION_MANIFEST.json"
+    manifest_path = out_dir / man_name
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
-def verify_existing(out_dir: Path) -> int:
-    manifest_path = out_dir / "VERIFICATION_MANIFEST.json"
+def verify_existing(out_dir: Path, *, inverse_spine: bool = False) -> int:
+    man_name = "VERIFICATION_MANIFEST_inverse_spine_v1.json" if inverse_spine else "VERIFICATION_MANIFEST.json"
+    manifest_path = out_dir / man_name
     if not manifest_path.is_file():
         print(f"[FAIL] Missing {manifest_path}", file=sys.stderr)
         return 1
@@ -337,15 +367,16 @@ def verify_existing(out_dir: Path) -> int:
             return 1
 
     with tempfile.TemporaryDirectory(prefix="verify_bench_") as td:
-        fresh = execute_benchmark(Path(td))
+        fresh = execute_benchmark(Path(td), inverse_spine=inverse_spine)
         if fresh["merkle_sha384_root"] != existing_manifest["merkle_sha384_root"]:
             print(
                 f"[FAIL] Merkle SHA-384 drift: {fresh['merkle_sha384_root']} != {existing_manifest['merkle_sha384_root']}",
                 file=sys.stderr,
             )
             return 1
+    tag = "Inverse-Spine " if inverse_spine else ""
     print(
-        f"[VERIFY PASS] 30-task Equation Partition Benchmark deterministic & intact "
+        f"[VERIFY PASS] 30-task {tag}Equation Partition Benchmark deterministic & intact "
         f"(Merkle SHA-384={existing_manifest['merkle_sha384_root'][:24]}..., "
         f"Savings={fresh['tokens']['overall_token_savings_percent']}%)."
     )
@@ -361,12 +392,13 @@ def main() -> int:
         help="Output directory for CSV, JSON summary, and SHA-384 verification manifest",
     )
     ap.add_argument("--verify", action="store_true", help="Verify committed evidence hashes & deterministic Merkle root")
+    ap.add_argument("--inverse-spine", action="store_true", help="Run Phase 1 Zuse+Leighton+Yao inverse-spine pre-compression benchmark")
     args = ap.parse_args()
 
     if args.verify:
-        return verify_existing(args.out_dir)
+        return verify_existing(args.out_dir, inverse_spine=args.inverse_spine)
 
-    summary = execute_benchmark(args.out_dir)
+    summary = execute_benchmark(args.out_dir, inverse_spine=args.inverse_spine)
     print(json.dumps(summary, indent=2))
     return 0
 
