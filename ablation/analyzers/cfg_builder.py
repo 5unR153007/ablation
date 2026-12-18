@@ -87,21 +87,34 @@ class CFG:
         return self.func_va
 
     def dominator_tree(self) -> Dict[int, int]:
-        """Simple dominators via Cooper et al. postorder (used for loop detection)."""
-        # Topological sort via BFS from entry
-        order: List[int] = []
-        visited: Set[int] = set()
-        q: deque = deque([self.func_va])
-        while q:
-            va = q.popleft()
-            if va in visited or va not in self.blocks:
-                continue
-            visited.add(va)
-            order.append(va)
-            for succ in self.blocks[va].succs:
-                q.append(succ)
+        """Exact immediate dominators via Cooper-Harvey-Kennedy over Nielson (1999) Table C.1 rPostorder."""
+        if self.func_va not in self.blocks:
+            return {}
+        # Iterative DFSF postorder -> reverse postorder (topologically sorts all non-back edges)
+        visited: Set[int] = {self.func_va}
+        postorder: List[int] = []
+        dfs_stack: List[Tuple[int, int]] = [(self.func_va, 0)]
+        while dfs_stack:
+            va, idx = dfs_stack[-1]
+            succs = self.blocks[va].succs
+            if idx < len(succs):
+                dfs_stack[-1] = (va, idx + 1)
+                s = succs[idx]
+                if s in self.blocks and s not in visited:
+                    visited.add(s)
+                    dfs_stack.append((s, 0))
+            else:
+                dfs_stack.pop()
+                postorder.append(va)
 
-        # Simple immediate dominator (single-pass approximation)
+        order: List[int] = list(reversed(postorder))
+        rank: Dict[int, int] = {va: idx for idx, va in enumerate(order)}
+        preds_map: Dict[int, List[int]] = {va: [] for va in order}
+        for u in order:
+            for v in self.blocks[u].succs:
+                if v in preds_map:
+                    preds_map[v].append(u)
+
         doms: Dict[int, Optional[int]] = {va: None for va in order}
         doms[self.func_va] = self.func_va
         changed = True
@@ -110,11 +123,10 @@ class CFG:
             for va in order:
                 if va == self.func_va:
                     continue
-                preds = [b.start for b in self.blocks.values() if va in b.succs]
+                preds = preds_map[va]
                 if not preds:
                     continue
-                # new_idom = first pred with idom set
-                new_idom = None
+                new_idom: Optional[int] = None
                 for p in preds:
                     if doms.get(p) is not None:
                         new_idom = p
@@ -124,16 +136,20 @@ class CFG:
                 for p in preds:
                     if p == new_idom or doms.get(p) is None:
                         continue
-                    # Intersect: walk up dominator tree
-                    b1, b2 = order.index(new_idom), order.index(p)
-                    while b1 != b2:
-                        while b1 > b2:
-                            new_idom = doms[new_idom]
-                            b1 = order.index(new_idom)
-                        while b2 > b1:
-                            p = doms[p]
-                            b2 = order.index(p)
-                    new_idom = order[b1]
+                    # O(1) rank lookup intersect walk up dominator tree
+                    f1, f2 = new_idom, p
+                    while f1 != f2:
+                        while rank[f1] > rank[f2]:
+                            nxt1 = doms[f1]
+                            if nxt1 is None:
+                                break
+                            f1 = nxt1
+                        while rank[f2] > rank[f1]:
+                            nxt2 = doms[f2]
+                            if nxt2 is None:
+                                break
+                            f2 = nxt2
+                    new_idom = f1
                 if doms.get(va) != new_idom:
                     doms[va] = new_idom
                     changed = True

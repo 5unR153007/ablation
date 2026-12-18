@@ -354,6 +354,7 @@ class PartitionLedger:
                     "zuse_complexity_v1",
                     "crc_prob_method_v1",
                     "crc_membrane_otis_v1",
+                    "nielson_analysis_v1",
                 )
                 if sp.get(k)
             )
@@ -1625,6 +1626,24 @@ def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[s
                     )
         except Exception:
             crc_mo_cfg = {}
+        nielson_cfg: Dict[str, Any] = {}
+        try:
+            n_path = Path("/home/cowboy/research/Zoe/desktop/zoe_nielson_analysis_v1.py")
+            if n_path.is_file():
+                import sys as _n_sys
+                if "zoe_nielson_analysis_v1" not in _n_sys.modules:
+                    n_spec = _inv_importlib_util.spec_from_file_location("zoe_nielson_analysis_v1", n_path)
+                    if n_spec and n_spec.loader:
+                        n_mod = _inv_importlib_util.module_from_spec(n_spec)
+                        _n_sys.modules["zoe_nielson_analysis_v1"] = n_mod
+                        n_spec.loader.exec_module(n_mod)
+                n_mod = _n_sys.modules.get("zoe_nielson_analysis_v1")
+                if n_mod is not None:
+                    nielson_cfg = n_mod.analyze_cfg_nielson_v1(
+                        nodes_seen, clean_edges, entry, exit_node
+                    )
+        except Exception:
+            nielson_cfg = {}
     else:
         hromkovic_cut = {}
         cosnard_cfg = {}
@@ -1632,6 +1651,7 @@ def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[s
         zuse_cfg = {}
         crc_prob_cfg = {}
         crc_mo_cfg = {}
+        nielson_cfg = {}
 
     # Leighton Sec. 1.3.2 & 2.6: log-depth semiring fold over straight-line instructions/blocks
     raw_affine = ctx.get("affine_steps")
@@ -1661,6 +1681,7 @@ def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[s
             zuse_cfg,
             crc_prob_cfg,
             crc_mo_cfg,
+            nielson_cfg,
         )
         if eng
     )
@@ -1684,6 +1705,7 @@ def preprocess_cfg_inverse_spine(context: Optional[Mapping[str, Any]]) -> Dict[s
         "zuse_complexity_v1": zuse_cfg,
         "crc_prob_method_v1": crc_prob_cfg,
         "crc_membrane_otis_v1": crc_mo_cfg,
+        "nielson_analysis_v1": nielson_cfg,
         "semiring_fold": {
             "folded_steps": len(affine_steps),
             "A_hex": hex(a_tot),

@@ -149,16 +149,26 @@ class CFGMinCutDominatorEngine:
             succs.setdefault(u, []).append(v)
             preds.setdefault(v, []).append(u)
 
-        reachable: Set[str] = set()
-        queue: deque[str] = deque([entry_node])
-        while queue:
-            cur = queue.popleft()
-            if cur in reachable:
-                continue
-            reachable.add(cur)
-            for nxt in succs.get(cur, ()):
-                if nxt not in reachable:
-                    queue.append(nxt)
+        # Nielson (1999) Table C.1 DFSF rPostorder traversal over reachable subgraph
+        # guarantees <= d(G) + 2 passes (1 pass on DAGs) instead of lexicographic order.
+        visited: Set[str] = set()
+        postorder: List[str] = []
+        dfs_stack: List[Tuple[str, int]] = [(entry_node, 0)]
+        visited.add(entry_node)
+        while dfs_stack:
+            cur, idx = dfs_stack[-1]
+            nxt_list = succs.get(cur, ())
+            if idx < len(nxt_list):
+                dfs_stack[-1] = (cur, idx + 1)
+                nxt = nxt_list[idx]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    dfs_stack.append((nxt, 0))
+            else:
+                dfs_stack.pop()
+                postorder.append(cur)
+        rpo_order = list(reversed(postorder))
+        reachable = set(rpo_order)
 
         dom: Dict[str, Set[str]] = {
             n: ({entry_node} if n == entry_node else set(reachable))
@@ -167,7 +177,7 @@ class CFGMinCutDominatorEngine:
         changed = True
         while changed:
             changed = False
-            for n in sorted(reachable):
+            for n in rpo_order:
                 if n == entry_node:
                     continue
                 p_list = [p for p in preds.get(n, ()) if p in reachable]

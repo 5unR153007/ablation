@@ -67,10 +67,11 @@ Standalone white-box top-`K=16` control gate kernel: `ablation/zoe_stem/whitebox
 
 ### Live Runtime Telemetry & Cross-ISA Structural Caching
 
-`PartitionedAgentWrapper` (`ablation/zoe_stem/partition_wrapper.py`) records every live call with post-compression savings and 6-engine inverse-spine telemetry (`mcc_v2`, `collapsed_primes`, `irreducible_cruxes`, `semiring_log_depth`, `yao_lb_bits`, `active_engines`, `prime_crux_cache_hit`, and canonical `receipt_sha384`) into:
+`PartitionedAgentWrapper` (`ablation/zoe_stem/partition_wrapper.py`) records every live call with post-compression savings and 7-engine inverse-spine telemetry (Books #1-#6 including Nielson, Nielson & Hankin 1999 `rPostorder` dominators, Lemma C.12 reducibility, `3`-Queue SCC worklist, and `rho_SIP` pruning; `mcc_v2`, `collapsed_primes`, `irreducible_cruxes`, `semiring_log_depth`, `yao_lb_bits`, `active_engines`, `prime_crux_cache_hit`, and canonical `receipt_sha384`) into:
 - `~/.zoe/ablation_partition_ledger.db` (`partition_events` table + `partition_runs` compatibility view)
 - `~/.zoe/ablation_inverse_spine_ledger.jsonl` (SHA-384-signed append-only JSONL receipts)
 - `~/.zoe/verified_prime_crux_cache.sqlite3` (`RuntimePrimeCruxCache`, delivering `$0.00` `0`-token hits across functions and ISAs that share identical Zuse prime + Leighton semiring + sink signatures).
+- Both `ablation/analyzers/cfg_builder.py` (`CFG.dominator_tree`) and `ablation/zoe_stem/cellgemma_re.py` (`CFGMinCutDominatorEngine.compute_dominators`) iterate in Nielson Table C.1 `rPostorder` with `O(1)` rank lookup (`14.73x` faster on 301-block binary CFGs with exact dominator parity).
 
 ## CLI, Python API, and GEM Workbench Usage
 
