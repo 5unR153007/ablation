@@ -365,6 +365,18 @@ def cmd_lha(args):
     return main_lha(args.arguments)
 
 
+def cmd_pkg(args):
+    from ablation.parsers.pkg_archives import main_pkg
+
+    return main_pkg(args.arguments)
+
+
+def cmd_sfx(args):
+    from ablation.parsers.sfx_containers import main_sfx
+
+    return main_sfx(args.arguments)
+
+
 def cmd_window(args):
     """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
@@ -2952,8 +2964,8 @@ def main():
     register_flexos_subparser(sub)
 
     # powerfw
-    p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, CHRP bootfile, OpenPOWER STB, pSeries PPS Microcode, PReP .6xe, and mcode_ecc.outf analysis')
-    p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, ui3-tarballs, chrp-info, stb-info, pseries-info, mcode-info, or inventory arguments')
+    p_powerfw = sub.add_parser('powerfw', help='IBM POWER UI3/LID, CHRP bootfile, OpenPOWER STB, pSeries PPS/PReP, mcode_ecc.outf, and IBM storage firmware analysis')
+    p_powerfw.add_argument('arguments', nargs=argparse.REMAINDER, help='ui3-info, ui3-verify, ui3-extract, ui3-tarballs, chrp-info, stb-info, pseries-info, prep-scan, storage-info, mcode-info, or inventory arguments')
     p_powerfw.set_defaults(func=cmd_powerfw)
 
     # tandem
@@ -2962,13 +2974,13 @@ def main():
     p_tandem.set_defaults(func=cmd_tandem)
 
     # rom
-    p_rom = sub.add_parser('rom', help='PCI/PnP Option ROM (0x55AA/PCIR/$PnP), real-mode x86-16 reset-vector ROM, and 16-bit DOS MZ analysis')
-    p_rom.add_argument('arguments', nargs=argparse.REMAINDER, help='option-info, x86-info, mz-info, disasm, or inventory arguments')
+    p_rom = sub.add_parser('rom', help='PCI/PnP Option ROM (0x55AA/PCIR/$PnP), real-mode x86-16 reset-vector ROM, DOS MZ, and DOS/OS2 .SYS analysis')
+    p_rom.add_argument('arguments', nargs=argparse.REMAINDER, help='option-info, x86-info, mz-info, sys-info, disasm, or inventory arguments')
     p_rom.set_defaults(func=cmd_rom)
 
     # aix
-    p_aix = sub.add_parser('aix', help='Structural AIX BFF (dumprestor.h 60011/60012), <bigaf> archive, and XCOFF32/XCOFF64 analysis')
-    p_aix.add_argument('arguments', nargs=argparse.REMAINDER, help='bff-info, bff-extract, bff-inventory, bigaf-info, bigaf-extract, or xcoff-info arguments')
+    p_aix = sub.add_parser('aix', help='Structural AIX BFF (dumprestor.h 60011/60012), <bigaf>/<aiaff> archive, and XCOFF32/XCOFF64 analysis')
+    p_aix.add_argument('arguments', nargs=argparse.REMAINDER, help='bff-info, bff-extract, bff-inventory, bigaf-info, bigaf-extract, aiaff-info, aiaff-extract, or xcoff-info arguments')
     p_aix.set_defaults(func=cmd_aix)
 
     # xar
@@ -2987,8 +2999,8 @@ def main():
     p_timi.set_defaults(func=cmd_ibm_timi)
 
     # os2
-    p_os2 = sub.add_parser('os2', help='IBM OS/2 1.x NE, OS/2 2.x LX/LE, and SaveDskF (.dsk) analysis')
-    p_os2.add_argument('arguments', nargs=argparse.REMAINDER, help='ne-info, lx-info, dsk-info, dsk-extract, dsk-binaries, or scan-dir arguments')
+    p_os2 = sub.add_parser('os2', help='IBM OS/2 1.x NE, OS/2 2.x LX/LE, Intel/OS2 OMF .LIB/.OBJ, and SaveDskF (.dsk) analysis')
+    p_os2.add_argument('arguments', nargs=argparse.REMAINDER, help='ne-info, lx-info, omf-info, dsk-info, dsk-extract, dsk-binaries, or scan-dir arguments')
     p_os2.set_defaults(func=cmd_os2)
 
     # uefi
@@ -3002,14 +3014,24 @@ def main():
     p_fat.set_defaults(func=cmd_fat)
 
     # cab
-    p_cab = sub.add_parser('cab', help='Microsoft Cabinet (MSCF) NONE/MSZIP archive analysis and safe extraction')
+    p_cab = sub.add_parser('cab', help='Microsoft Cabinet (MSCF) NONE/MSZIP/LZX archive analysis and safe extraction')
     p_cab.add_argument('arguments', nargs=argparse.REMAINDER, help='info or extract arguments')
     p_cab.set_defaults(func=cmd_cab)
 
     # lha
-    p_lha = sub.add_parser('lha', help='LHA/LZH (-lh0-/-lh5-) archive and SFX analyzer, CRC-16 verifier, and extractor')
+    p_lha = sub.add_parser('lha', help='LHA/LZH (-lh0-/-lh5-/-lh6-/-lh7-) archive and SFX analyzer, CRC-16 verifier, and extractor')
     p_lha.add_argument('arguments', nargs=argparse.REMAINDER, help='info, verify, or extract arguments')
     p_lha.set_defaults(func=cmd_lha)
+
+    # pkg
+    p_pkg = sub.add_parser('pkg', help='Pure-stdlib RPM, DEB, Zstandard (.zst), HP-UX shar, and safe sparse-tar bomb-guard analyzer')
+    p_pkg.add_argument('arguments', nargs=argparse.REMAINDER, help='rpm-info, rpm-extract, deb-info, deb-extract, shar-info, or tar-audit arguments')
+    p_pkg.set_defaults(func=cmd_pkg)
+
+    # sfx
+    p_sfx = sub.add_parser('sfx', help='Unified SFX payload carver, InstallShield ISc(, IBM ZZ0100, and OS/2 PACK/PACK2 analyzer')
+    p_sfx.add_argument('arguments', nargs=argparse.REMAINDER, help='carve, iscab-info, zz-info, or pack2-info arguments')
+    p_sfx.set_defaults(func=cmd_sfx)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

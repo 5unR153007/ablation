@@ -292,6 +292,13 @@ def _is_dos_mz_header(data: bytes) -> bool:
     return is_dos_mz_exe(data)
 
 
+def _is_dos_sys_header(data: bytes) -> bool:
+    if len(data) < 22 or data[:2] == b'MZ' or data[:4] == b'\x7fELF':
+        return False
+    from ablation.rom.dos_sys import is_dos_sys
+    return is_dos_sys(data)
+
+
 def _is_sunos_aout_header(data: bytes) -> bool:
     return len(data) >= 32 and struct.unpack_from('>I', data, 0)[0] == 0x01030107
 
@@ -365,7 +372,7 @@ def _elf_arch(data: bytes) -> str:
         return 'x86_64'
     if data[:2] == b'\x01\xdf':   # XCOFF32
         return 'ppc32'
-    if data[:2] == b'\x01\xf7':   # XCOFF64
+    if data[:2] in (b'\x01\xf7', b'\x01\xef'):   # XCOFF64 (0x01F7 + legacy AIX 4.3/5.1 0x01EF)
         return 'ppc64'
     if _is_i386_coff_header(data):
         return 'x86_32'
@@ -373,6 +380,20 @@ def _elf_arch(data: bytes) -> str:
         return 'x86_16'
     if _is_x86_rom_header(data):
         return 'x86_16'
+    if _is_dos_sys_header(data):
+        return 'x86_16'
+    if len(data) >= 0x40 and data[:2] == b'MZ':
+        e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
+        if 0x40 <= e_lfanew <= len(data) - 6 and data[e_lfanew:e_lfanew + 4] == b'PE\x00\x00':
+            pe_mach = struct.unpack_from('<H', data, e_lfanew + 4)[0]
+            if pe_mach in (0x01C0, 0x01C2, 0x01C4):
+                return 'arm32'
+            if pe_mach == 0xAA64:
+                return 'arm64'
+            if pe_mach == 0x014C:
+                return 'x86_32'
+            if pe_mach == 0x8664:
+                return 'x86_64'
     if data[:4] != b'\x7fELF':
         if _is_tandem_code100_header(data):
             return 'tns16'
@@ -386,6 +407,10 @@ def _elf_arch(data: bytes) -> str:
         return 'sparc'
     if e_machine == 43:    # EM_SPARCV9
         return 'sparc64'
+    if e_machine == 15:    # EM_PARISC
+        return 'pa-risc'
+    if e_machine == 22:    # EM_S390
+        return 's390'
     if e_machine == 183:   # EM_AARCH64
         return 'arm64'
     if e_machine == 40:    # EM_ARM
@@ -648,7 +673,7 @@ class WindowAnalyzer:
         self._vms_calls: Dict[int, Tuple[int, str]] = {}
         self._alpha_got_calls: Dict[int, Tuple[int, str]] = {}
         self._func_starts = set()
-        if self.arch == 'pa-risc' and data:
+        if self.arch == 'pa-risc' and data and data[:4] != b'\x7fELF':
             self._load_som()
         elif data and _is_openvms_header(data) is not None:
             self._load_openvms_image()
@@ -676,6 +701,8 @@ class WindowAnalyzer:
             self._load_flexos_286()
         elif self.arch == 'x86_16' and data and _is_x86_rom_header(data):
             self._load_x86_rom()
+        elif self.arch == 'x86_16' and data and _is_dos_sys_header(data):
+            self._load_dos_sys()
         elif data and _is_chrp_boot_header(data):
             self._load_chrp_boot()
         elif self.arch in ('mips32', 'mips64') and data:
@@ -1144,6 +1171,28 @@ class WindowAnalyzer:
                 self.plt[sym.value] = sym.name
         self._func_starts = starts
 
+    def _load_dos_sys(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.rom.dos_sys import parse_dos_sys
+
+        img = parse_dos_sys(self.data, source=self.path or '<memory>')
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = [(0, 0, len(self.data))]
+        self._text_start = 18
+        self._text_end = len(self.data)
+        _extract_strings_into(self.data, 0, self.strings)
+        starts = set()
+        for idx, drv in enumerate(img.drivers):
+            tag = drv.device_name or f'drv{idx}'
+            if 0 < drv.strategy_offset < len(self.data):
+                starts.add(drv.strategy_offset)
+                self._sym_names[drv.strategy_offset] = f'{tag}_strategy'
+            if 0 < drv.interrupt_offset < len(self.data):
+                starts.add(drv.interrupt_offset)
+                self._sym_names[drv.interrupt_offset] = f'{tag}_interrupt'
+        self._func_starts = starts
+
     def _load_zos_s390(self) -> None:
         from ablation.analyzers.binary_context import _extract_strings_into
         from ablation.ibm_zos.functions import recover_functions
@@ -1253,7 +1302,7 @@ class WindowAnalyzer:
 
     def _load_lief(self) -> None:
         # XCOFF: use xcoff_parser directly (LIEF does not support XCOFF)
-        if self.data[:2] in (b'\x01\xdf', b'\x01\xf7'):
+        if self.data[:2] in (b'\x01\xdf', b'\x01\xf7', b'\x01\xef'):
             self._load_xcoff()
             return
 
@@ -1263,6 +1312,9 @@ class WindowAnalyzer:
         except Exception:
             return
         if not binary:
+            return
+        if isinstance(binary, lief.PE.Binary):
+            self._load_pe(binary)
             return
         if not isinstance(binary, lief.ELF.Binary):
             return
@@ -1325,14 +1377,24 @@ class WindowAnalyzer:
                     sec.vaddr = va
                     va += sec.size
 
-            max_va = max(s.vaddr + s.size for s in xb.sections if s.size > 0)
-            if max_va > 0:
+            max_va = max((s.vaddr + s.size for s in xb.sections if s.size > 0), default=0)
+            if 0 < max_va <= 64 * 1024 * 1024:
                 image = bytearray(max_va)
                 for sec in xb.sections:
                     if sec.data and sec.size > 0:
                         image[sec.vaddr: sec.vaddr + len(sec.data)] = sec.data
                 self.data = bytes(image)
                 self.base_va = 0
+                self._sections = [(s.vaddr, s.vaddr, s.size) for s in xb.sections if s.size > 0]
+            else:
+                # High-VA XCOFF64 (e.g. 0x100000000): map directly to file offsets
+                self._sections = [
+                    (s.vaddr, s.offset, s.size)
+                    for s in xb.sections
+                    if s.size > 0 and s.offset > 0
+                ]
+                self.base_va = xb.text.vaddr if xb.text else 0
+                self._is_pie = False
 
         tsec = xb.text
         if tsec:
@@ -1364,9 +1426,106 @@ class WindowAnalyzer:
                     self.strings[dsec.vaddr + start] = s
                 start = end + 1
 
+    def _load_pe(self, binary) -> None:
+        """Populate WindowAnalyzer sections, IAT/thunks, exports, and strings from a PE binary."""
+        from ablation.analyzers.binary_context import _extract_strings_into
+
+        base = int(binary.optional_header.imagebase)
+        self.base_va = base
+        self._is_pie = False
+        self._sections = [
+            (base + int(s.virtual_address), int(s.offset), int(s.size))
+            for s in binary.sections
+            if int(s.size) > 0
+        ]
+        for sec in binary.sections:
+            if sec.characteristics & 0x20000000:
+                self._text_start = base + int(sec.virtual_address)
+                self._text_end = self._text_start + int(sec.size)
+                break
+        try:
+            for imp in binary.imports:
+                dll = getattr(imp, "name", "") or "dll"
+                for entry in imp.entries:
+                    if not entry.iat_address:
+                        continue
+                    nm = entry.name or (f"{dll}!ord_{entry.ordinal}" if getattr(entry, "is_ordinal", False) else "")
+                    if nm:
+                        self.plt[base + entry.iat_address] = nm
+        except Exception:
+            pass
+        try:
+            exp = binary.get_export()
+            if exp is not None:
+                for entry in exp.entries:
+                    if entry.name and entry.address:
+                        va = base + entry.address
+                        self._sym_names[va] = entry.name
+                        self._func_starts.add(va)
+        except Exception:
+            pass
+        for sec_name in (".rdata", ".data"):
+            try:
+                sec = binary.get_section(sec_name)
+                if sec:
+                    _extract_strings_into(bytes(sec.content), base + int(sec.virtual_address), self.strings)
+            except Exception:
+                pass
+
+    def _build_plt_parisc(self, binary) -> None:
+        with _quiet_lief_scope():
+            try:
+                for rel in binary.pltgot_relocations:
+                    if rel.has_symbol and rel.symbol.name:
+                        self.plt[int(rel.address)] = rel.symbol.name.split('@')[0]
+            except Exception:
+                pass
+            try:
+                for sym in binary.symbols:
+                    if sym.name and sym.value and str(getattr(sym, 'type', '')).endswith('FUNC'):
+                        self._sym_names[int(sym.value)] = sym.name.split('@')[0]
+                        self._func_starts.add(int(sym.value))
+            except Exception:
+                pass
+
+    def _build_plt_s390(self, binary) -> None:
+        got_to_sym: Dict[int, str] = {}
+        with _quiet_lief_scope():
+            try:
+                for rel in binary.pltgot_relocations:
+                    if rel.has_symbol and rel.symbol.name:
+                        got_to_sym[int(rel.address)] = rel.symbol.name.split('@')[0]
+            except Exception:
+                pass
+        plt_sec = binary.get_section(".plt")
+        if plt_sec is not None and got_to_sym:
+            pdata = bytes(plt_sec.content)
+            pva = int(plt_sec.virtual_address)
+            for off in range(32, len(pdata) - 5, 2):
+                if pdata[off] == 0xC0 and pdata[off + 1] == 0x10:
+                    disp = struct.unpack_from(">i", pdata, off + 2)[0]
+                    stub_va = pva + off
+                    got_va = stub_va + disp * 2
+                    if got_va in got_to_sym:
+                        self.plt[stub_va] = got_to_sym[got_va]
+        with _quiet_lief_scope():
+            try:
+                for sym in binary.symbols:
+                    if sym.name and sym.value and str(getattr(sym, 'type', '')).endswith('FUNC'):
+                        self._sym_names[int(sym.value)] = sym.name.split('@')[0]
+                        self._func_starts.add(int(sym.value))
+            except Exception:
+                pass
+
     def _build_plt(self, binary) -> None:
         if self.arch in ('sparc', 'sparc64'):
             self._build_plt_sparc(binary)
+            return
+        if self.arch == 'pa-risc':
+            self._build_plt_parisc(binary)
+            return
+        if self.arch == 's390':
+            self._build_plt_s390(binary)
             return
         if self.arch == 'arm32':
             self._build_plt_arm32(binary)
@@ -1764,7 +1923,11 @@ class WindowAnalyzer:
     def _cs(self):
         if self._md is None:
             if self.arch == 'pa-risc':
-                self._md = _PaRiscDisassembler(self._som.decoder)
+                if self._som is not None:
+                    self._md = _PaRiscDisassembler(self._som.decoder)
+                else:
+                    from ablation.hpux.pa_risc import PaRiscDecoder
+                    self._md = _PaRiscDisassembler(PaRiscDecoder())
             elif self.arch == 'alpha' and self._vms is not None:
                 from ablation.alpha.decoder import AlphaDecoder
 

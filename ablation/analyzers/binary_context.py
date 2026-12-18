@@ -140,6 +140,12 @@ def _detect_arch(binary) -> str:
         if 'SPARC' in m:
             cls = str(binary.header.identity_class)
             return 'sparc64' if '64' in cls else 'sparc'
+        if 'PARISC' in m or 'HPPA' in m:
+            cls = str(binary.header.identity_class)
+            return 'parisc64' if '64' in cls else 'parisc'
+        if 'S390' in m or 'SYSZ' in m:
+            cls = str(binary.header.identity_class)
+            return 's390x' if '64' in cls else 's390'
         # EM_386 (i386/x86 32-bit): lief reports '386' or 'I386'
         if '386' in m or 'I386' in m:
             return 'x86_32'
@@ -735,20 +741,15 @@ class BinaryContext:
             from ablation.rom.x86_rom import is_x86_reset_vector_rom
             if is_option_rom(data) or is_x86_reset_vector_rom(data):
                 return cls._build_x86_rom(data, path, sha)
+            from ablation.rom.dos_sys import is_dos_sys
+            if is_dos_sys(data):
+                return cls._build_dos_sys(data, path, sha)
 
         if not _LIEF_OK:
             return ctx
 
         try:
-            e_mach = (
-                int.from_bytes(data[18:20], 'big' if data[5] == 2 else 'little')
-                if len(data) > 20 and data[:4] == b'\x7fELF'
-                else None
-            )
-            if e_mach in (3, 8):
-                with _quiet_lief_scope():
-                    binary = lief.parse(data)
-            else:
+            with _quiet_lief_scope():
                 binary = lief.parse(data)
         except Exception:
             return ctx
@@ -756,7 +757,7 @@ class BinaryContext:
             return cls._build_pe(data, path, sha, binary)
         if not isinstance(binary, lief.ELF.Binary):
             # Attempt XCOFF / m88k / Tandem Code 100 TNS detection before giving up
-            if data[:2] in (b'\x01\xdf', b'\x01\xf7'):
+            if data[:2] in (b'\x01\xdf', b'\x01\xf7', b'\x01\xef'):
                 return cls._build_xcoff(data, path, sha)
             if data[:2] == b'\x01\x6d':
                 return cls._build_m88k(data, path, sha)
@@ -813,6 +814,16 @@ class BinaryContext:
         # SPARC / SPARC64: .rela.plt JMP_SLOT entries directly target PLT stub VAs
         if self.arch in ('sparc', 'sparc64'):
             self._extract_plt_sparc(binary)
+            return
+
+        # PA-RISC ELF32/64 (HP-UX): .rela.plt entries map PLT descriptors -> symbols
+        if self.arch in ('parisc', 'parisc64'):
+            self._extract_plt_parisc(binary)
+            return
+
+        # IBM z/Architecture Linux ELF (s390/s390x): .rela.plt + .plt LARL stubs
+        if self.arch in ('s390', 's390x'):
+            self._extract_plt_s390(binary)
             return
 
         # Build GOT -> symbol name from .rela.plt (x86_64 / arm64)
@@ -1690,6 +1701,14 @@ class BinaryContext:
             self._build_call_graph_sparc(data, binary)
             return
 
+        if self.arch in ('parisc', 'parisc64'):
+            self._build_call_graph_parisc(data, binary)
+            return
+
+        if self.arch in ('s390', 's390x'):
+            self._build_call_graph_s390(data, binary)
+            return
+
         if self.arch == 'arm32':
             if _NUMPY_OK:
                 self._build_call_graph_arm32(data, binary)
@@ -2330,7 +2349,10 @@ class BinaryContext:
             if _NUMPY_OK:
                 self._build_string_xref_index_arm64(data, binary)
             return
-        if self.arch in ('sparc', 'sparc64'):
+        if self.arch in ('sparc', 'sparc64', 'parisc', 'parisc64'):
+            return
+        if self.arch in ('s390', 's390x'):
+            self._build_string_xref_index_s390(data, binary)
             return
         if not _NUMPY_OK:
             return
@@ -3892,6 +3914,306 @@ class BinaryContext:
             edges.append((owner, target, label))
         self.call_edges = edges
 
+    # -- PA-RISC ELF32/64 (HP-UX) and Linux s390/s390x ELF support -----------
+
+    def _extract_plt_parisc(self, binary) -> None:
+        """Extract PLT function-descriptor symbols from PA-RISC ELF (.rela.plt)."""
+        try:
+            rela_plt = binary.get_section(".rela.plt")
+            if rela_plt is not None:
+                raw = bytes(rela_plt.content)
+                is_64 = (self.arch == 'parisc64')
+                step = 24 if is_64 else 12
+                for off in range(0, len(raw) - step + 1, step):
+                    if is_64:
+                        r_offset, r_info = struct.unpack_from(">QQ", raw, off)
+                        sym_idx = r_info >> 32
+                    else:
+                        r_offset, r_info = struct.unpack_from(">II", raw, off)
+                        sym_idx = r_info >> 8
+                    try:
+                        sym = binary.dynamic_symbols[sym_idx]
+                        if sym.name:
+                            self.plt[r_offset] = sym.name.split('@')[0]
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not self.plt:
+            try:
+                for rel in binary.pltgot_relocations:
+                    if rel.has_symbol and rel.symbol.name:
+                        self.plt[int(rel.address)] = rel.symbol.name.split('@')[0]
+            except Exception:
+                pass
+
+    def _build_call_graph_parisc(self, data: bytes, binary) -> None:
+        """PA-RISC ELF32/64 call graph via .opd, .PARISC.unwind, and BL/B,L scan."""
+        import bisect
+        from ablation.hpux.pa_risc import extract_17, extract_22
+
+        text_sec = binary.get_section(".text")
+        if not text_sec:
+            return
+        sec_data = bytes(text_sec.content)
+        sec_va = int(text_sec.virtual_address)
+        sec_end = sec_va + len(sec_data)
+        n_words = len(sec_data) // 4
+        if n_words == 0:
+            return
+
+        starts: Set[int] = set(self.func_starts)
+        # 1. Official Procedure Descriptors (.opd, 32 B each on PA-RISC64: [16:24] = code_va)
+        try:
+            opd_sec = binary.get_section(".opd")
+            if opd_sec is not None and self.arch == 'parisc64':
+                opd_raw = bytes(opd_sec.content)
+                for off in range(0, len(opd_raw) - 31, 32):
+                    code_va = struct.unpack_from(">Q", opd_raw, off + 16)[0]
+                    if sec_va <= code_va < sec_end and (code_va & 3) == 0:
+                        starts.add(code_va)
+        except Exception:
+            pass
+
+        # 2. Unwind table (.PARISC.unwind): PA-RISC64 entries are 24 B (start, end, info) or 16 B on 32-bit
+        try:
+            uw_sec = binary.get_section(".PARISC.unwind")
+            if uw_sec is not None:
+                uw_raw = bytes(uw_sec.content)
+                if self.arch == 'parisc64' and len(uw_raw) % 24 == 0:
+                    for off in range(0, len(uw_raw) - 23, 24):
+                        u_start = struct.unpack_from(">Q", uw_raw, off)[0]
+                        if sec_va <= u_start < sec_end and (u_start & 3) == 0:
+                            starts.add(u_start)
+                elif len(uw_raw) % 16 == 0:
+                    for off in range(0, len(uw_raw) - 15, 16):
+                        u_start = struct.unpack_from(">I", uw_raw, off)[0]
+                        if sec_va <= u_start < sec_end and (u_start & 3) == 0:
+                            starts.add(u_start)
+        except Exception:
+            pass
+
+        # 3. Scan .text for PA-RISC BL / B,L (opcode 0x3A, subop 0 -> 17-bit disp, subop 5 -> 22-bit disp)
+        raw_calls: List[Tuple[int, int]] = []
+        for wi in range(n_words):
+            word = struct.unpack_from(">I", sec_data, wi * 4)[0]
+            if (word >> 26) != 0x3A:
+                continue
+            subop = (word >> 13) & 0x7
+            va = sec_va + wi * 4
+            if subop == 0:
+                link_reg = (word >> 21) & 0x1F
+                if link_reg == 0:
+                    continue
+                disp = extract_17(word)
+            elif subop == 5:
+                disp = extract_22(word)
+            else:
+                continue
+            target = va + 8 + disp
+            if target == va + 8:
+                continue
+            if target in self.plt or (sec_va <= target < sec_end and (target & 3) == 0):
+                if sec_va <= target < sec_end:
+                    starts.add(target)
+                raw_calls.append((va, target))
+
+        self.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(self.func_starts, call_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else call_va
+            label = self.plt.get(target, "") or va_to_export.get(target, "")
+            edges.append((owner, target, label))
+        self.call_edges = edges
+
+    def _extract_plt_s390(self, binary) -> None:
+        """Extract PLT stub VAs for Linux s390/s390x ELF via .rela.plt + .plt LARL stubs."""
+        got_to_sym: Dict[int, str] = {}
+        ordered_syms: List[str] = []
+        try:
+            rela_plt = binary.get_section(".rela.plt")
+            if rela_plt is not None:
+                raw = bytes(rela_plt.content)
+                is_64 = (self.arch == 's390x')
+                step = 24 if is_64 else 12
+                for off in range(0, len(raw) - step + 1, step):
+                    if is_64:
+                        r_offset, r_info = struct.unpack_from(">QQ", raw, off)
+                        sym_idx = r_info >> 32
+                    else:
+                        r_offset, r_info = struct.unpack_from(">II", raw, off)
+                        sym_idx = r_info >> 8
+                    try:
+                        sym = binary.dynamic_symbols[sym_idx]
+                        if sym.name:
+                            clean = sym.name.split('@')[0]
+                            got_to_sym[r_offset] = clean
+                            ordered_syms.append(clean)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not got_to_sym:
+            try:
+                for rel in binary.pltgot_relocations:
+                    if rel.has_symbol and rel.symbol.name:
+                        clean = rel.symbol.name.split('@')[0]
+                        got_to_sym[int(rel.address)] = clean
+                        ordered_syms.append(clean)
+            except Exception:
+                pass
+        if not got_to_sym:
+            return
+
+        try:
+            plt_sec = binary.get_section(".plt")
+            if plt_sec is None:
+                return
+            plt_data = bytes(plt_sec.content)
+            plt_va = int(plt_sec.virtual_address)
+            # Standard s390x PLT stub opens with: c0 10 <i32 rel_halfwords> (LARL %r1, got_entry)
+            for off in range(32, len(plt_data) - 5, 2):
+                if plt_data[off] == 0xC0 and plt_data[off + 1] == 0x10:
+                    disp = struct.unpack_from(">i", plt_data, off + 2)[0]
+                    stub_va = plt_va + off
+                    got_va = stub_va + disp * 2
+                    sym_name = got_to_sym.get(got_va)
+                    if sym_name:
+                        self.plt[stub_va] = sym_name
+            if not self.plt and ordered_syms and len(plt_data) >= 32 + len(ordered_syms) * 32:
+                for idx, sym_name in enumerate(ordered_syms):
+                    self.plt[plt_va + 32 + idx * 32] = sym_name
+        except Exception:
+            pass
+
+    def _build_call_graph_s390(self, data: bytes, binary) -> None:
+        """Linux s390/s390x ELF call graph via BRASL (0xC0 _5) and BRAS (0xA7 _5) scan."""
+        import bisect
+
+        text_sec = binary.get_section(".text")
+        if not text_sec:
+            return
+        sec_data = bytes(text_sec.content)
+        sec_va = int(text_sec.virtual_address)
+        sec_end = sec_va + len(sec_data)
+        n_bytes = len(sec_data)
+        if n_bytes < 4:
+            return
+
+        starts: Set[int] = set(self.func_starts)
+        # Standard s390x function prologue: STMG r6..r15, disp(r15)
+        for off in range(0, n_bytes - 5, 2):
+            if sec_data[off] == 0xEB and (sec_data[off + 1] & 0x0F) == 0x0F and (sec_data[off + 2] >> 4) == 0x0F and sec_data[off + 5] == 0x24:
+                starts.add(sec_va + off)
+
+        raw_calls: List[Tuple[int, int]] = []
+        for off in range(0, n_bytes - 3, 2):
+            b0 = sec_data[off]
+            b1 = sec_data[off + 1]
+            va = sec_va + off
+            if b0 == 0xC0 and (b1 & 0x0F) == 0x05 and off + 6 <= n_bytes:
+                if (b1 >> 4) != 14:
+                    continue
+                disp = struct.unpack_from(">i", sec_data, off + 2)[0]
+                target = va + disp * 2
+            elif b0 == 0xA7 and (b1 & 0x0F) == 0x05:
+                if (b1 >> 4) != 14:
+                    continue
+                disp = struct.unpack_from(">h", sec_data, off + 2)[0]
+                target = va + disp * 2
+            else:
+                continue
+            if target == va or (target & 1) != 0:
+                continue
+            if target in self.plt or (sec_va <= target < sec_end):
+                if sec_va <= target < sec_end:
+                    starts.add(target)
+                raw_calls.append((va, target))
+
+        self.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(self.func_starts, call_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else call_va
+            label = self.plt.get(target, "") or va_to_export.get(target, "")
+            edges.append((owner, target, label))
+        self.call_edges = edges
+
+    def _build_string_xref_index_s390(self, data: bytes, binary) -> None:
+        """Linux s390/s390x string xrefs via LARL (0xC0 _0) PC-relative halfword offsets."""
+        if not self.strings:
+            return
+        text_sec = binary.get_section(".text")
+        if not text_sec:
+            return
+        sec_data = bytes(text_sec.content)
+        sec_va = int(text_sec.virtual_address)
+        str_set = self.strings
+        str_xref: Dict[int, List[int]] = {}
+        func_str: Dict[int, List[int]] = {}
+        for off in range(0, len(sec_data) - 5, 2):
+            if sec_data[off] == 0xC0 and (sec_data[off + 1] & 0x0F) == 0x00:
+                disp = struct.unpack_from(">i", sec_data, off + 2)[0]
+                code_va = sec_va + off
+                target = code_va + disp * 2
+                if target in str_set:
+                    fva = self.func_containing(code_va)
+                    if fva is not None:
+                        str_xref.setdefault(target, []).append(code_va)
+                        func_str.setdefault(fva, []).append(target)
+        self._str_xref_idx = str_xref
+        self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
+
+    @classmethod
+    def _build_dos_sys(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext for a classic 16-bit DOS .SYS device driver."""
+        import bisect
+        from ablation.rom.dos_sys import parse_dos_sys
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        ctx.arch = 'x86_16'
+        ctx.base_va = 0
+        try:
+            img = parse_dos_sys(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        starts: Set[int] = set()
+        for idx, drv in enumerate(img.drivers):
+            tag = drv.device_name or f"drv{idx}"
+            if 0 < drv.strategy_offset < len(data):
+                starts.add(drv.strategy_offset)
+                ctx.exports[f"{tag}_strategy"] = drv.strategy_offset
+            if 0 < drv.interrupt_offset < len(data):
+                starts.add(drv.interrupt_offset)
+                ctx.exports[f"{tag}_interrupt"] = drv.interrupt_offset
+
+        _extract_strings_into(data, 0, ctx.strings)
+        raw_calls: List[Tuple[int, int]] = []
+        for pos in range(18, len(data) - 3):
+            if data[pos] == 0xE8:
+                disp = struct.unpack_from("<h", data, pos + 1)[0]
+                target = (pos + 3 + disp) & 0xFFFF
+                if 18 <= target < len(data):
+                    starts.add(target)
+                    raw_calls.append((pos, target))
+
+        ctx.func_starts = sorted(starts)
+        va_to_exp = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for cva, target in raw_calls:
+            i = bisect.bisect_right(ctx.func_starts, cva) - 1
+            owner = ctx.func_starts[i] if i >= 0 else cva
+            edges.append((owner, target, va_to_exp.get(target, "")))
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
     # -- OS/2 1.x NE, OS/2 2.x LX/LE, and 16-bit DOS MZ support ---------------
 
     @classmethod
@@ -4515,15 +4837,34 @@ class BinaryContext:
         return ctx
 
     def _extract_plt_pe(self, binary) -> None:
-        """IAT map: {absolute_va: import_name}."""
+        """IAT map: {absolute_va: import_name} (including ordinal imports and ARM32 thunks)."""
         base = self.base_va
         try:
             for imp in binary.imports:
+                dll = getattr(imp, "name", "") or "dll"
                 for entry in imp.entries:
-                    if entry.iat_address and entry.name:
-                        self.plt[base + entry.iat_address] = entry.name
+                    if not entry.iat_address:
+                        continue
+                    nm = entry.name or (f"{dll}!ord_{entry.ordinal}" if getattr(entry, "is_ordinal", False) else "")
+                    if nm:
+                        self.plt[base + entry.iat_address] = nm
         except Exception:
             pass
+        if self.arch == 'arm32' and self.plt:
+            try:
+                for sec in binary.sections:
+                    if not (sec.characteristics & 0x20000000):
+                        continue
+                    sec_data = bytes(sec.content)
+                    sec_va = base + int(sec.virtual_address)
+                    for off in range(0, len(sec_data) - 11, 4):
+                        w0, w1, w2 = struct.unpack_from("<III", sec_data, off)
+                        if w0 == 0xE59FC000 and w1 == 0xE59CF000 and w2 in self.plt:
+                            self.plt[sec_va + off] = self.plt[w2]
+                        elif w0 == 0xE59FF000 and w1 in self.plt:
+                            self.plt[sec_va + off] = self.plt[w1]
+            except Exception:
+                pass
 
     def _extract_exports_pe(self, binary) -> None:
         """Export map: {name: absolute_va}."""
@@ -4606,13 +4947,64 @@ class BinaryContext:
             except Exception:
                 pass
 
+        # Parse .pdata runtime function table for WinCE ARM32 (8 B/entry) and ARM64
+        if self.arch in ('arm32', 'arm64'):
+            try:
+                pdata = binary.get_section(".pdata")
+                if pdata is not None:
+                    praw = bytes(pdata.content)
+                    if self.arch == 'arm32':
+                        for off in range(0, len(praw) - 7, 8):
+                            begin_va = struct.unpack_from("<I", praw, off)[0]
+                            if begin_va >= base:
+                                starts.add(begin_va & ~1)
+                            elif begin_va > 0:
+                                starts.add((base + begin_va) & ~1)
+                    else:
+                        for off in range(0, len(praw) - 7, 8):
+                            begin_rva = struct.unpack_from("<I", praw, off)[0]
+                            if begin_rva > 0:
+                                starts.add(base + begin_rva)
+            except Exception:
+                pass
+            if self.arch == 'arm32':
+                try:
+                    for sec in binary.sections:
+                        if not (sec.characteristics & 0x20000000):
+                            continue
+                        sec_data = bytes(sec.content)
+                        sec_va = base + int(sec.virtual_address)
+                        for off in range(0, len(sec_data) - 3, 4):
+                            w = struct.unpack_from("<I", sec_data, off)[0]
+                            if (w & 0xFFFF4000) == 0xE92D4000:
+                                starts.add(sec_va + off)
+                except Exception:
+                    pass
+            elif self.arch == 'arm64':
+                try:
+                    for sec in binary.sections:
+                        if not (sec.characteristics & 0x20000000):
+                            continue
+                        sec_data = bytes(sec.content)
+                        sec_va = base + int(sec.virtual_address)
+                        for off in range(0, len(sec_data) - 3, 4):
+                            w = struct.unpack_from("<I", sec_data, off)[0]
+                            if (w & 0xFFC07FFF) == 0xA9807BFD:
+                                starts.add(sec_va + off)
+                except Exception:
+                    pass
+
         self.func_starts = sorted(starts)
 
     def _build_call_graph_pe(self, data: bytes, binary) -> None:
-        """Call graph for PE x86_64/x86_32: vectorized 0xe8 scan on executable sections."""
+        """Call graph for PE x86_64/x86_32/arm32/arm64 executable sections."""
+        if self.arch == 'arm32':
+            self._build_call_graph_pe_arm32(binary)
+            return
+        if self.arch == 'arm64':
+            self._build_call_graph_pe_arm64(binary)
+            return
         if self.arch not in ('x86_64', 'x86_32'):
-            # Non-x86 PE (e.g. LA64, arm64): no call graph built yet.
-            # Future: wire a BL-opcode scan for loongarch64 / arm64 here.
             return
         if not _NUMPY_OK:
             self._build_call_graph_pe_sequential(data, binary)
@@ -4678,6 +5070,103 @@ class BinaryContext:
 
         self.call_edges = edges
 
+    def _build_call_graph_pe_arm32(self, binary) -> None:
+        """WinCE/Windows ARM32 PE call graph via BL and BLX(imm) scan."""
+        import bisect
+
+        base = self.base_va
+        try:
+            code_secs = [s for s in binary.sections if s.characteristics & 0x20000000]
+        except Exception:
+            code_secs = []
+        if not code_secs:
+            return
+        code_ranges = [(base + int(s.virtual_address), base + int(s.virtual_address) + len(bytes(s.content))) for s in code_secs]
+        starts: Set[int] = set(self.func_starts)
+        raw_calls: List[Tuple[int, int]] = []
+
+        for sec in code_secs:
+            sec_data = bytes(sec.content)
+            sec_va = base + int(sec.virtual_address)
+            n_words = len(sec_data) // 4
+            for wi in range(n_words):
+                w = struct.unpack_from("<I", sec_data, wi * 4)[0]
+                cond = (w >> 28) & 0xF
+                if cond < 0xF and ((w >> 24) & 0xF) == 0xB:
+                    imm24 = w & 0xFFFFFF
+                    if imm24 & 0x800000:
+                        imm24 -= 0x1000000
+                    va = sec_va + wi * 4
+                    target = va + 8 + (imm24 << 2)
+                elif (w & 0xFE000000) == 0xFA000000:
+                    imm24 = w & 0xFFFFFF
+                    if imm24 & 0x800000:
+                        imm24 -= 0x1000000
+                    h = (w >> 24) & 1
+                    va = sec_va + wi * 4
+                    target = va + 8 + (imm24 << 2) + (h << 1)
+                else:
+                    continue
+                in_code = any(lo <= target < hi for lo, hi in code_ranges)
+                if target in self.plt or in_code:
+                    if in_code and target not in self.plt:
+                        starts.add(target & ~1)
+                    raw_calls.append((va, target))
+
+        self.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(self.func_starts, call_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else call_va
+            label = self.plt.get(target, "") or va_to_export.get(target, "")
+            edges.append((owner, target, label))
+        self.call_edges = edges
+
+    def _build_call_graph_pe_arm64(self, binary) -> None:
+        """Windows ARM64 PE call graph via BL (0x94000000) scan."""
+        import bisect
+
+        base = self.base_va
+        try:
+            code_secs = [s for s in binary.sections if s.characteristics & 0x20000000]
+        except Exception:
+            code_secs = []
+        if not code_secs:
+            return
+        code_ranges = [(base + int(s.virtual_address), base + int(s.virtual_address) + len(bytes(s.content))) for s in code_secs]
+        starts: Set[int] = set(self.func_starts)
+        raw_calls: List[Tuple[int, int]] = []
+
+        for sec in code_secs:
+            sec_data = bytes(sec.content)
+            sec_va = base + int(sec.virtual_address)
+            n_words = len(sec_data) // 4
+            for wi in range(n_words):
+                w = struct.unpack_from("<I", sec_data, wi * 4)[0]
+                if (w & 0xFC000000) != 0x94000000:
+                    continue
+                imm26 = w & 0x3FFFFFF
+                if imm26 & 0x2000000:
+                    imm26 -= 0x4000000
+                va = sec_va + wi * 4
+                target = va + (imm26 << 2)
+                in_code = any(lo <= target < hi for lo, hi in code_ranges)
+                if target in self.plt or in_code:
+                    if in_code and target not in self.plt:
+                        starts.add(target)
+                    raw_calls.append((va, target))
+
+        self.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, target in raw_calls:
+            idx = bisect.bisect_right(self.func_starts, call_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else call_va
+            label = self.plt.get(target, "") or va_to_export.get(target, "")
+            edges.append((owner, target, label))
+        self.call_edges = edges
+
     def _build_call_graph_pe_sequential(self, data: bytes, binary) -> None:
         """Sequential Capstone fallback for PE call graph (NumPy unavailable)."""
         import capstone
@@ -4712,11 +5201,17 @@ class BinaryContext:
         self.call_edges = edges
 
     def _build_string_xref_index_pe(self, data: bytes, binary) -> None:
-        """String xref for PE: RIP-relative scan (x86_64) or absolute scan (x86_32)."""
+        """String xref for PE: RIP-relative (x86_64), abs32 (x86_32), literal-pool (arm32), ADRP+ADD (arm64)."""
         if not self.strings:
             return
         if self.arch == 'x86_32':
             self._build_string_xref_index_pe_x86_32(data, binary)
+            return
+        if self.arch == 'arm32':
+            self._build_string_xref_index_pe_arm32(binary)
+            return
+        if self.arch == 'arm64':
+            self._build_string_xref_index_pe_arm64(binary)
             return
         if not _NUMPY_OK or self.arch != 'x86_64':
             return
@@ -4815,6 +5310,80 @@ class BinaryContext:
         except Exception:
             pass
 
+        self._str_xref_idx = str_xref
+        self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
+
+    def _build_string_xref_index_pe_arm32(self, binary) -> None:
+        """WinCE/Windows ARM32 PE string xrefs via PC-relative LDR literal pools."""
+        base = self.base_va
+        str_set = self.strings
+        str_xref: Dict[int, List[int]] = {}
+        func_str: Dict[int, List[int]] = {}
+        try:
+            for sec in binary.sections:
+                if not (sec.characteristics & 0x20000000):
+                    continue
+                sec_data = bytes(sec.content)
+                sec_va = base + int(sec.virtual_address)
+                n_bytes = len(sec_data)
+                for off in range(0, n_bytes - 3, 4):
+                    w = struct.unpack_from("<I", sec_data, off)[0]
+                    if (w & 0x0F7F0000) != 0x051F0000:
+                        continue
+                    imm12 = w & 0xFFF
+                    u_bit = (w >> 23) & 1
+                    pool_off = off + 8 + (imm12 if u_bit else -imm12)
+                    if 0 <= pool_off <= n_bytes - 4:
+                        lit_va = struct.unpack_from("<I", sec_data, pool_off)[0]
+                        if lit_va in str_set:
+                            code_va = sec_va + off
+                            fva = self.func_containing(code_va)
+                            if fva is not None:
+                                str_xref.setdefault(lit_va, []).append(code_va)
+                                func_str.setdefault(fva, []).append(lit_va)
+        except Exception:
+            pass
+        self._str_xref_idx = str_xref
+        self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
+
+    def _build_string_xref_index_pe_arm64(self, binary) -> None:
+        """Windows ARM64 PE string xrefs via ADRP + ADD immediate pairs."""
+        base = self.base_va
+        str_set = self.strings
+        str_xref: Dict[int, List[int]] = {}
+        func_str: Dict[int, List[int]] = {}
+        try:
+            for sec in binary.sections:
+                if not (sec.characteristics & 0x20000000):
+                    continue
+                sec_data = bytes(sec.content)
+                sec_va = base + int(sec.virtual_address)
+                n_words = len(sec_data) // 4
+                for wi in range(n_words - 1):
+                    w0 = struct.unpack_from("<I", sec_data, wi * 4)[0]
+                    if (w0 & 0x9F000000) != 0x90000000:
+                        continue
+                    rd = w0 & 0x1F
+                    immlo = (w0 >> 29) & 0x3
+                    immhi = (w0 >> 5) & 0x7FFFF
+                    imm21 = (immhi << 2) | immlo
+                    if imm21 & 0x100000:
+                        imm21 -= 0x200000
+                    pc = sec_va + wi * 4
+                    page = (pc & ~0xFFF) + (imm21 << 12)
+                    w1 = struct.unpack_from("<I", sec_data, (wi + 1) * 4)[0]
+                    if (w1 & 0xFF800000) == 0x91000000 and ((w1 >> 5) & 0x1F) == rd:
+                        imm12 = (w1 >> 10) & 0xFFF
+                        if (w1 >> 22) & 1:
+                            imm12 <<= 12
+                        target = page + imm12
+                        if target in str_set:
+                            fva = self.func_containing(pc)
+                            if fva is not None:
+                                str_xref.setdefault(target, []).append(pc)
+                                func_str.setdefault(fva, []).append(target)
+        except Exception:
+            pass
         self._str_xref_idx = str_xref
         self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
 

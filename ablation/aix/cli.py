@@ -9,7 +9,12 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from ablation.analyzers.aix_big_ar_extractor import AIAMAG, AixBigArExtractor
+from ablation.analyzers.aix_big_ar_extractor import (
+    AIAMAG,
+    AIAMAG_SMALL,
+    AixBigArExtractor,
+    is_aix_archive,
+)
 from ablation.core import xcoff_parser
 
 from .bff import (
@@ -138,7 +143,7 @@ def _cmd_bigaf_info(args: argparse.Namespace) -> int:
     return _emit(
         {
             "source": str(p),
-            "format": "aix_bigaf_archive",
+            "format": f"aix_{ext.archive_format}_archive",
             "file_size": p.stat().st_size,
             "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
             "member_count": len(members),
@@ -203,8 +208,8 @@ def _cmd_xcoff_info(args: argparse.Namespace) -> int:
             raise AixBffError(f"Not a regular file: {p}")
         with p.open("rb") as fh:
             head = fh.read(8)
-        if head != AIAMAG:
-            raise AixBffError(f"{p}: not an AIX <bigaf> archive")
+        if not is_aix_archive(head):
+            raise AixBffError(f"{p}: not an AIX <bigaf> or <aiaff> archive")
         members = AixBigArExtractor.from_path(str(p))
         if member_name not in members:
             raise AixBffError(f"{p}: member {member_name!r} not found")
@@ -277,16 +282,27 @@ def build_parser(prog: str = "ablation aix") -> argparse.ArgumentParser:
     p_inv.add_argument("input")
     p_inv.set_defaults(handler=_cmd_bff_inventory)
 
-    p_bi = sub.add_parser("bigaf-info", help="inspect an AIX <bigaf> library archive and embedded XCOFF members")
+    p_bi = sub.add_parser("bigaf-info", help="inspect an AIX <bigaf>/<aiaff> library archive and embedded XCOFF members")
     p_bi.add_argument("input")
     p_bi.set_defaults(handler=_cmd_bigaf_info)
 
-    p_be = sub.add_parser("bigaf-extract", help="safely extract members from an AIX <bigaf> archive")
+    p_be = sub.add_parser("bigaf-extract", help="safely extract members from an AIX <bigaf>/<aiaff> archive")
     p_be.add_argument("input")
     p_be.add_argument("output")
     p_be.add_argument("--overwrite", action="store_true")
     p_be.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BFF_EXTRACT)
     p_be.set_defaults(handler=_cmd_bigaf_extract)
+
+    p_ai = sub.add_parser("aiaff-info", help="inspect a classic AIX <aiaff> small archive and embedded XCOFF members")
+    p_ai.add_argument("input")
+    p_ai.set_defaults(handler=_cmd_bigaf_info)
+
+    p_ae = sub.add_parser("aiaff-extract", help="safely extract members from a classic AIX <aiaff> archive")
+    p_ae.add_argument("input")
+    p_ae.add_argument("output")
+    p_ae.add_argument("--overwrite", action="store_true")
+    p_ae.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BFF_EXTRACT)
+    p_ae.set_defaults(handler=_cmd_bigaf_extract)
 
     p_xc = sub.add_parser("xcoff-info", help="inspect an AIX XCOFF32/64 binary (supports archive.a::member)")
     p_xc.add_argument("input")

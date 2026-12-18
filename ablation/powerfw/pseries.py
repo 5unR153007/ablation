@@ -12,7 +12,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from .stb import PowerFwError
 
@@ -112,15 +112,18 @@ def is_pseries_flash(data: bytes) -> bool:
     return len(data) >= 0x200 and _PART_NUMBER_RE.match(data[:64]) is not None
 
 
+_PREP_TAG_RE = re.compile(rb"^(?:XXXXXXX|[0-9A-Z]{7})[ \x00]")
+
+
 def is_prep_6xe(data: bytes, *, file_size: Optional[int] = None) -> bool:
-    """Return True if *data* matches the IBM PReP .6xe 512-byte big-endian header."""
+    """Return True if *data* matches the IBM PReP .6xe/.6dg 512-byte big-endian header."""
     if len(data) < 0x220:
         return False
     code_off, code_sz = struct.unpack_from(">II", data, 0)
     effective_len = len(data) if file_size is None else file_size
-    if code_off != 0x200 or code_sz < 16 or code_off + code_sz > effective_len:
+    if code_off != 0x200 or code_sz < 16 or code_sz > max(effective_len * 2, 0x200000):
         return False
-    return data[0x28:0x2F] == b"XXXXXXX"
+    return _PREP_TAG_RE.match(data[0x28:0x30]) is not None
 
 
 def parse_pseries_flash(data: bytes, *, source: str = "<memory>") -> PSeriesFlashImage:
@@ -211,14 +214,15 @@ def parse_prep_6xe(data: bytes, *, source: str = "<memory>") -> Prep6xeImage:
     entry_hint = words[8]
     marker_tag = data[0x28:0x30].decode("ascii", errors="replace").strip()
 
+    avail_code = max(0, min(code_size, len(data) - code_offset))
     first_insns = tuple(
         f"0x{struct.unpack_from('>I', data, code_offset + i * 4)[0]:08x}"
-        for i in range(min(8, code_size // 4))
+        for i in range(min(8, avail_code // 4))
     )
 
     blr_cnt = 0
     mflr_cnt = 0
-    usable = code_offset + (code_size // 4) * 4
+    usable = code_offset + (avail_code // 4) * 4
     for off in range(code_offset, usable, 4):
         w = struct.unpack_from(">I", data, off)[0]
         if w == 0x4E800020:
@@ -247,3 +251,55 @@ def read_prep_6xe(path: Union[str, Path]) -> Prep6xeImage:
     if not p.is_file():
         raise PowerFwError(f"Not a regular file: {p}")
     return parse_prep_6xe(p.read_bytes(), source=str(p))
+
+
+def scan_prep_modules(data: bytes, *, source: str = "<memory>") -> Dict[str, object]:
+    """Scan a raw PReP flash dump or FAT12 SMS disk image for embedded 0x00000200 PPC32 modules.
+
+    If *data* is a FAT12/16 disk image (e.g. RS/6000 7020-40P ``sms128.dd``), inspects every
+    FAT member for PReP ``0x00000200`` headers; otherwise scans 512-byte sector boundaries.
+    """
+    from ablation.parsers.fat_eltorito import is_fat12_or_fat16, parse_fat_image
+
+    modules: List[Dict[str, object]] = []
+    mode = "raw_sector_scan"
+
+    if is_fat12_or_fat16(data):
+        mode = "fat_disk_scan"
+        fat = parse_fat_image(data, source=source)
+        for ent in fat.entries:
+            if ent.is_dir or ent.size < 0x220:
+                continue
+            blob = ent.data
+            if is_prep_6xe(blob):
+                img = parse_prep_6xe(blob, source=f"{source}::{ent.path}")
+                rec = img.to_dict()
+                rec["member_path"] = ent.path
+                modules.append(rec)
+    else:
+        for off in range(0, len(data) - 0x220, 512):
+            if data[off:off + 4] != b"\x00\x00\x02\x00":
+                continue
+            code_off, code_sz = struct.unpack_from(">II", data, off)
+            if code_off != 0x200 or not (0x40 <= code_sz <= len(data) - off - 0x200):
+                continue
+            slice_len = min(len(data) - off, 0x200 + code_sz)
+            blob = data[off:off + slice_len]
+            if is_prep_6xe(blob):
+                img = parse_prep_6xe(blob, source=f"{source}@0x{off:x}")
+                rec = img.to_dict()
+                rec["image_offset"] = f"0x{off:x}"
+                modules.append(rec)
+
+    return {
+        "source": source,
+        "format": "ibm_prep_module_scan",
+        "scan_mode": mode,
+        "image_size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "module_count": len(modules),
+        "total_code_bytes": sum(int(m["code_size"]) for m in modules),
+        "total_ppc_blr": sum(int(m["ppc_blr_count"]) for m in modules),
+        "total_ppc_mflr": sum(int(m["ppc_mflr_count"]) for m in modules),
+        "modules": modules,
+    }

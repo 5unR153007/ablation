@@ -15,8 +15,9 @@ from .chrp import (
     read_chrp_boot_image,
 )
 from .mcode import read_mcode_catalog
-from .pseries import is_prep_6xe, is_pseries_flash, read_prep_6xe, read_pseries_flash
+from .pseries import is_prep_6xe, is_pseries_flash, read_prep_6xe, read_pseries_flash, scan_prep_modules
 from .stb import PowerFwError, is_stb_container, parse_stb_header
+from .storage_fw import StorageFwError, open_storage_firmware
 from .ui3 import (
     DEFAULT_MAX_EXTRACT_BYTES,
     extract_ui3_lids,
@@ -86,6 +87,17 @@ def _cmd_pseries_info(args: argparse.Namespace) -> int:
     if is_prep_6xe(head, file_size=p.stat().st_size) or p.suffix.lower() == ".6xe":
         return _emit(read_prep_6xe(p).to_dict())
     return _emit(read_pseries_flash(p).to_dict())
+
+
+def _cmd_prep_scan(args: argparse.Namespace) -> int:
+    p = Path(args.input)
+    if not p.is_file():
+        raise PowerFwError(f"Not a regular file: {p}")
+    return _emit(scan_prep_modules(p.read_bytes(), source=str(p)))
+
+
+def _cmd_storage_info(args: argparse.Namespace) -> int:
+    return _emit(open_storage_firmware(args.input))
 
 
 def _cmd_mcode_info(args: argparse.Namespace) -> int:
@@ -275,6 +287,14 @@ def build_parser(prog: str = "ablation powerfw") -> argparse.ArgumentParser:
     p_ps.add_argument("input", help="path to PPS Microcode .img or flash.6xe")
     p_ps.set_defaults(handler=_cmd_pseries_info)
 
+    p_psc = sub.add_parser("prep-scan", help="scan a raw PReP flash image or FAT12 SMS disk (e.g. sms128.dd) for 0x00000200 PPC32 modules")
+    p_psc.add_argument("input", help="path to PReP flash dump or FAT12 SMS image")
+    p_psc.set_defaults(handler=_cmd_prep_scan)
+
+    p_st = sub.add_parser("storage-info", help="parse IBM storage controller firmware (357x .fmrz, TS2900 JACK .fmg, 3995 ucode)")
+    p_st.add_argument("input", help="path to IBM storage firmware image")
+    p_st.set_defaults(handler=_cmd_storage_info)
+
     p_mc = sub.add_parser("mcode-info", help="parse an IBM mcode_ecc.outf microcode catalog")
     p_mc.add_argument("input", help="path to mcode_ecc.outf")
     p_mc.add_argument("--include-entries", action="store_true", help="include parsed sample entries")
@@ -313,6 +333,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (PowerFwError, ValueError, OSError) as exc:
+    except (PowerFwError, StorageFwError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

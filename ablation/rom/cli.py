@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from .dos_mz import is_dos_mz_exe, read_dos_mz
+from .dos_sys import DosSysError, open_dos_sys
 from .option_rom import RomFormatError, is_option_rom, parse_option_rom, read_option_rom
 from .x86_rom import disassemble_x86_16, is_x86_reset_vector_rom, parse_x86_rom, read_x86_rom
 
@@ -32,6 +33,10 @@ def _cmd_mz_info(args: argparse.Namespace) -> int:
             include_relocations=args.relocations
         )
     )
+
+
+def _cmd_sys_info(args: argparse.Namespace) -> int:
+    return _emit(open_dos_sys(args.input).to_dict())
 
 
 def _cmd_disasm(args: argparse.Namespace) -> int:
@@ -107,6 +112,10 @@ def build_parser(prog: str = "ablation rom") -> argparse.ArgumentParser:
     p_mz.add_argument("--max-insns", type=int, default=12)
     p_mz.add_argument("--relocations", action="store_true")
     p_mz.set_defaults(handler=_cmd_mz_info)
+
+    p_sys = sub.add_parser("sys-info", help="parse a DOS chained .SYS device driver or identify an OS/2/PE .SYS wrapper")
+    p_sys.add_argument("input")
+    p_sys.set_defaults(handler=_cmd_sys_info)
 
     p_dis = sub.add_parser("disasm", help="disassemble x86-16 bytes at a file offset in a ROM")
     p_dis.add_argument("input")

@@ -230,12 +230,295 @@ def find_cabs(data: bytes, *, source: str = "<memory>") -> List[CabArchive]:
     return cabs
 
 
+# ── Microsoft LZX (CAB LZX:15..21) pure-stdlib decoder ───────────────────────
+
+_LZX_NUM_POS_SLOTS: Dict[int, int] = {
+    15: 30, 16: 32, 17: 34, 18: 36, 19: 38, 20: 42, 21: 50,
+}
+_LZX_EXTRA_BITS: Tuple[int, ...] = (
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14,
+    15, 15, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17,
+)
+
+
+def _make_lzx_pos_base() -> Tuple[int, ...]:
+    base = [0]
+    for i in range(len(_LZX_EXTRA_BITS) - 1):
+        base.append(base[-1] + (1 << _LZX_EXTRA_BITS[i]))
+    return tuple(base)
+
+
+_LZX_POS_BASE: Tuple[int, ...] = _make_lzx_pos_base()
+
+
+class _LzxBitReader:
+    """Microsoft LZX 16-bit little-endian word-stream MSB-first bit reader."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+        self._buf = 0
+        self._bits = 0
+
+    def _ensure(self, n: int) -> None:
+        while self._bits < n:
+            if self._pos + 1 < len(self._data):
+                w = self._data[self._pos] | (self._data[self._pos + 1] << 8)
+                self._pos += 2
+            elif self._pos < len(self._data):
+                w = self._data[self._pos]
+                self._pos += 1
+            else:
+                w = 0
+            self._buf = (self._buf << 16) | w
+            self._bits += 16
+
+    def peek(self, n: int) -> int:
+        if n == 0:
+            return 0
+        self._ensure(n)
+        return (self._buf >> (self._bits - n)) & ((1 << n) - 1)
+
+    def skip(self, n: int) -> None:
+        self._ensure(n)
+        self._bits -= n
+        self._buf &= (1 << self._bits) - 1 if self._bits else 0
+
+    def read(self, n: int) -> int:
+        val = self.peek(n)
+        self.skip(n)
+        return val
+
+    def align_to_16bit_for_uncompressed(self) -> int:
+        """Return exact byte offset for an LZX uncompressed block payload."""
+        # Discard unused bits in current 16-bit word, rewinding any fully buffered unread words.
+        unread_words = self._bits // 16
+        rem_bits = self._bits % 16
+        # LZX spec: if bit buffer happens to be exactly 16-bit aligned, one 16-bit zero pad word is skipped.
+        byte_pos = self._pos - unread_words * 2
+        if rem_bits == 0 and self._bits >= 16:
+            byte_pos += 2
+        self._buf = 0
+        self._bits = 0
+        self._pos = byte_pos
+        return byte_pos
+
+    def set_byte_pos(self, pos: int) -> None:
+        self._pos = pos
+        self._buf = 0
+        self._bits = 0
+
+
+def _build_lzx_huff(lengths: Sequence[int], table_bits: int) -> Tuple[List[int], List[int], Dict[Tuple[int, int], int]]:
+    return _build_lha_huff(lengths, table_bits)
+
+
+def _decode_lzx_sym(
+    br: _LzxBitReader,
+    fast_sym: List[int],
+    fast_len: List[int],
+    slow: Dict[Tuple[int, int], int],
+    table_bits: int,
+) -> int:
+    idx = br.peek(table_bits)
+    ln = fast_len[idx]
+    if ln:
+        br.skip(ln)
+        return fast_sym[idx]
+    code = 0
+    for bits in range(1, 17):
+        code = (code << 1) | br.read(1)
+        sym = slow.get((bits, code))
+        if sym is not None:
+            return sym
+    raise LegacyArchiveError("Invalid LZX canonical Huffman code")
+
+
+class _LzxDecompressor:
+    """Stateful Microsoft CAB LZX (window_bits 15..21) folder decompressor."""
+
+    def __init__(self, window_bits: int) -> None:
+        if window_bits not in _LZX_NUM_POS_SLOTS:
+            raise LegacyArchiveError(f"Unsupported LZX window_bits={window_bits} (expected 15..21)")
+        self.window_bits = window_bits
+        self.window_size = 1 << window_bits
+        self.window_mask = self.window_size - 1
+        self.num_pos_slots = _LZX_NUM_POS_SLOTS[window_bits]
+        self.main_elements = 256 + 8 * self.num_pos_slots
+        self.window = bytearray(self.window_size)
+        self.win_pos = 0
+        self.r0 = 1
+        self.r1 = 1
+        self.r2 = 1
+        self.main_lens = [0] * self.main_elements
+        self.len_lens = [0] * 249
+        self.header_read = False
+        self.intel_filesize = 0
+        self.intel_curpos = 0
+        self.block_type = 0
+        self.block_remaining = 0
+        self.main_tbl: Optional[Tuple[List[int], List[int], Dict[Tuple[int, int], int]]] = None
+        self.len_tbl: Optional[Tuple[List[int], List[int], Dict[Tuple[int, int], int]]] = None
+        self.aligned_tbl: Optional[Tuple[List[int], List[int], Dict[Tuple[int, int], int]]] = None
+
+    def _read_lengths(self, br: _LzxBitReader, lens: List[int], first: int, last: int) -> None:
+        pre_lens = [br.read(4) for _ in range(20)]
+        pfs, pfl, psl = _build_lzx_huff(pre_lens, 6)
+        i = first
+        while i < last:
+            sym = _decode_lzx_sym(br, pfs, pfl, psl, 6)
+            if sym == 17:
+                run = br.read(4) + 4
+                for _ in range(run):
+                    if i < last:
+                        lens[i] = 0
+                        i += 1
+            elif sym == 18:
+                run = br.read(5) + 20
+                for _ in range(run):
+                    if i < last:
+                        lens[i] = 0
+                        i += 1
+            elif sym == 19:
+                run = br.read(1) + 4
+                sym2 = _decode_lzx_sym(br, pfs, pfl, psl, 6)
+                val = (lens[i] - sym2) % 17
+                for _ in range(run):
+                    if i < last:
+                        lens[i] = val
+                        i += 1
+            else:
+                lens[i] = (lens[i] - sym) % 17
+                i += 1
+
+    def _intel_e8_decode(self, chunk: bytearray) -> bytes:
+        fsz = self.intel_filesize
+        cur = self.intel_curpos
+        self.intel_curpos += len(chunk)
+        if fsz <= 0 or cur >= 0x40000000 or len(chunk) <= 10:
+            return bytes(chunk)
+        limit = len(chunk) - 10
+        i = 0
+        while i <= limit:
+            if chunk[i] == 0xE8:
+                abs_off = struct.unpack_from("<i", chunk, i + 1)[0]
+                if -cur <= abs_off < fsz:
+                    rel_off = (abs_off - cur) if abs_off >= 0 else (abs_off + fsz)
+                    struct.pack_into("<i", chunk, i + 1, rel_off)
+                i += 5
+                cur += 5
+            else:
+                i += 1
+                cur += 1
+        return bytes(chunk)
+
+    def decompress_chunk(self, payload: bytes, expected_size: int) -> bytes:
+        br = _LzxBitReader(payload)
+        if not self.header_read:
+            self.header_read = True
+            if br.read(1) == 1:
+                hi = br.read(16)
+                lo = br.read(16)
+                self.intel_filesize = (hi << 16) | lo
+
+        out = bytearray()
+        while len(out) < expected_size:
+            if self.block_remaining == 0:
+                self.block_type = br.read(3)
+                self.block_remaining = (br.read(8) << 16) | (br.read(8) << 8) | br.read(8)
+                if self.block_type == 2:
+                    alens = [br.read(3) for _ in range(8)]
+                    self.aligned_tbl = _build_lzx_huff(alens, 7)
+                if self.block_type in (1, 2):
+                    self._read_lengths(br, self.main_lens, 0, 256)
+                    self._read_lengths(br, self.main_lens, 256, self.main_elements)
+                    self.main_tbl = _build_lzx_huff(self.main_lens, 12)
+                    self._read_lengths(br, self.len_lens, 0, 249)
+                    self.len_tbl = _build_lzx_huff(self.len_lens, 10)
+                elif self.block_type == 3:
+                    bpos = br.align_to_16bit_for_uncompressed()
+                    if bpos + 12 > len(payload):
+                        raise LegacyArchiveError("Truncated LZX uncompressed block R0/R1/R2 header")
+                    self.r0, self.r1, self.r2 = struct.unpack_from("<III", payload, bpos)
+                    br.set_byte_pos(bpos + 12)
+                else:
+                    raise LegacyArchiveError(f"Invalid LZX block type {self.block_type}")
+
+            to_run = min(self.block_remaining, expected_size - len(out))
+            if self.block_type == 3:
+                bpos = br._pos
+                chunk_raw = payload[bpos:bpos + to_run]
+                if len(chunk_raw) < to_run:
+                    raise LegacyArchiveError("Truncated LZX uncompressed block data")
+                for b in chunk_raw:
+                    self.window[self.win_pos] = b
+                    self.win_pos = (self.win_pos + 1) & self.window_mask
+                out.extend(chunk_raw)
+                self.block_remaining -= to_run
+                bpos += to_run
+                if self.block_remaining == 0 and (to_run & 1):
+                    bpos += 1
+                br.set_byte_pos(bpos)
+            else:
+                assert self.main_tbl is not None and self.len_tbl is not None
+                mfs, mfl, msl = self.main_tbl
+                lfs, lfl, lsl = self.len_tbl
+                produced = 0
+                while produced < to_run:
+                    sym = _decode_lzx_sym(br, mfs, mfl, msl, 12)
+                    if sym < 256:
+                        self.window[self.win_pos] = sym
+                        self.win_pos = (self.win_pos + 1) & self.window_mask
+                        out.append(sym)
+                        produced += 1
+                    else:
+                        msym = sym - 256
+                        lhdr = msym & 7
+                        pslot = msym >> 3
+                        mlen = (lhdr + 2) if lhdr < 7 else (_decode_lzx_sym(br, lfs, lfl, lsl, 10) + 9)
+                        if pslot == 0:
+                            moff = self.r0
+                        elif pslot == 1:
+                            moff = self.r1
+                            self.r1 = self.r0
+                            self.r0 = moff
+                        elif pslot == 2:
+                            moff = self.r2
+                            self.r2 = self.r0
+                            self.r0 = moff
+                        else:
+                            extra = _LZX_EXTRA_BITS[pslot]
+                            if self.block_type == 2 and extra >= 3:
+                                assert self.aligned_tbl is not None
+                                afs, afl, asl = self.aligned_tbl
+                                vbits = br.read(extra - 3) << 3
+                                abits = _decode_lzx_sym(br, afs, afl, asl, 7)
+                                foff = _LZX_POS_BASE[pslot] + vbits + abits
+                            else:
+                                foff = _LZX_POS_BASE[pslot] + br.read(extra)
+                            moff = foff - 2
+                            self.r2, self.r1, self.r0 = self.r1, self.r0, moff
+                        src = (self.win_pos - moff) & self.window_mask
+                        for _ in range(mlen):
+                            b = self.window[src]
+                            src = (src + 1) & self.window_mask
+                            self.window[self.win_pos] = b
+                            self.win_pos = (self.win_pos + 1) & self.window_mask
+                            out.append(b)
+                        produced += mlen
+                self.block_remaining -= produced
+
+        return self._intel_e8_decode(out[:expected_size])
+
+
 def decompress_cab_folder(cab: CabArchive, folder_index: int, *, max_bytes: int = DEFAULT_MAX_ARCHIVE_OUTPUT) -> bytes:
-    """Decompress a ``NONE`` or ``MSZIP`` CAB folder purely in Python stdlib."""
+    """Decompress a ``NONE``, ``MSZIP``, or ``LZX`` CAB folder purely in Python stdlib."""
     if folder_index < 0 or folder_index >= len(cab.folders):
         raise LegacyArchiveError(f"{cab.source}: invalid folder index {folder_index}")
     folder = cab.folders[folder_index]
-    if folder.comp_type not in ("NONE", "MSZIP"):
+    if folder.comp_type not in ("NONE", "MSZIP", "LZX"):
         raise LegacyArchiveError(
             f"{cab.source}: folder {folder_index} uses {folder.comp_type} (opaque_compressed_bytes)"
         )
@@ -246,6 +529,10 @@ def decompress_cab_folder(cab: CabArchive, folder_index: int, *, max_bytes: int 
     pos = folder.data_offset
     out = bytearray()
     prev_dict = b""
+    lzx_dec: Optional[_LzxDecompressor] = None
+    if folder.comp_type == "LZX":
+        win_bits = (folder.comp_type_raw >> 8) & 0x1F
+        lzx_dec = _LzxDecompressor(win_bits)
     for blk_idx in range(folder.data_block_count):
         if pos + 8 + cb_cf_data > len(buf):
             raise LegacyArchiveError(f"{cab.source}: truncated CFDATA block {blk_idx}")
@@ -257,6 +544,9 @@ def decompress_cab_folder(cab: CabArchive, folder_index: int, *, max_bytes: int 
         pos += cb_data
         if folder.comp_type == "NONE":
             dec = payload
+        elif folder.comp_type == "LZX":
+            assert lzx_dec is not None
+            dec = lzx_dec.decompress_chunk(payload, cb_uncomp)
         else:
             if len(payload) < 2 or payload[:2] != b"CK":
                 raise LegacyArchiveError(f"{cab.source}: MSZIP block {blk_idx} missing 'CK' marker")
@@ -664,12 +954,23 @@ def parse_lha(data: bytes, *, source: str = "<memory>") -> LhaArchive:
     )
 
 
+_LHA_DICT_BITS: Dict[str, int] = {
+    "-lh5-": 13,
+    "-lh6-": 15,
+    "-lh7-": 16,
+}
+
+
 def decompress_lha_member(member: LhaMember) -> Tuple[bytes, bool]:
-    """Decompress an LHA ``-lh0-`` or ``-lh5-`` member and verify its CRC-16."""
+    """Decompress an LHA ``-lh0-``/``-lh5-``/``-lh6-``/``-lh7-`` member and verify its CRC-16."""
     if member.method in ("-lh0-", "-lhd-"):
         dec = member.raw_compressed[: member.uncompressed_size]
-    elif member.method == "-lh5-":
-        dec = decompress_lha_lh5(member.raw_compressed, member.uncompressed_size, dict_bits=13)
+    elif member.method in _LHA_DICT_BITS:
+        dec = decompress_lha_lh5(
+            member.raw_compressed,
+            member.uncompressed_size,
+            dict_bits=_LHA_DICT_BITS[member.method],
+        )
     else:
         raise LegacyArchiveError(f"Unsupported LHA method {member.method!r} for {member.name!r}")
     return dec, (crc16_arc(dec) == member.crc16)

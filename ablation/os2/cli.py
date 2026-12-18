@@ -8,6 +8,7 @@ import struct
 
 from .lx import LxError, parse_lx, read_lx
 from .ne import NeError, parse_ne, read_ne, resolve_cross_module_imports
+from .omf_lib import OmfLibError, open_omf_lib
 from .ordinals import Os2ExportIndex, resolve_lx_imports
 from .savedskf import (
     SaveDskFError,
@@ -200,6 +201,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan-dir")
     p_scan.add_argument("directory")
     p_scan.set_defaults(handler=_scan_dir)
+
+    def _omf_info(args) -> int:
+        arc = open_omf_lib(args.input)
+        _print(arc.to_dict(include_modules=not args.summary_only, limit=args.limit))
+        return 0
+
+    p_omf = sub.add_parser("omf-info", help="parse an Intel/OS2 x86 OMF .LIB static library or .OBJ module")
+    p_omf.add_argument("input")
+    p_omf.add_argument("--summary-only", action="store_true")
+    p_omf.add_argument("--limit", type=int, default=200)
+    p_omf.set_defaults(handler=_omf_info)
     return parser
 
 
@@ -208,7 +220,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
-    except (NeError, LxError, SaveDskFError, OSError, ValueError) as error:
+    except (NeError, LxError, SaveDskFError, OmfLibError, OSError, ValueError) as error:
         parser.exit(2, f"error: {error}\n")
 
 

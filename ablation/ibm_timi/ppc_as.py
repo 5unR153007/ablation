@@ -279,6 +279,8 @@ def _known(word: int, offset: int, mnemonic: str, operands: list[object], operan
 
 def decode_ppc_instruction(word: int, offset: int = 0) -> dict[str, object]:
     """Decode one 32-bit big-endian PowerPC Book I instruction word."""
+    if word in (0x00000000, 0xFFFFFFFF):
+        return _unknown(word, offset)
     op = (word >> 26) & 0x3F
     rt = (word >> 21) & 0x1F
     ra = (word >> 16) & 0x1F

@@ -50,29 +50,50 @@ from pathlib import Path
 from typing import Dict, Iterator, Tuple
 
 AIAMAG = b"<bigaf>\n"
-ARFMAG = b"`\n"       # 0x60 0x0a — member trailer after name
+AIAMAG_SMALL = b"<aiaff>\n"
+ARFMAG = b"`\n"       # 0x60 0x0a: member trailer after name
 
-_FL_HDR_SIZE   = 128   # global header size
-_AR_HDR_FIXED  = 112   # fixed fields before the name
+_BIGAF_FL_HDR_SIZE  = 128   # <bigaf> global header size
+_BIGAF_AR_HDR_FIXED = 112   # <bigaf> fixed member header before name
+_AIAFF_FL_HDR_SIZE  = 68    # <aiaff> global header size (8 + 5 * 12)
+_AIAFF_AR_HDR_FIXED = 88    # <aiaff> fixed member header before name (7 * 12 + 4)
+
+
+def is_aix_archive(data: bytes) -> bool:
+    """Return True if data starts with an AIX <bigaf> or <aiaff> archive magic."""
+    return data.startswith(AIAMAG) or data.startswith(AIAMAG_SMALL)
 
 
 class AixBigArExtractor:
-    """Extract XCOFF members from an AIX big archive (<bigaf> format).
+    """Extract XCOFF members from an AIX <bigaf> or classic <aiaff> archive.
 
-    Supports both XCOFF32 and XCOFF64 members; returns raw bytes for each.
+    Supports XCOFF32 (0x01DF), XCOFF64 (0x01F7), and legacy XCOFF64 (0x01EF)
+    members; returns raw bytes for each.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, data: bytes | None = None) -> None:
         self.path = path
-        with open(path, "rb") as fh:
-            self._data = fh.read()
-        if not self._data.startswith(AIAMAG):
-            raise ValueError(f"Not an AIX big archive (magic={self._data[:8]!r})")
+        if data is None:
+            with open(path, "rb") as fh:
+                self._data = fh.read()
+        else:
+            self._data = data
+        if self._data.startswith(AIAMAG):
+            self.archive_format = "bigaf"
+        elif self._data.startswith(AIAMAG_SMALL):
+            self.archive_format = "aiaff"
+        else:
+            raise ValueError(f"Not an AIX archive (magic={self._data[:8]!r})")
 
     @classmethod
     def from_path(cls, path: str) -> Dict[str, bytes]:
         """Return {member_name: bytes} for all extractable members."""
         return {name: data for name, data in cls(path).extract()}
+
+    @classmethod
+    def from_bytes(cls, data: bytes, path: str = "<memory>") -> Dict[str, bytes]:
+        """Return {member_name: bytes} for an in-memory AIX archive."""
+        return {name: mdata for name, mdata in cls(path, data=data).extract()}
 
     # ------------------------------------------------------------------
     # Header parsing helpers
@@ -87,6 +108,11 @@ class AixBigArExtractor:
 
     def _global_header(self) -> Tuple[int, int]:
         """Return (first_member_offset, last_member_offset)."""
+        if self.archive_format == "aiaff":
+            # <aiaff>\n (8) + fl_memoff(12) + fl_gstoff(12) + fl_fstmoff(12) + fl_lstmoff(12) + fl_freeoff(12)
+            fstmoff = self._int(32, 12)
+            lstmoff = self._int(44, 12)
+            return fstmoff, lstmoff
         fstmoff = self._int(0x44, 20)
         lstmoff = self._int(0x58, 20)
         return fstmoff, lstmoff
@@ -97,11 +123,18 @@ class AixBigArExtractor:
         Returns (name, data_offset, nxtoff, member_bytes).
         """
         d = self._data
-        ar_size   = self._int(offset + 0x00, 20)
-        ar_nxtoff = self._int(offset + 0x14, 20)
-        ar_namlen = self._int(offset + 0x6C, 4)
+        if self.archive_format == "aiaff":
+            # ar_size(12) + ar_nxtmem(12) + ar_prvmem(12) + ar_date(12) + ar_uid(12) + ar_gid(12) + ar_mode(12) + ar_namlen(4) = 88 bytes
+            ar_size   = self._int(offset + 0, 12)
+            ar_nxtoff = self._int(offset + 12, 12)
+            ar_namlen = self._int(offset + 84, 4)
+            name_start = offset + 88
+        else:
+            ar_size   = self._int(offset + 0x00, 20)
+            ar_nxtoff = self._int(offset + 0x14, 20)
+            ar_namlen = self._int(offset + 0x6C, 4)
+            name_start = offset + _BIGAF_AR_HDR_FIXED
 
-        name_start = offset + _AR_HDR_FIXED
         name = d[name_start: name_start + ar_namlen].decode("ascii", errors="replace")
 
         # data starts after: fixed_header + name + optional_null_pad + ar_fmag(2)
@@ -161,7 +194,7 @@ class AixBigArExtractor:
         raise KeyError(f"Member {name!r} not found in {self.path}")
 
     def xcoff_members(self) -> Iterator[Tuple[str, bytes]]:
-        """Yield only members whose magic is XCOFF32 (0x01DF) or XCOFF64 (0x01F7)."""
+        """Yield only members whose magic is XCOFF32 (0x01DF) or XCOFF64 (0x01F7/0x01EF)."""
         for name, data in self.extract():
-            if len(data) >= 2 and data[:2] in (b"\x01\xdf", b"\x01\xf7"):
+            if len(data) >= 2 and data[:2] in (b"\x01\xdf", b"\x01\xf7", b"\x01\xef"):
                 yield name, data
