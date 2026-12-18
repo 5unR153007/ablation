@@ -534,6 +534,193 @@ def _find_anchor_step(
     return steps[0]
 
 
+DEFAULT_RE_LABEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    "CRYPTO_AUTH": ("CR", "CRY", "CRYP", "CRYPTO", "AUTH", "HMAC", "TLS", "SSL"),
+    "DATABASE_SQL": ("DB", "SQL", "DATA", "DATAB", "DATABASE", "QBE", "ODBC"),
+    "DIAGNOSTIC_LOG": ("DI", "DIA", "DIAG", "DIAGN", "LOG", "TRACE", "ERR"),
+    "FILE_IO": ("FI", "FIL", "FILE", "FS", "IO", "DISK", "STREAM"),
+    "MEMORY_MGR": ("ME", "MEM", "ALLOC", "HEAP", "SHM", "POOL", "MMAP"),
+    "NET_IPC_RPC": ("NE", "NET", "IP", "IPC", "RP", "RPC", "SOCK", "TCP", "HTTP"),
+    "PARSER": ("PA", "PAR", "PARS", "PARSE", "LEX", "TOKEN", "FMT"),
+    "AMBIGUOUS_STRIPPED": ("AM", "AMB", "AMBIG", "ST", "STR", "UNK", "UNKN"),
+}
+
+
+def _clean_bpe_token(token: str) -> str:
+    """Strip common BPE boundary markers (leading space, SentencePiece _, byte-BPE G-dot)."""
+    cleaned = str(token or "").strip()
+    cleaned = cleaned.lstrip("\u2581\u0120\"'`[{(:")
+    cleaned = cleaned.rstrip("\"'`]}):,.;")
+    return cleaned.upper()
+
+
+def aggregate_bpe_label_distribution(
+    top_entries: Sequence[Any],
+    labels: Sequence[str],
+    *,
+    predicted_label: str | None = None,
+    prefix_aliases: Mapping[str, Sequence[str]] | None = None,
+    inputs_are_probs: bool = False,
+) -> dict[str, Any]:
+    """Align first-token BPE subword probabilities onto canonical multi-token class labels.
+
+    Solves cross-tokenizer mismatch (e.g., Qwen4 emitting ``'DI'`` with p=0.992 for
+    ``DIAGNOSTIC_LOG`` while a peer model emits the full label ``DIAGNOSTIC_LOG``) so
+    Theorem 15 Kloster-Jensen Brier divergence D_K operates on exact label-aligned simplices.
+    """
+    canon_labels = [str(lbl).strip().upper() for lbl in labels if str(lbl).strip()]
+    if not canon_labels:
+        raise ValueError("labels must be non-empty")
+
+    active_top: Sequence[Any] = top_entries
+    if (
+        top_entries
+        and isinstance(top_entries[0], Mapping)
+        and "top_logprobs" in top_entries[0]
+    ):
+        clean_steps = extract_answer_token_distributions(top_entries)  # type: ignore[arg-type]
+        if clean_steps:
+            _, active_top = _find_anchor_step(clean_steps)
+        else:
+            active_top = ()
+
+    simplex = reconstruct_topk_simplex(
+        active_top,
+        vocab_size=max(len(active_top), len(canon_labels), 1),
+        inputs_are_probs=inputs_are_probs,
+    )
+
+    alias_map: dict[str, set[str]] = {lbl: set() for lbl in canon_labels}
+    for lbl in canon_labels:
+        for pref in DEFAULT_RE_LABEL_PREFIXES.get(lbl, ()):
+            alias_map[lbl].add(pref.upper())
+        if prefix_aliases and lbl in prefix_aliases:
+            for pref in prefix_aliases[lbl]:
+                if str(pref).strip():
+                    alias_map[lbl].add(str(pref).strip().upper())
+
+    raw_mass: dict[str, float] = {lbl: 0.0 for lbl in canon_labels}
+    token_mappings: list[dict[str, Any]] = []
+    unmatched_mass = 0.0
+
+    for tok, prob in zip(simplex.tokens, simplex.probs):
+        norm = _clean_bpe_token(tok)
+        matched_label: str | None = None
+        match_kind = "unmatched"
+        if norm:
+            # 1. Exact label match
+            if norm in raw_mass:
+                matched_label = norm
+                match_kind = "exact"
+            else:
+                # 2. Unambiguous prefix of a canonical label (len >= 2)
+                if len(norm) >= 2:
+                    prefix_hits = [lbl for lbl in canon_labels if lbl.startswith(norm)]
+                    if len(prefix_hits) == 1:
+                        matched_label = prefix_hits[0]
+                        match_kind = "label_prefix"
+                # 3. Explicit BPE prefix alias lookup
+                if matched_label is None:
+                    alias_hits = [
+                        lbl for lbl in canon_labels
+                        if norm in alias_map[lbl]
+                        or (len(norm) >= 2 and any(a.startswith(norm) or norm.startswith(a) for a in alias_map[lbl] if len(a) >= 2))
+                    ]
+                    if len(alias_hits) == 1:
+                        matched_label = alias_hits[0]
+                        match_kind = "bpe_alias"
+                # 4. Single-char prefix only if completely unique across labels
+                if matched_label is None and len(norm) == 1 and norm.isalpha():
+                    one_hits = [lbl for lbl in canon_labels if lbl.startswith(norm)]
+                    if len(one_hits) == 1:
+                        matched_label = one_hits[0]
+                        match_kind = "unique_initial"
+                # 5. Tie-break against known full predicted_label if consistent
+                if matched_label is None and predicted_label:
+                    pred_u = str(predicted_label).strip().upper()
+                    if pred_u in raw_mass and (pred_u.startswith(norm) or norm in alias_map.get(pred_u, set())):
+                        matched_label = pred_u
+                        match_kind = "predicted_tiebreak"
+
+        if matched_label is not None:
+            raw_mass[matched_label] += prob
+        else:
+            unmatched_mass += prob
+        token_mappings.append(
+            {
+                "token": tok,
+                "normalized": norm,
+                "prob": round(prob, 8),
+                "mapped_label": matched_label,
+                "match_kind": match_kind,
+            }
+        )
+
+    matched_mass = sum(raw_mass.values())
+    if matched_mass > 0.0:
+        label_probs = {lbl: raw_mass[lbl] / matched_mass for lbl in canon_labels}
+    else:
+        unif = 1.0 / float(len(canon_labels))
+        label_probs = {lbl: unif for lbl in canon_labels}
+
+    top_label = max(canon_labels, key=lambda lbl: label_probs[lbl])
+    return {
+        "labels": canon_labels,
+        "label_probs": {lbl: round(label_probs[lbl], 8) for lbl in canon_labels},
+        "raw_label_mass": {lbl: round(raw_mass[lbl], 8) for lbl in canon_labels},
+        "top_label": top_label,
+        "top_prob": round(label_probs[top_label], 8),
+        "matched_mass": round(matched_mass, 8),
+        "unmatched_mass": round(unmatched_mass, 8),
+        "p_tail": round(simplex.p_tail, 8),
+        "token_mappings": token_mappings,
+    }
+
+
+def cross_family_label_divergence(
+    primary_label_probs: Mapping[str, float],
+    peer_label_or_probs: str | Mapping[str, float],
+    labels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compute exact normalized Brier divergence D_K(p, q) = 0.5 * ||p - q||_2^2 on aligned labels."""
+    if labels is None:
+        key_set = set(primary_label_probs.keys())
+        if isinstance(peer_label_or_probs, Mapping):
+            key_set.update(peer_label_or_probs.keys())
+        elif str(peer_label_or_probs).strip():
+            key_set.add(str(peer_label_or_probs).strip().upper())
+        canon = sorted(str(k).strip().upper() for k in key_set)
+    else:
+        canon = [str(k).strip().upper() for k in labels]
+
+    p_raw = {k: max(0.0, float(primary_label_probs.get(k, 0.0))) for k in canon}
+    p_sum = sum(p_raw.values())
+    p_vec = {k: (p_raw[k] / p_sum if p_sum > 0.0 else 1.0 / len(canon)) for k in canon}
+
+    if isinstance(peer_label_or_probs, Mapping):
+        q_raw = {k: max(0.0, float(peer_label_or_probs.get(k, 0.0))) for k in canon}
+        q_sum = sum(q_raw.values())
+        q_vec = {k: (q_raw[k] / q_sum if q_sum > 0.0 else 1.0 / len(canon)) for k in canon}
+        peer_top = max(canon, key=lambda k: q_vec[k])
+    else:
+        peer_top = str(peer_label_or_probs).strip().upper()
+        q_vec = {k: (1.0 if k == peer_top else 0.0) for k in canon}
+        if sum(q_vec.values()) == 0.0:
+            q_vec = {k: 1.0 / len(canon) for k in canon}
+
+    l2_sq = sum((p_vec[k] - q_vec[k]) ** 2 for k in canon)
+    d_k = 0.5 * l2_sq
+    primary_top = max(canon, key=lambda k: p_vec[k])
+    return {
+        "primary_top": primary_top,
+        "peer_top": peer_top,
+        "agree": primary_top == peer_top,
+        "d_k": round(d_k, 8),
+        "raw_brier_l2_sq": round(l2_sq, 8),
+        "labels": canon,
+    }
+
+
 def evaluate_whitebox_gate(
     top_logprobs_or_steps: Sequence[Any],
     config: WhiteBoxGateConfig | None = None,

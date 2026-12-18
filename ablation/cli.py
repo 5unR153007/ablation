@@ -1940,6 +1940,64 @@ def _synthesize_binary_triage_context(binary_path: str, va_arg: str | None = Non
     return "\n\n".join(prompt_parts), context
 
 
+def cmd_prc(args):
+    from ablation.parsers.palmos_prc import open_palmos_prc
+
+    img = open_palmos_prc(args.input)
+    payload = img.to_dict(include_resources=not args.summary_only)
+    if args.disasm_code is not None:
+        payload["code_disassembly"] = img.disassemble_code_resource(
+            res_id=args.disasm_code,
+            max_insns=args.max_insns,
+        )
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_zoe_re(args):
+    from ablation.zoe_stem.re_pipeline import ZoeReConfig, triage_binary, triage_function
+
+    cfg = ZoeReConfig(
+        qwen_url=args.qwen_url,
+        ollama_url=args.ollama_url,
+        qwen_model=args.qwen_model,
+        ollama_model=args.ollama_model,
+        offline=bool(args.offline),
+        window=int(args.window),
+    )
+    if args.va is not None:
+        payload = triage_function(args.binary, va=int(args.va, 0), config=cfg)
+    else:
+        payload = triage_binary(args.binary, max_functions=int(args.max_functions), config=cfg)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        if "results" in payload:
+            print(
+                f"Zoe+Ablation RE: {payload['binary_name']} ({payload['arch']}) "
+                f"analyzed={payload['analyzed_count']} local_commits={payload['local_commit_count']} "
+                f"escalations={payload['escalate_count']} merkle={payload['merkle_root'][:16]}..."
+            )
+            for item in payload["results"]:
+                nv = item["neural_verdict"]
+                print(
+                    f"  {item['va']} {item['func_name']}: action={nv['action']} "
+                    f"label={nv['predicted_label'] or 'OFFLINE'} "
+                    f"slice_cut={item['slice_reduction_pct']}% "
+                    f"suppressed_traces={len(item['suppressed_trace_callees'])}"
+                )
+        else:
+            nv = payload["neural_verdict"]
+            print(
+                f"Zoe+Ablation RE: {payload['binary_name']}::{payload['func_name']} ({payload['arch']} @ {payload['va']}) "
+                f"action={nv['action']} label={nv['predicted_label'] or 'OFFLINE'} "
+                f"slice_cut={payload['slice_reduction_pct']}% "
+                f"suppressed_traces={len(payload['suppressed_trace_callees'])} "
+                f"merkle={payload['merkle_receipt']['receipt_sha384'][:16]}..."
+            )
+    return 0
+
+
 def cmd_zoe(args):
     import shlex
     from ablation.a11y_cli import format_heading, format_status_line, resolve_accessibility, strip_ansi
@@ -2989,8 +3047,8 @@ def main():
     p_xar.set_defaults(func=cmd_xar)
 
     # ibm-zos
-    p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, SMP/E, DB2 DBRM, S/390 load module, OMF object deck, SECEX, and side-deck analysis')
-    p_zos.add_argument('arguments', nargs=argparse.REMAINDER, help='netdata-list, smpe-info, dbrm-inspect, image-info, disassemble, functions, callgraph, obj-link, secex-info, or sid-* arguments')
+    p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, SMP/E, DB2 DBRM, Compiled REXX, S/390 load module, OMF object deck, SECEX, and side-deck analysis')
+    p_zos.add_argument('arguments', nargs=argparse.REMAINDER, help='netdata-list, smpe-info, dbrm-inspect, rexx-info, image-info, disassemble, functions, callgraph, obj-link, secex-info, or sid-* arguments')
     p_zos.set_defaults(func=cmd_ibm_zos)
 
     # ibm-timi
@@ -3032,6 +3090,28 @@ def main():
     p_sfx = sub.add_parser('sfx', help='Unified SFX payload carver, InstallShield ISc(, IBM ZZ0100, and OS/2 PACK/PACK2 analyzer')
     p_sfx.add_argument('arguments', nargs=argparse.REMAINDER, help='carve, iscab-info, zz-info, or pack2-info arguments')
     p_sfx.set_defaults(func=cmd_sfx)
+
+    # prc (PalmOS 68k Resource Database)
+    p_prc = sub.add_parser('prc', help='PalmOS 68k .prc resource database analyzer and Motorola 68000 code disassembler')
+    p_prc.add_argument('input', help='path to PalmOS .prc database')
+    p_prc.add_argument('--summary-only', action='store_true', help='omit per-resource table')
+    p_prc.add_argument('--disasm-code', type=int, default=None, help='disassemble M68K code resource ID (e.g. 1)')
+    p_prc.add_argument('--max-insns', type=int, default=64, help='maximum M68K instructions to disassemble (default: 64)')
+    p_prc.set_defaults(func=cmd_prc)
+
+    # zoe-re (Unified Zoe + Ablation multi-ISA static comprehension pipeline)
+    p_zoe_re = sub.add_parser('zoe-re', parents=[a11y_sub], help='Unified Zoe + Ablation multi-ISA static RE pipeline (CellGemma + Edmonds-Karp + Eq.16/17 + Thm 15)')
+    p_zoe_re.add_argument('binary', help='target binary file (ELF, PE, SunOS a.out, XCOFF, SOM, ECOFF, etc.)')
+    p_zoe_re.add_argument('--va', default=None, help='specific function virtual address (hex, e.g. 0x10027370)')
+    p_zoe_re.add_argument('--max-functions', type=int, default=3, help='max functions to analyze when --va is omitted (default: 3)')
+    p_zoe_re.add_argument('--window', type=int, default=512, help='disassembly window in bytes (default: 512)')
+    p_zoe_re.add_argument('--offline', action='store_true', help='deterministic offline Gear-1 + CellGemma + Edmonds-Karp mode (zero HTTP)')
+    p_zoe_re.add_argument('--qwen-url', default='http://127.0.0.1:8088/v1/chat/completions', help='loopback Qwen4 white-box endpoint')
+    p_zoe_re.add_argument('--ollama-url', default='http://127.0.0.1:11434/api/chat', help='loopback Ollama peer endpoint')
+    p_zoe_re.add_argument('--qwen-model', default='qwen4', help='local Qwen4 model name')
+    p_zoe_re.add_argument('--ollama-model', default='gemma4:e4b', help='local Ollama peer model name')
+    p_zoe_re.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_zoe_re.set_defaults(func=cmd_zoe_re)
 
     # search
     p_search = sub.add_parser('search', help='semantic function search')

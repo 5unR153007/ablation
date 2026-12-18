@@ -108,7 +108,12 @@ class I386AbsoluteXrefScanner:
         import lief
         result = XrefResult(path=self._path)
 
-        binary = lief.parse(self._path)
+        if hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
+            _off_lvl = getattr(lief.logging.LEVEL, "OFF", lief.logging.LEVEL.CRITICAL)
+            with lief.logging.level_scope(_off_lvl):
+                binary = lief.parse(self._path)
+        else:
+            binary = lief.parse(self._path)
         if binary is None:
             return result
 

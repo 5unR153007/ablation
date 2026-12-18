@@ -227,7 +227,8 @@ def _quiet_lief_scope():
             category=RuntimeWarning,
         )
         if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
-            with lief.logging.level_scope(lief.logging.LEVEL.CRITICAL):
+            _off_lvl = getattr(lief.logging.LEVEL, "OFF", lief.logging.LEVEL.CRITICAL)
+            with lief.logging.level_scope(_off_lvl):
                 yield
         else:
             yield
@@ -300,7 +301,8 @@ def _is_dos_sys_header(data: bytes) -> bool:
 
 
 def _is_sunos_aout_header(data: bytes) -> bool:
-    return len(data) >= 32 and struct.unpack_from('>I', data, 0)[0] == 0x01030107
+    from ablation.sunos import is_sunos_sparc_aout
+    return is_sunos_sparc_aout(data)
 
 
 def _is_zos_s390_header(data: bytes) -> bool:
@@ -390,6 +392,12 @@ def _elf_arch(data: bytes) -> str:
                 return 'arm32'
             if pe_mach == 0xAA64:
                 return 'arm64'
+            if pe_mach in (0x0162, 0x0166, 0x0168, 0x0266, 0x0366, 0x0466):
+                return 'mips32'
+            if pe_mach in (0x01A2, 0x01A3, 0x01A4):
+                return 'sh3'
+            if pe_mach in (0x01A6, 0x01A8):
+                return 'sh4'
             if pe_mach == 0x014C:
                 return 'x86_32'
             if pe_mach == 0x8664:
@@ -705,7 +713,7 @@ class WindowAnalyzer:
             self._load_dos_sys()
         elif data and _is_chrp_boot_header(data):
             self._load_chrp_boot()
-        elif self.arch in ('mips32', 'mips64') and data:
+        elif self.arch in ('mips32', 'mips64') and data and data[:4] == b'\x7fELF':
             self._load_mips()
         elif _LIEF_OK and data:
             self._load_lief()
@@ -1158,8 +1166,8 @@ class WindowAnalyzer:
         aout = parse_aout(self.data, self.path or '<memory>')
         self.base_va = aout.text_base
         self._is_pie = False
-        self._sections = [(aout.text_base, 32, aout.header.text_size)]
-        self._text_start = aout.text_base
+        self._sections = [(aout.text_base, aout.text_file_offset, aout.header.text_size)]
+        self._text_start = aout.code_start_va
         self._text_end = aout.text_base + aout.header.text_size
         if aout.data_bytes:
             _extract_strings_into(aout.data_bytes, aout.data_base, self.strings)
@@ -1169,6 +1177,8 @@ class WindowAnalyzer:
                 starts.add(sym.value)
                 self._sym_names[sym.value] = sym.name
                 self.plt[sym.value] = sym.name
+        if not aout.symbols:
+            starts.update(aout.sparc_prologue_vas())
         self._func_starts = starts
 
     def _load_dos_sys(self) -> None:
@@ -1963,8 +1973,12 @@ class WindowAnalyzer:
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_16)
             elif self.arch in ('mips32', 'mips64'):
                 mode = capstone.CS_MODE_MIPS32 if self.arch == 'mips32' else capstone.CS_MODE_MIPS64
-                endian = capstone.CS_MODE_BIG_ENDIAN if self.data[5] == 2 else capstone.CS_MODE_LITTLE_ENDIAN
+                is_elf_be = self.data[:4] == b'\x7fELF' and len(self.data) > 5 and self.data[5] == 2
+                endian = capstone.CS_MODE_BIG_ENDIAN if is_elf_be else capstone.CS_MODE_LITTLE_ENDIAN
                 self._md = capstone.Cs(capstone.CS_ARCH_MIPS, mode | endian)
+            elif self.arch in ('sh3', 'sh4'):
+                sh_mode = capstone.CS_MODE_SH4A if self.arch == 'sh4' else capstone.CS_MODE_SH3
+                self._md = capstone.Cs(capstone.CS_ARCH_SH, sh_mode | capstone.CS_MODE_LITTLE_ENDIAN)
             elif self.arch == 'ppc64le':
                 self._md = capstone.Cs(capstone.CS_ARCH_PPC,
                                        capstone.CS_MODE_64 | capstone.CS_MODE_LITTLE_ENDIAN)
@@ -1974,13 +1988,13 @@ class WindowAnalyzer:
             else:
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
             self._md.detail = False
-            if self.arch == 'arm32':
+            if self.arch in ('arm32', 'sh3', 'sh4'):
                 self._md.skipdata = True
         return self._md
 
     def _va_to_offset(self, va: int) -> int:
-        if self.arch in ('mips32', 'mips64'):
-            for section in getattr(self, '_mips_sections', []):
+        if self.arch in ('mips32', 'mips64') and getattr(self, '_mips_sections', None):
+            for section in self._mips_sections:
                 start = section.header.sh_addr
                 if start <= va < start + section.header.sh_size:
                     return section.header.sh_offset + va - start

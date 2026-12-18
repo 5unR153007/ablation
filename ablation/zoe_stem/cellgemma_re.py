@@ -56,6 +56,50 @@ DEFAULT_RUNTIME_BASELINE: Dict[str, float] = {
     "IOCTL_RAW_POINTER": 0.02,
 }
 
+# Enterprise middleware tracing/logging wrapper substrings collapsed into Stage-0
+# LOG_PRINT_INFO boilerplate so call graphs keep domain semantics dominant.
+ENTERPRISE_TRACE_SYMBOLS: Tuple[str, ...] = (
+    "cmnlogfunc",
+    "trace_preloadformatwithparentandtype",
+    "trace_output_v2",
+    "trace_init",
+    "trace_close",
+    "trace_message",
+    "trace_write",
+    "outputdebugstring",
+    "__0froutputdebugstringpcc",
+    "write_output_msg",
+    "log_error",
+    "log_debug",
+    "log_trace",
+    "udt_err_printf",
+    "dbgprintf",
+)
+
+
+def is_enterprise_trace_symbol(name: str) -> bool:
+    """Return True when a symbol name matches a known enterprise trace/log wrapper."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in ENTERPRISE_TRACE_SYMBOLS)
+
+
+def filter_enterprise_trace_callees(
+    callees: Sequence[str],
+) -> Tuple[List[str], List[str]]:
+    """Split callees into (domain_callees, suppressed_trace_callees)."""
+    domain: List[str] = []
+    suppressed: List[str] = []
+    for raw in callees:
+        sym = str(raw)
+        if is_enterprise_trace_symbol(sym):
+            suppressed.append(sym)
+        else:
+            domain.append(sym)
+    return domain, suppressed
+
+
 _SYMBOL_TO_PRIMITIVE: Tuple[Tuple[Tuple[str, ...], str, float], ...] = (
     (("strcpy", "strcat", "sprintf", "vsprintf", "gets", "memcpy", "bcopy"), "STACK_COPY_SINK", 0.92),
     (("system", "popen", "execve", "execl", "execvp", "shellexecute", "createprocess"), "CMD_EXEC_SINK", 0.96),
@@ -72,6 +116,7 @@ _SYMBOL_TO_PRIMITIVE: Tuple[Tuple[Tuple[str, ...], str, float], ...] = (
     (("memset", "bzero"), "LIBC_MEMSET_ZERO", 0.72),
     (("strlen",), "LIBC_STRLEN", 0.70),
     (("pthread_mutex", "spin_lock", "mutex_lock"), "MUTEX_LOCK_UNLOCK", 0.54),
+    (ENTERPRISE_TRACE_SYMBOLS, "LOG_PRINT_INFO", 0.68),
 )
 
 
@@ -290,14 +335,24 @@ class CellGemmaResidualAnalyzer:
         imports: Sequence[str] = (),
         strings: Sequence[str] = (),
         disasm: str = "",
+        suppress_enterprise_traces: bool = True,
     ) -> Dict[str, Any]:
+        suppressed_traces: List[str] = []
+        active_callees: Sequence[str] = callees
+        if suppress_enterprise_traces and callees:
+            active_callees, suppressed_traces = filter_enterprise_trace_callees(callees)
         profile = self.extract_primitive_profile(
-            callees=callees,
+            callees=active_callees,
             imports=imports,
             strings=strings,
             disasm=disasm,
         )
-        return self.analyze_residuals(profile)
+        if suppressed_traces:
+            profile["LOG_PRINT_INFO"] = max(profile.get("LOG_PRINT_INFO", 0.0), 0.68)
+        result = self.analyze_residuals(profile)
+        result["suppressed_trace_callees"] = suppressed_traces
+        result["domain_callees"] = list(active_callees)
+        return result
 
 
 class TemporalSequenceCascade:
@@ -386,7 +441,10 @@ __all__ = [
     "CFGMinCutDominatorEngine",
     "CellGemmaResidualAnalyzer",
     "DEFAULT_RUNTIME_BASELINE",
+    "ENTERPRISE_TRACE_SYMBOLS",
     "TemporalSequenceCascade",
     "autonomy_volume",
+    "filter_enterprise_trace_callees",
+    "is_enterprise_trace_symbol",
     "quartic_spectral_concentration",
 ]

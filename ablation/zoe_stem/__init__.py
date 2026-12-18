@@ -35,8 +35,11 @@ from .cellgemma_re import (
     CELLGEMMA_RE_CONTRACT,
     CFGMinCutDominatorEngine,
     CellGemmaResidualAnalyzer,
+    ENTERPRISE_TRACE_SYMBOLS,
     TemporalSequenceCascade,
     autonomy_volume,
+    filter_enterprise_trace_callees,
+    is_enterprise_trace_symbol,
     quartic_spectral_concentration,
 )
 from .zoe_os_runtime import (
@@ -190,12 +193,15 @@ __all__ = [
 
 # --- WHITEBOX_CONTROL_V31 ---
 from .whitebox_control import (
+    DEFAULT_RE_LABEL_PREFIXES,
     CruxSliceResult,
     SimplexSlice,
     WhiteBoxGateConfig,
     WhiteBoxGateVerdict,
     accessible_volume_bounds,
+    aggregate_bpe_label_distribution,
     brier_divergence_bounds,
+    cross_family_label_divergence,
     edmonds_karp_crux_slice,
     evaluate_whitebox_gate,
     extract_answer_token_distributions,
@@ -207,15 +213,21 @@ from .whitebox_control import (
 
 if "__all__" in globals() and isinstance(__all__, list):
     for _v31_sym in (
+        "DEFAULT_RE_LABEL_PREFIXES",
+        "ENTERPRISE_TRACE_SYMBOLS",
         "CruxSliceResult",
         "SimplexSlice",
         "WhiteBoxGateConfig",
         "WhiteBoxGateVerdict",
         "accessible_volume_bounds",
+        "aggregate_bpe_label_distribution",
         "brier_divergence_bounds",
+        "cross_family_label_divergence",
         "edmonds_karp_crux_slice",
         "evaluate_whitebox_gate",
         "extract_answer_token_distributions",
+        "filter_enterprise_trace_callees",
+        "is_enterprise_trace_symbol",
         "layer_cake_functional",
         "quartic_sharpness_bounds",
         "reconstruct_topk_simplex",
@@ -223,6 +235,26 @@ if "__all__" in globals() and isinstance(__all__, list):
     ):
         if _v31_sym not in __all__:
             __all__.append(_v31_sym)
+
+from .re_pipeline import (
+    DEFAULT_RE_TAXONOMY,
+    ZOE_RE_PIPELINE_CONTRACT,
+    ZoeReConfig,
+    build_intra_function_cfg,
+    triage_binary,
+    triage_function,
+)
+
+for _zoe_re_sym in (
+    "DEFAULT_RE_TAXONOMY",
+    "ZOE_RE_PIPELINE_CONTRACT",
+    "ZoeReConfig",
+    "build_intra_function_cfg",
+    "triage_binary",
+    "triage_function",
+):
+    if _zoe_re_sym not in __all__:
+        __all__.append(_zoe_re_sym)
 
 from .zoe_app_bridge import (
     DEFAULT_ZOE_APP_PORT,

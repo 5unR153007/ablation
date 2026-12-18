@@ -1,4 +1,4 @@
-"""Bounded SunOS SPARC OMAGIC a.out symbols, calls, and argument provenance."""
+"""Bounded SunOS SPARC a.out (OMAGIC/NMAGIC/ZMAGIC + dynamic 0x8103010b) symbols, calls, and argument provenance."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,8 +8,29 @@ import struct
 
 MAX_AOUT_BYTES = 67_108_864
 MAGIC_SPARC_OMAGIC = 0x01030107
+MAGIC_SPARC_NMAGIC = 0x01030108
+MAGIC_SPARC_ZMAGIC = 0x0103010B
+MAGIC_SPARC_DYN_OMAGIC = 0x81030107
+MAGIC_SPARC_DYN_NMAGIC = 0x81030108
+MAGIC_SPARC_DYN_ZMAGIC = 0x8103010B
+SUPPORTED_SPARC_MAGICS = frozenset({
+    MAGIC_SPARC_OMAGIC,
+    MAGIC_SPARC_NMAGIC,
+    MAGIC_SPARC_ZMAGIC,
+    MAGIC_SPARC_DYN_OMAGIC,
+    MAGIC_SPARC_DYN_NMAGIC,
+    MAGIC_SPARC_DYN_ZMAGIC,
+})
 TEXT_BASE = 0x2000
 _REGISTER_CLASSES = "goli"
+
+
+def is_sunos_sparc_aout(data: bytes) -> bool:
+    """Return True if data begins with a SunOS 4 SPARC a.out header (static or dynamic)."""
+    if len(data) < 0x20:
+        return False
+    magic = struct.unpack_from(">I", data, 0)[0]
+    return magic in SUPPORTED_SPARC_MAGICS
 
 
 class AoutError(ValueError):
@@ -125,13 +146,63 @@ class SunosAout:
         return hashlib.sha256(self.data).hexdigest()
 
     @property
+    def is_zmagic(self) -> bool:
+        return (self.header.magic & 0xFFFF) == 0x010B
+
+    @property
+    def is_dynamic(self) -> bool:
+        return bool(self.header.magic & 0x80000000)
+
+    @property
+    def text_file_offset(self) -> int:
+        # SunOS 4 SPARC ZMAGIC includes the 32-byte exec header inside page 0 of text.
+        return 0x00 if self.is_zmagic else 0x20
+
+    @property
+    def code_start_va(self) -> int:
+        return self.text_base + (0x20 if self.is_zmagic else 0x00)
+
+    @property
+    def data_file_offset(self) -> int:
+        return self.text_file_offset + self.header.text_size
+
+    @property
+    def data_base(self) -> int:
+        return self.text_base + self.header.text_size
+
+    @property
+    def text_bytes(self) -> bytes:
+        start = self.text_file_offset
+        return self.data[start:start + self.header.text_size]
+
+    @property
+    def data_bytes(self) -> bytes:
+        start = self.data_file_offset
+        return self.data[start:start + self.header.data_size]
+
+    @property
     def format(self) -> str:
-        return "SunOS SPARC OMAGIC a.out, big-endian, 12-byte relocation records"
+        low = self.header.magic & 0xFFFF
+        kind = {0x0107: "OMAGIC", 0x0108: "NMAGIC", 0x010B: "ZMAGIC"}.get(low, f"0x{low:04x}")
+        dyn = " dynamic" if self.is_dynamic else ""
+        return f"SunOS SPARC{dyn} {kind} a.out, big-endian, 12-byte relocation records"
 
     def _text_word(self, va: int) -> int:
-        offset = 0x20 + va - self.text_base
+        offset = self.text_file_offset + (va - self.text_base)
         _bounded(self.data, offset, 4, "text word")
         return struct.unpack_from(">I", self.data, offset)[0]
+
+    def sparc_prologue_vas(self) -> list[int]:
+        """Scan text for canonical SPARC `save %sp, -imm, %sp` function prologues."""
+        vas: list[int] = []
+        start_off = 0x20 if self.is_zmagic else 0
+        t_off = self.text_file_offset
+        t_sz = self.header.text_size
+        for off in range(start_off, t_sz, 4):
+            word = struct.unpack_from(">I", self.data, t_off + off)[0]
+            if (word & 0xFFFFF000) == 0x9DE3B000:
+                vas.append(self.text_base + off)
+        return vas
 
     def calls(self, target: int | None = None) -> list[AoutCall]:
         relocation_by_va = {}
@@ -142,7 +213,8 @@ class SunosAout:
                 raise AoutError(f"duplicate text relocation at {relocation.va:#x}")
             relocation_by_va[relocation.va] = relocation
         calls = []
-        for offset in range(0, self.header.text_size, 4):
+        start_off = 0x20 if self.is_zmagic else 0
+        for offset in range(start_off, self.header.text_size, 4):
             va = self.text_base + offset
             word = self._text_word(va)
             if word >> 30 != 1:
@@ -314,18 +386,21 @@ def parse_aout(data: bytes, source: str = "<bytes>", text_base: int = TEXT_BASE)
         raise AoutError("input is too short for a SunOS a.out header")
     fields = struct.unpack_from(">8I", data, 0)
     magic, text_size, data_size, bss_size, symbol_size, entry, text_reloc_size, data_reloc_size = fields
-    if magic != MAGIC_SPARC_OMAGIC:
+    if magic not in SUPPORTED_SPARC_MAGICS:
         raise AoutError(f"unsupported SunOS SPARC a.out magic {magic:#x}")
     if text_size % 4 or symbol_size % 12 or text_reloc_size % 12 or data_reloc_size % 12:
         raise AoutError("a.out text, symbol, or relocation sizes are not aligned")
     if text_base < 0 or text_base > 0xFFFFFFFF or text_base + text_size > 0x100000000:
         raise AoutError("invalid text base or text size")
-    text_reloc_offset = 0x20 + text_size + data_size
+    is_zmagic = (magic & 0xFFFF) == 0x010B
+    text_offset = 0x00 if is_zmagic else 0x20
+    data_offset = text_offset + text_size
+    text_reloc_offset = data_offset + data_size
     data_reloc_offset = text_reloc_offset + text_reloc_size
     symbol_offset = data_reloc_offset + data_reloc_size
     for label, offset, size in (
-        ("text", 0x20, text_size),
-        ("data", 0x20 + text_size, data_size),
+        ("text", text_offset, text_size),
+        ("data", data_offset, data_size),
         ("text relocations", text_reloc_offset, text_reloc_size),
         ("data relocations", data_reloc_offset, data_reloc_size),
         ("symbols", symbol_offset, symbol_size),

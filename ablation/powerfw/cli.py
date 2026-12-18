@@ -17,7 +17,12 @@ from .chrp import (
 from .mcode import read_mcode_catalog
 from .pseries import is_prep_6xe, is_pseries_flash, read_prep_6xe, read_pseries_flash, scan_prep_modules
 from .stb import PowerFwError, is_stb_container, parse_stb_header
-from .storage_fw import StorageFwError, open_storage_firmware
+from .storage_fw import (
+    StorageFwError,
+    is_ibm_3583_ptimghdr,
+    is_ibm_tucson_tape_fw,
+    open_storage_firmware,
+)
 from .ui3 import (
     DEFAULT_MAX_EXTRACT_BYTES,
     extract_ui3_lids,
@@ -230,6 +235,14 @@ def _cmd_inventory(args: argparse.Namespace) -> int:
             rec = _inspect_iso_summary(p)
             rec["path"] = rel
             records.append(rec)
+        elif is_ibm_tucson_tape_fw(head):
+            st = open_storage_firmware(p)
+            counts["ibm_tucson_a1700d_tape_fw"] += 1
+            records.append(st)
+        elif is_ibm_3583_ptimghdr(head):
+            st = open_storage_firmware(p)
+            counts["ibm_3583_ptimghdr"] += 1
+            records.append(st)
         elif head[:2] == b"\x01\xdf":
             counts["aix_xcoff32"] += 1
             records.append(
@@ -291,7 +304,7 @@ def build_parser(prog: str = "ablation powerfw") -> argparse.ArgumentParser:
     p_psc.add_argument("input", help="path to PReP flash dump or FAT12 SMS image")
     p_psc.set_defaults(handler=_cmd_prep_scan)
 
-    p_st = sub.add_parser("storage-info", help="parse IBM storage controller firmware (357x .fmrz, TS2900 JACK .fmg, 3995 ucode)")
+    p_st = sub.add_parser("storage-info", help="parse IBM storage controller firmware (357x/TS3400 .fmrz, TS2240/TS2350 .ro, 3583 PTIMGHDR, TS2900 JACK .fmg, 3995 ucode)")
     p_st.add_argument("input", help="path to IBM storage firmware image")
     p_st.set_defaults(handler=_cmd_storage_info)
 

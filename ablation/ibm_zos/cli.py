@@ -15,6 +15,7 @@ from .loadmodule import parse_load_image, read_load_image
 from .netdata import extract_dataset, read_netdata
 from .objdeck import read_object_decks
 from .relocation import relocate_image
+from .rexx import read_compiled_rexx
 from .s390 import S390Decoder
 from .secex import read_secex_header
 from .sid import correlate_functions, read_side_deck
@@ -332,6 +333,19 @@ def _secex_info(args):
     return 0
 
 
+def _rexx_info(args):
+    img = read_compiled_rexx(
+        args.input,
+        insns_limit=args.insns_limit,
+        strings_limit=args.strings_limit,
+    )
+    payload = img.to_dict()
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
 def _obj_link(args):
     raw = Path(args.input).read_bytes()
     base = int(args.base, 0)
@@ -455,6 +469,7 @@ def build_parser():
         ("obj-link", _obj_link, "input"),
         ("dbrm-inspect", _dbrm_inspect, "input"),
         ("secex-info", _secex_info, "input"),
+        ("rexx-info", _rexx_info, "input"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
@@ -503,6 +518,10 @@ def build_parser():
     obj_dis.add_argument("--inventory", action="store_true")
     obj_dis.add_argument("--output")
     subparsers.choices["secex-info"].add_argument("--output")
+    rexx_inf = subparsers.choices["rexx-info"]
+    rexx_inf.add_argument("--insns-limit", type=int, default=16)
+    rexx_inf.add_argument("--strings-limit", type=int, default=40)
+    rexx_inf.add_argument("--output")
     obj_lnk = subparsers.choices["obj-link"]
     obj_lnk.add_argument("--mod")
     obj_lnk.add_argument("--base", default="0x10000")
