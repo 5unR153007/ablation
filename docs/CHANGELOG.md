@@ -2,6 +2,17 @@
 
 ---
 
+## v2.97.0 (Session 104 & Book #6 Nielson 1999 Upgrades)
+
+**Book #6 Program Analysis Integration & Four IBM-RE Multi-ISA Tool Gap Closures.**
+
+- Wired Book #6 (Nielson, Nielson & Hankin 1999) into `ablation/analyzers/cfg_builder.py` (`CFG.dominator_tree()` Table C.1 `rPostorder` + `O(1)` rank lookup: `14.73x` speedup on 301-block CFGs, `3.64x` on real IBM `mod_ibm_ldap.so::ldap_init`, `100%` exact `idom` parity), `ablation/zoe_stem/cellgemma_re.py`, and `ablation/zoe_stem/partition_wrapper.py` (`7/7` active deterministic inverse-spine engines, `96.28%` 30-task Merkle corpus savings `16,255 -> 604` tokens, `-89.44%` to `-91.19%` real-IBM 3-Queue SCC worklist reduction).
+- **Gap #1 (`window_analyzer.py`):** Added `_is_mips64_elf_isa()` detecting ELF32 MIPS-III/IV/V/64 and SGI IRIX N32 (`EF_MIPS_ABI2`) `e_flags` so Capstone selects `CS_MODE_MIPS64` + `skipdata=True` (`sgi_mips_i4lmd::LMDPrdAdd` jumped `1 -> 384` lines).
+- **Gap #2 (`insn_m88k.py`, `window_analyzer.py`):** Enabled standalone `M88kDecoder(binary=None)` and wired native `_M88kDisassembler` + `_load_m88k()` (ELF32 BE `e_machine=5` and BCS COFF `0x016D`, zero LIEF stderr, inline `[FUNC_START]` & PLT annotations; `dx_m88k_dxencode` jumped `0 -> 192` MC88100 insns, `-91.2%` worklist cut).
+- **Gap #3 (`re_pipeline.py`):** Added `_classify_cfg_insn()` recognizing PA-RISC `b ,l ...,rp` calls (preserving fallthrough), PA-RISC `cmpb`/`cmpib`/`comb`/`addb`/`movb` conditional branches, `bv`/`be (rp)` returns, 24-byte SOM export-stub traversal, and Motorola `m88k` `.n` delay slots (`mod_ibm_ldap.so::ldap_init` jumped `1 -> 107` reachable blocks, `-96.4%` worklist cut).
+- **Gap #4 (`re_pipeline.py`):** Added cached format-aware symbol/ordinal enrichment (`_enrich_format_symbols()` for HP-UX SOM `$DEBUG$` and OS/2 NE/LX ordinals) plus `sparse_evidence_guard=True` and `permutation_guard=True` anti-bias checks (`mod_ibm_ldap.so::ldap_init` accurately reclassified `NET_IPC_RPC`; stripped SPARC `0x6ff8` caught live via `sparse_evidence_guard_triggered=True -> ESCALATE_CRUX`).
+- Verified with `tests/test_session104_tool_gaps.py` (`85 passed, 2 skipped`), isolated dual-pass IBM-RE Session 104 proof (`DIFF_RC=0`, `STDERR_BYTES=0+0`), and updated Ablation reference documentation.
+
 ## v2.96.0
 
 **Zoe Offline / 0-Cloud-Token & BYO-Agent Dual Execution, Packaging Reliability, and Commercial Readiness.**

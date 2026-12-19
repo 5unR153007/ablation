@@ -28,7 +28,13 @@ for insn in decoder.disassemble_va(binary.entry, max_insns=40):
     print(insn)
 ```
 
-Use `ablation.core.coff_m88k_parser.parse` for BCS COFF. `function_starts()` collects direct BSR/BSR.N targets, and `string_refs()` recognizes `OR.U`/`OR` constant-construction pairs resolving into `.data`. `BinaryContext.load_or_build(path)` detects both M88K formats.
+Use `ablation.core.coff_m88k_parser.parse` for BCS COFF. `function_starts()` collects direct BSR/BSR.N targets, and `string_refs()` recognizes `OR.U`/`OR` constant-construction pairs resolving into `.data`. `BinaryContext.load_or_build(path)` and `WindowAnalyzer.from_path(path)` both detect ELF32 BE (`e_machine=5`) and BCS COFF (`0x016D`) M88K formats natively.
+
+### WindowAnalyzer & Zoe RE Pipeline Integration (Session 104)
+
+- `M88kDecoder(binary=None)` supports standalone word/byte decoding, and `WindowAnalyzer` dispatches `arch == "m88k"` through `_M88kDisassembler` + `_load_m88k()` (pure stdlib, zero LIEF dependency), annotating `[FUNC_START]` entries and `; PLT -> <symbol>` calls inline.
+- `ablation.zoe_stem.re_pipeline.build_intra_function_cfg()` classifies MC88100 `.n` delay-slot instructions (`bsr.n`/`jsr.n` calls, `br.n`/`bb0.n`/`bb1.n`/`bcnd.n` branches, `jmp.n r1` returns).
+- Verified on IBM Data Explorer 3.1.4 AViiON binaries (`dx_m88k_dxencode@0x100f20`: `192` MC88100 insns, `38/44` reachable CFG blocks, `7/7` active inverse-spine engines, `-91.2%` Book #6 Nielson worklist cut `671 -> 59`; `dx_m88k_builder`: `3,832` funcs / `26,068` call edges, `0x11ce20` `63/68` reachable blocks, `-88.4%` worklist cut `1,195 -> 139`).
 
 ## Instruction and call semantics
 

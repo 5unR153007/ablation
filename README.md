@@ -36,9 +36,9 @@
 | [**DEC VAX**](docs/reference-modules/openvms.md) | VAX CISC · OpenVMS VAX IHD · VMS BACKUP · PCSI |
 | [**Intel MCS**](docs/reference-modules/isa-8051.md) | 8051 / MCS-51 · CC254x |
 | [**LoongArch**](docs/reference-modules/loongarch.md) | LoongArch64 · [KASAN/KCOV V2](docs/reference-modules/loongarch64-v2.md) |
-| [**MIPS**](docs/reference-modules/mips.md) | MIPS-32 (ELF & WinCE PE `0x0166`) · [nanoMIPS](docs/reference-modules/nanomips.md) · MIPS-64 |
+| [**MIPS**](docs/reference-modules/mips.md) | MIPS-32 (ELF & WinCE PE `0x0166`) · SGI IRIX MIPS-IV N32 (`EF_MIPS_ABI2` / `CS_MODE_MIPS64`) · [nanoMIPS](docs/reference-modules/nanomips.md) · MIPS-64 |
 | [**PowerPC**](docs/reference-modules/ppc32-taint-tracker.md) | PPC-32 · PPC-64 · [VLE](docs/reference-modules/ecu-vle-decoder.md) · [PPC476 Book E](docs/reference-modules/ppc476-lifter.md) · [XCOFF32 / AIX](docs/reference-modules/xcoff32-decompiler.md) |
-| [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM · DLT/PLT · Unwind |
+| [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM · `$DEBUG$` (`PXDB`/`DNTT`/`SLT`/`VT`) · DLT/PLT · Unwind · `b,l`/`cmpb` CFG traversal |
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Compiled REXX 4.0 · Pseudo-C |
 | [**SPARC**](docs/reference-modules/session102-zoe-re-sunos4-wince-storage-prc-rexx.md) | SPARC v7/v8/v9 · ELF · SunOS 4 static & dynamic ZMAGIC `a.out` (`0x01030107`/`0x8103010b`) |
@@ -51,7 +51,7 @@
 |---|---|
 | [**Infineon**](docs/reference-modules/tricore-taint-tracker.md) | TriCore TC1.6x |
 | [**Infineon C166**](docs/reference-modules/c166-c167-decoding.md) | C166 · C167 |
-| [**Motorola**](docs/reference-modules/ecu-m68k-decoder.md) | M68K / CPU32 (ECU & PalmOS `.prc`) · [MC88100](docs/reference-modules/m88k-decoder.md) |
+| [**Motorola**](docs/reference-modules/ecu-m68k-decoder.md) | M68K / CPU32 (ECU & PalmOS `.prc`) · [MC88100](docs/reference-modules/m88k-decoder.md) (`ELF32 BE` & `BCS COFF` + `WindowAnalyzer` `M88kDecoder`) |
 | [**Renesas SH**](docs/reference-modules/binary-lifter-sh2a.md) | SH-2A · WinCE SH3/SH4 PE (`0x01A2`) |
 | [**TI DSP**](docs/reference-modules/ecu-c28x-decoder.md) | TMS320C28x |
 | [**V850/RH850**](docs/reference-modules/v850-rh850.md) | V850-32 · RH850 |
@@ -108,7 +108,7 @@
 | [**Hypothesis Tracking**](docs/reference-modules/hypothesis-engine-2.md) | [1](ablation/analyzers/hypothesis_engine.py) | Ranks and preserves vulnerability hypotheses |
 | [**Pattern Mining**](docs/reference-modules/corpus-mining-cve-patterns.md) | [1](sweeps/corpus_miner.py)&nbsp;[2](modules/cve_byte_patterns.py) | Mines CWE patterns and scans binaries |
 | [**Semantic Search**](docs/reference-modules/semantic-code-search.md) | [1](ablation/analyzers/semantic_search.py) | Ranks functions via binary-scoped `SemanticSearcher.from_context(ctx)` (`ablation sweep`; `--all-db` for full corpus) |
-| [**Zoe + Ablation RE Pipeline**](docs/reference-modules/session102-zoe-re-sunos4-wince-storage-prc-rexx.md) | [1](ablation/zoe_stem/re_pipeline.py)&nbsp;[2](ablation/zoe_stem/cellgemma_re.py)&nbsp;[3](ablation/zoe_stem/whitebox_control.py) | Unified multi-ISA comprehension (`ablation zoe-re`): enterprise trace boilerplate filtering, Edmonds-Karp CFG crux slicing, BPE subword prefix alignment, Eq. 16/17 White-Box Control Gate, Theorem 15 cross-family consensus, and SHA-384 Merkle receipts |
+| [**Zoe + Ablation RE Pipeline**](docs/reference-modules/session104-tool-gap-closures.md) | [1](ablation/zoe_stem/re_pipeline.py)&nbsp;[2](ablation/zoe_stem/cellgemma_re.py)&nbsp;[3](ablation/zoe_stem/whitebox_control.py) | Unified multi-ISA comprehension (`ablation zoe-re`): 7/7 deterministic inverse-spine (Books #1-#6 incl. Nielson 1999 `rPostorder` & 3-Queue SCC), PA-RISC `b,l`/`cmpb` & `m88k` CFG extraction, SOM `$DEBUG$` & OS/2 NE/LX ordinal enrichment, sparse-evidence & label-permutation position-bias guards, BPE alignment, Eq. 16/17 White-Box Control Gate, Theorem 15 consensus, and SHA-384 Merkle receipts |
 
 </details>
 

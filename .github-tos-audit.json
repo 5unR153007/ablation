@@ -78,6 +78,11 @@
       "reason": "Defensive syscall anomaly detector comment/descriptions."
     },
     {
+      "path": "tests/test_dynix_formats.py",
+      "category": "malware",
+      "reason": "Synthetic 16-byte i386 function prologue/epilogue fixture (push ebp; mov ebp, esp; call; pop ebp; ret) for Sequent DYNIX/ptx COFF parser unit test."
+    },
+    {
       "path": "tests/test_ibm_zos_smpe_omf.py",
       "category": "malware",
       "reason": "Synthetic 16-byte S/390 STM/LR/L/BR function prologue fixture for OMF object-deck parser unit test (no shellcode)."
@@ -91,6 +96,11 @@
       "path": "tests/test_tls_clients.py",
       "category": "credentials",
       "reason": "Synthetic offline unit-test placeholder token ('service-account-token')."
+    },
+    {
+      "path": "tests/test_zoe_app_unification.py",
+      "category": "credentials",
+      "reason": "Synthetic dummy API key fixture ('sk-ant-api03-AAAA...') verifying Kevlar CDR/DLP exfiltration blocking."
     },
     {
       "path": "zoe/components/kevlar/tests/test_policy.py",

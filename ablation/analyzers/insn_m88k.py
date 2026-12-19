@@ -75,12 +75,15 @@ def _signed(value: int, width: int) -> int:
 
 
 class M88kDecoder:
-    def __init__(self, binary: "M88kCoffBinary") -> None:
+    def __init__(self, binary: Optional["M88kCoffBinary"] = None) -> None:
         self._bin = binary
+        if binary is None:
+            self._text: Optional["Section"] = None
+            return
         text = binary.text
         if text is None:
             raise ValueError("binary has no .text section")
-        self._text: "Section" = text
+        self._text = text
 
     def decode_word(self, word: int, va: int) -> M88kInsn:
         opcode = word & _opcode_mask(word)

@@ -71,7 +71,8 @@ Standalone white-box top-`K=16` control gate kernel: `ablation/zoe_stem/whitebox
 - `~/.zoe/ablation_partition_ledger.db` (`partition_events` table + `partition_runs` compatibility view)
 - `~/.zoe/ablation_inverse_spine_ledger.jsonl` (SHA-384-signed append-only JSONL receipts)
 - `~/.zoe/verified_prime_crux_cache.sqlite3` (`RuntimePrimeCruxCache`, delivering `$0.00` `0`-token hits across functions and ISAs that share identical Zuse prime + Leighton semiring + sink signatures).
-- Both `ablation/analyzers/cfg_builder.py` (`CFG.dominator_tree`) and `ablation/zoe_stem/cellgemma_re.py` (`CFGMinCutDominatorEngine.compute_dominators`) iterate in Nielson Table C.1 `rPostorder` with `O(1)` rank lookup (`14.73x` faster on 301-block binary CFGs with exact dominator parity).
+- Both `ablation/analyzers/cfg_builder.py` (`CFG.dominator_tree`) and `ablation/zoe_stem/cellgemma_re.py` (`CFGMinCutDominatorEngine.compute_dominators`) iterate in Nielson Table C.1 `rPostorder` with `O(1)` rank lookup (`14.73x` faster on 301-block binary CFGs with exact dominator parity; verified at `2.22x-3.64x` on real 1990s IBM PA-RISC, Motorola `m88k`, and SGI MIPS-IV N32 CFGs in Sessions 103-104).
+- `ablation/zoe_stem/re_pipeline.py` (Session 104) adds PA-RISC `b ,l`/`cmpb`/`cmpib` & SOM export-stub CFG traversal, MC88100 `.n` delay-slot classification, format-aware SOM `$DEBUG$` & OS/2 NE/LX ordinal enrichment, `sparse_evidence_guard=True`, and `permutation_guard=True` label-order invariance probing (`-91.19%` real-IBM Book #6 3-Queue SCC worklist reduction across `16/16` verified functions; see [`session104-tool-gap-closures.md`](session104-tool-gap-closures.md)).
 
 ## CLI, Python API, and GEM Workbench Usage
 

@@ -57,14 +57,231 @@ _HEX_TARGET_RE = re.compile(r"0x[0-9a-fA-F]+")
 _BRANCH_PREFIXES = (
     "j", "b", "cbz", "cbnz", "tbz", "tbnz", "beq", "bne", "blt", "bge",
     "ble", "bgt", "bt", "bf", "bra", "bc", "bcr", "brc",
+    # PA-RISC compare/add/move-and-branch conditional instructions
+    "cmpb", "cmpib", "comb", "comib", "addb", "addib", "movb", "movib",
 )
 _CALL_MNEMONICS = frozenset({
     "call", "callq", "bl", "blx", "blr", "jal", "jalr", "bal",
-    "bsr", "jsr", "bas", "basr", "bras", "brasl",
+    "bsr", "jsr", "bas", "basr", "bras", "brasl", "ble",
 })
 _RET_MNEMONICS = frozenset({
     "ret", "retq", "retn", "bx", "blr", "jr", "rts", "retl", "restore",
 })
+_M88K_RET_REG_RE = re.compile(r"\br1\b")
+_ANONYMOUS_SYM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|sub_[0-9a-fA-F]+|ord_\d+|_[a-z0-9]+_entry)$")
+_FORMAT_ENRICH_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+
+def _classify_cfg_insn(mnem: str, ops: str) -> Tuple[bool, bool, bool, bool]:
+    """Classify a multi-ISA disassembled instruction into (is_call, is_ret, is_uncond, is_branch).
+
+    Handles PA-RISC `b ,l <va>,rp` calls (preserving post-call fallthrough edges),
+    PA-RISC `bv`/`be` returns via `rp`, and Motorola m88k `.n` delay-slot variants
+    (`bsr.n`, `jsr.n`, `br.n`, `bb0.n`, `bb1.n`, `bcnd.n`, `jmp.n r1`).
+    """
+    m = mnem.lower().rstrip(".")
+    base = m[:-2] if m.endswith(".n") else m
+    clean_ops = ops.split(";", 1)[0].strip().lower()
+
+    is_parisc_call = (
+        (base == "b" and (clean_ops.startswith(",l") or ",rp" in clean_ops) and not clean_ops.endswith(",r0"))
+        or (base in ("bl", "ble", "bve") and ",r0" not in clean_ops)
+    )
+    is_call = is_parisc_call or (base in _CALL_MNEMONICS)
+    is_parisc_ret = base in ("bv", "be") and ("(rp)" in clean_ops or ",rp)" in clean_ops)
+    is_m88k_ret = base == "jmp" and _M88K_RET_REG_RE.search(clean_ops) is not None
+    is_ret = (not is_call) and (base in _RET_MNEMONICS or is_parisc_ret or is_m88k_ret)
+    is_uncond = (not is_call) and (not is_ret) and (base in ("jmp", "b", "ba", "bra", "j", "br"))
+    is_branch = (not is_call) and (not is_ret) and any(
+        base == p or base.startswith(p) for p in _BRANCH_PREFIXES
+    )
+    return is_call, is_ret, is_uncond, is_branch
+
+
+def _load_format_enrichment_index(bpath: str, arch: str) -> Dict[str, Any]:
+    """Pure-stdlib lazy cache of HP-UX SOM ($DEBUG$ + symbols) or OS/2 NE/LX ordinal metadata."""
+    key = (bpath, arch)
+    if key in _FORMAT_ENRICH_CACHE:
+        return _FORMAT_ENRICH_CACHE[key]
+    idx: Dict[str, Any] = {"kind": "none"}
+    try:
+        raw_head = Path(bpath).read_bytes()[:256]
+    except OSError:
+        return idx
+
+    # HP-UX SOM (PA-RISC)
+    if arch == "pa-risc" and raw_head[:4] != b"\x7fELF":
+        try:
+            from ablation.hpux.debug import parse_som_debug
+            from ablation.hpux.som import read_som
+
+            som = read_som(bpath)
+            sym_by_va: Dict[int, str] = {}
+            for s in som.symbols:
+                if s.va and s.name and s.type_name in ("ENTRY", "CODE", "PRI_PROG", "SEC_PROG"):
+                    sym_by_va.setdefault(int(s.va) & ~3, str(s.name))
+            for item in getattr(som, "plt", ()):
+                imp = som.import_for_plt(item)
+                if getattr(item, "proc_addr", 0) and getattr(imp, "name", ""):
+                    sym_by_va.setdefault(int(item.proc_addr) & ~3, str(imp.name))
+            dbg_funcs: List[Tuple[int, int, str, str, str]] = []
+            dbg = parse_som_debug(som)
+            if dbg.has_debug:
+                for fn in dbg.functions:
+                    dbg_funcs.append(
+                        (
+                            int(fn.adr_start),
+                            int(fn.adr_end),
+                            str(fn.name),
+                            Path(str(fn.source_file)).name if fn.source_file else "",
+                            str(fn.signature or ""),
+                        )
+                    )
+                    sym_by_va.setdefault(int(fn.adr_start), str(fn.name))
+            idx = {"kind": "hpux_som", "sym_by_va": sym_by_va, "dbg_funcs": dbg_funcs}
+        except Exception:
+            idx = {"kind": "none"}
+    # OS/2 1.x NE (x86_16)
+    elif arch == "x86_16" and raw_head[:2] == b"MZ":
+        try:
+            from ablation.os2.ne import read_ne
+            from ablation.os2.ordinals import OS2_SYSTEM_ORDINALS
+
+            ne = read_ne(bpath)
+            exp_by_va: Dict[int, str] = {}
+            for exp in ne.exports:
+                if exp.segment > 0:
+                    eva = (int(exp.segment) << 16) | (int(exp.offset) & 0xFFFF)
+                    if exp.name:
+                        exp_by_va[eva] = str(exp.name)
+            relocs_by_seg: Dict[int, List[Tuple[int, str]]] = {}
+            for rel in ne.relocations:
+                mod = (rel.module_name or "").upper()
+                api_name = ""
+                if rel.import_name:
+                    api_name = f"{mod}.{rel.import_name}" if mod else str(rel.import_name)
+                elif mod and rel.import_ordinal is not None:
+                    resolved = OS2_SYSTEM_ORDINALS.get(mod, {}).get(int(rel.import_ordinal))
+                    if resolved:
+                        api_name = str(resolved[0])
+                    else:
+                        api_name = f"{mod}@{int(rel.import_ordinal)}"
+                if api_name:
+                    relocs_by_seg.setdefault(int(rel.segment), []).append(
+                        (int(rel.source_offset), api_name)
+                    )
+            idx = {
+                "kind": "os2_ne",
+                "exp_by_va": exp_by_va,
+                "relocs_by_seg": relocs_by_seg,
+                "imported_modules": [str(m) for m in ne.imported_modules],
+            }
+        except Exception:
+            idx = {"kind": "none"}
+    # OS/2 2.x LX (x86_32)
+    elif arch == "x86_32" and raw_head[:2] in (b"MZ", b"LX", b"LE"):
+        try:
+            from ablation.os2.lx import read_lx
+            from ablation.os2.ordinals import resolve_lx_imports
+
+            lx = read_lx(bpath)
+            obj_by_idx = {o.index: o for o in lx.objects}
+            exp_by_va: Dict[int, str] = {}
+            for ent in lx.entries:
+                if ent.object_index in obj_by_idx and ent.name:
+                    eva = int(obj_by_idx[ent.object_index].reloc_base_addr) + int(ent.offset)
+                    exp_by_va[eva] = str(ent.name)
+            res = resolve_lx_imports(lx)
+            resolved_apis: List[str] = []
+            for item in res.get("imports", ()):
+                if isinstance(item, Mapping) and item.get("resolved_name"):
+                    nm = str(item["resolved_name"])
+                    if nm not in resolved_apis:
+                        resolved_apis.append(nm)
+            idx = {
+                "kind": "os2_lx",
+                "exp_by_va": exp_by_va,
+                "resolved_apis": resolved_apis[:32],
+                "import_modules": [str(m) for m in lx.import_modules],
+            }
+        except Exception:
+            idx = {"kind": "none"}
+
+    if len(_FORMAT_ENRICH_CACHE) >= 16:
+        _FORMAT_ENRICH_CACHE.clear()
+    _FORMAT_ENRICH_CACHE[key] = idx
+    return idx
+
+
+def _enrich_format_symbols(
+    bpath: str,
+    arch: str,
+    target_va: int,
+    window: int,
+    raw_lines: Sequence[str],
+) -> Dict[str, Any]:
+    """Resolve format-specific function name, source file, signature, and callees."""
+    idx = _load_format_enrichment_index(bpath, arch)
+    kind = idx.get("kind", "none")
+    enriched: Dict[str, Any] = {
+        "kind": kind,
+        "func_name": None,
+        "source_file": None,
+        "signature": None,
+        "callees": [],
+        "modules": [],
+    }
+    if kind == "hpux_som":
+        sym_by_va: Dict[int, str] = idx["sym_by_va"]
+        for start, end, nm, src, sig in idx["dbg_funcs"]:
+            if start <= target_va <= end:
+                enriched["func_name"] = nm
+                enriched["source_file"] = src
+                enriched["signature"] = sig
+                break
+        if enriched["func_name"] is None and target_va in sym_by_va:
+            enriched["func_name"] = sym_by_va[target_va]
+        callees: List[str] = []
+        for raw in raw_lines:
+            m = _ADDR_RE.match(raw)
+            if not m:
+                continue
+            rest = raw[m.end():].strip()
+            parts = rest.split(None, 1)
+            if not parts:
+                continue
+            mnem = parts[0]
+            ops = parts[1] if len(parts) > 1 else ""
+            is_call, _, _, _ = _classify_cfg_insn(mnem, ops)
+            if is_call:
+                for hm in _HEX_TARGET_RE.findall(ops.split(";", 1)[0]):
+                    tva = int(hm, 16)
+                    nm = sym_by_va.get(tva)
+                    if nm and nm != enriched["func_name"] and nm not in callees:
+                        callees.append(nm)
+        enriched["callees"] = callees[:24]
+    elif kind == "os2_ne":
+        enriched["func_name"] = idx["exp_by_va"].get(target_va)
+        seg = target_va >> 16
+        off = target_va & 0xFFFF
+        callees = []
+        for r_off, api in idx["relocs_by_seg"].get(seg, ()):
+            if off <= r_off < off + window and api not in callees:
+                callees.append(api)
+        enriched["callees"] = callees[:24]
+        enriched["modules"] = idx["imported_modules"][:16]
+    elif kind == "os2_lx":
+        enriched["func_name"] = idx["exp_by_va"].get(target_va)
+        enriched["callees"] = idx["resolved_apis"][:16]
+        enriched["modules"] = idx["import_modules"][:16]
+    return enriched
+
+
+def _is_meaningful_symbol(name: Optional[str]) -> bool:
+    if not name:
+        return False
+    s = str(name).strip()
+    return bool(s) and _ANONYMOUS_SYM_RE.match(s) is None
 
 
 @dataclass(frozen=True)
@@ -83,6 +300,8 @@ class ZoeReConfig:
     top_k: int = 16
     timeout_s: float = 45.0
     taxonomy: Tuple[str, ...] = DEFAULT_RE_TAXONOMY
+    sparse_evidence_guard: bool = True
+    permutation_guard: bool = True
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -136,14 +355,17 @@ def build_intra_function_cfg(
     addr_set = {va for va, _, _ in parsed_insns}
     leaders = {parsed_insns[0][0]}
     for idx, (va, mnem, ops) in enumerate(parsed_insns):
-        is_call = mnem in _CALL_MNEMONICS
-        is_ret = mnem in _RET_MNEMONICS
-        is_branch = (not is_call) and any(mnem == p or mnem.startswith(p) for p in _BRANCH_PREFIXES)
+        is_call, is_ret, _is_uncond, is_branch = _classify_cfg_insn(mnem, ops)
+        if idx == 0 and is_call and mnem == "b" and ",rp" in ops.lower():
+            for hm in _HEX_TARGET_RE.findall(ops.split(";", 1)[0]):
+                tgt = int(hm, 16)
+                if tgt in addr_set:
+                    leaders.add(tgt)
         if is_branch or is_ret:
             if idx + 1 < len(parsed_insns):
                 leaders.add(parsed_insns[idx + 1][0])
             if is_branch:
-                for hm in _HEX_TARGET_RE.findall(ops):
+                for hm in _HEX_TARGET_RE.findall(ops.split(";", 1)[0]):
                     tgt = int(hm, 16)
                     if tgt in addr_set:
                         leaders.add(tgt)
@@ -169,15 +391,19 @@ def build_intra_function_cfg(
     edges: List[Tuple[str, str, float]] = []
     call_blocks: List[str] = []
     for bi, (bb_name, insns) in enumerate(blocks):
-        if any(mnem in _CALL_MNEMONICS for _, mnem, _ in insns):
+        if any(_classify_cfg_insn(mnem, ops)[0] for _, mnem, ops in insns):
             call_blocks.append(bb_name)
         _, last_mnem, last_ops = insns[-1]
-        is_ret = last_mnem in _RET_MNEMONICS
-        is_uncond = last_mnem in ("jmp", "b", "ba", "bra", "j", "br")
-        is_call = last_mnem in _CALL_MNEMONICS
-        is_branch = (not is_call) and any(last_mnem == p or last_mnem.startswith(p) for p in _BRANCH_PREFIXES)
+        is_call, is_ret, is_uncond, is_branch = _classify_cfg_insn(last_mnem, last_ops)
+        if bi == 0 and insns:
+            _, first_mnem, first_ops = insns[0]
+            if first_mnem == "b" and ",rp" in first_ops.lower():
+                for hm in _HEX_TARGET_RE.findall(first_ops.split(";", 1)[0]):
+                    tgt = int(hm, 16)
+                    if tgt in va_to_bb and va_to_bb[tgt] != bb_name:
+                        edges.append((bb_name, va_to_bb[tgt], 1.0))
         if is_branch:
-            for hm in _HEX_TARGET_RE.findall(last_ops):
+            for hm in _HEX_TARGET_RE.findall(last_ops.split(";", 1)[0]):
                 tgt = int(hm, 16)
                 if tgt in va_to_bb:
                     edges.append((bb_name, va_to_bb[tgt], 1.0))
@@ -259,6 +485,10 @@ def triage_function(
     raw_lines = wa.dump(target_va, window=cfg.window, align_back=0)
     raw_disasm = "\n".join(raw_lines)
 
+    fmt_enrich = _enrich_format_symbols(bpath, ctx.arch, target_va, cfg.window, raw_lines)
+    if (not _is_meaningful_symbol(func_name)) and fmt_enrich.get("func_name"):
+        func_name = str(fmt_enrich["func_name"])
+
     raw_callees: List[str] = []
     try:
         for cva, cname in ctx.callees_of(target_va):
@@ -267,6 +497,9 @@ def triage_function(
                 raw_callees.append(label)
     except Exception:
         pass
+    for ename in fmt_enrich.get("callees") or ():
+        if ename and ename not in raw_callees:
+            raw_callees.append(str(ename))
 
     func_strings: List[str] = []
     try:
@@ -284,6 +517,14 @@ def triage_function(
             pass
 
     domain_callees, suppressed_traces = filter_enterprise_trace_callees(raw_callees)
+    meaningful_callees = [c for c in domain_callees if _is_meaningful_symbol(c)]
+    semantic_anchors_count = (
+        (1 if _is_meaningful_symbol(func_name) else 0)
+        + len(meaningful_callees)
+        + len(func_strings)
+        + (1 if fmt_enrich.get("source_file") else 0)
+    )
+    sparse_evidence = semantic_anchors_count == 0
     cellgemma = CellGemmaResidualAnalyzer().analyze_binary_context(
         callees=raw_callees,
         imports=list(ctx.plt.values())[:64],
@@ -348,20 +589,40 @@ def triage_function(
         "whitebox_gate": None,
         "bpe_alignment": None,
         "cross_family_dk": None,
+        "semantic_anchors_count": semantic_anchors_count,
+        "sparse_evidence": sparse_evidence,
+        "sparse_evidence_guard_triggered": False,
+        "position_bias_detected": False,
+        "permutation_label": None,
     }
 
     if not cfg.offline:
-        labels_csv = ", ".join(cfg.taxonomy)
-        compact_prompt = (
-            f"Classify this {ctx.arch} function into EXACTLY ONE label from [{labels_csv}]. "
-            f"Reply with the label ONLY.\n"
-            f"Function: {func_name} @ 0x{target_va:x}\n"
-            f"Domain callees: {', '.join(domain_callees[:12]) or '(none)'}\n"
-            f"Suppressed trace callees: {len(suppressed_traces)}\n"
-            f"Strings: {', '.join(repr(s[:64]) for s in func_strings[:8]) or '(none)'}\n"
-            f"Residual tokens: {[t['token'] for t in cellgemma['signed_residual_tokens'][:6]]}\n"
-            f"Crux blocks: {len(crux_res.retained_blocks)}/{len(crux_res.retained_blocks) + len(crux_res.pruned_blocks)}"
-        )
+        def _build_triage_prompt(tax: Sequence[str]) -> str:
+            labels_csv = ", ".join(tax)
+            src_line = (
+                f"Debug source: {fmt_enrich['source_file']} | {fmt_enrich['signature']}\n"
+                if fmt_enrich.get("source_file")
+                else ""
+            )
+            mod_line = (
+                f"Imported modules: {', '.join(fmt_enrich['modules'][:8])}\n"
+                if fmt_enrich.get("modules")
+                else ""
+            )
+            return (
+                f"Classify this {ctx.arch} function into EXACTLY ONE label from [{labels_csv}]. "
+                f"If no named callees, strings, or symbol hints exist, reply AMBIGUOUS_STRIPPED. "
+                f"Reply with the label ONLY.\n"
+                f"Function: {func_name} @ 0x{target_va:x}\n"
+                f"{src_line}{mod_line}"
+                f"Domain callees: {', '.join(domain_callees[:12]) or '(none)'}\n"
+                f"Suppressed trace callees: {len(suppressed_traces)}\n"
+                f"Strings: {', '.join(repr(s[:64]) for s in func_strings[:8]) or '(none)'}\n"
+                f"Residual tokens: {[t['token'] for t in cellgemma['signed_residual_tokens'][:6]]}\n"
+                f"Crux blocks: {len(crux_res.retained_blocks)}/{len(crux_res.retained_blocks) + len(crux_res.pruned_blocks)}"
+            )
+
+        compact_prompt = _build_triage_prompt(cfg.taxonomy)
         qwen_resp = _http_post_json(
             cfg.qwen_url,
             {
@@ -447,6 +708,48 @@ def triage_function(
                 else:
                     neural_verdict["action"] = "ESCALATE_CRUX"
 
+            # Gap #4 Guard A: Sparse-evidence abstention (refuse blind non-ambiguous local commit)
+            if (
+                cfg.sparse_evidence_guard
+                and sparse_evidence
+                and neural_verdict["action"] == "LOCAL_COMMIT"
+                and pred_label != "AMBIGUOUS_STRIPPED"
+            ):
+                neural_verdict["sparse_evidence_guard_triggered"] = True
+                neural_verdict["action"] = "ESCALATE_CRUX"
+
+            # Gap #4 Guard B: Label-permutation invariance check on index-0 predictions
+            if (
+                cfg.permutation_guard
+                and len(cfg.taxonomy) >= 4
+                and pred_label == cfg.taxonomy[0]
+                and neural_verdict["action"] == "LOCAL_COMMIT"
+            ):
+                shift = len(cfg.taxonomy) // 2
+                rotated_tax = tuple(cfg.taxonomy[shift:]) + tuple(cfg.taxonomy[:shift])
+                perm_prompt = _build_triage_prompt(rotated_tax)
+                perm_resp = _http_post_json(
+                    cfg.qwen_url,
+                    {
+                        "model": cfg.qwen_model,
+                        "messages": [
+                            {"role": "system", "content": "Output only one canonical label from the list."},
+                            {"role": "user", "content": perm_prompt},
+                        ],
+                        "temperature": 0.0,
+                        "max_tokens": 12,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout_s=cfg.timeout_s,
+                )
+                if perm_resp and perm_resp.get("choices"):
+                    perm_text = str(perm_resp["choices"][0].get("message", {}).get("content", "")).strip()
+                    perm_label = _extract_label_from_text(perm_text, cfg.taxonomy)
+                    neural_verdict["permutation_label"] = perm_label
+                    if perm_label != pred_label:
+                        neural_verdict["position_bias_detected"] = True
+                        neural_verdict["action"] = "ESCALATE_CRUX"
+
     chain = MerkleReceiptChain()
     receipt = chain.append(
         "zoe_re_triage",
@@ -477,6 +780,7 @@ def triage_function(
         "slice_token_reduction_pct": token_reduction_pct,
         "domain_callees": domain_callees,
         "suppressed_trace_callees": suppressed_traces,
+        "format_enrichment": fmt_enrich,
         "strings_sample": func_strings[:16],
         "cellgemma_residual": cellgemma,
         "crux_slice": asdict(crux_res),

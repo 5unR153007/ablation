@@ -48,6 +48,27 @@ _STD_R2_SAVE = 0xF8410018  # std r2, 0x18(r1) in LE storage — ppc64le ELFv2 TO
 _MAX_TEXT_SCAN_WORDS = 4_000_000  # ~16 MB .text; guard against adversarially large sections
 
 
+class _M88kDisassembler:
+    def __init__(self, decoder):
+        self.decoder = decoder
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        for offset in range(0, len(data) - len(data) % 4, 4):
+            word = struct.unpack_from('>I', data, offset)[0]
+            insn = self.decoder.decode_word(word, address + offset)
+            yield SimpleNamespace(
+                address=insn.address,
+                mnemonic=insn.mnemonic,
+                op_str=insn.op_str.strip(),
+                bytes=insn.raw.to_bytes(4, 'big'),
+                size=4,
+                branch_target=insn.branch_target,
+                is_call=insn.is_call,
+            )
+
+
 class _PaRiscDisassembler:
     def __init__(self, decoder):
         self.decoder = decoder
@@ -346,6 +367,37 @@ def _is_openvms_header(data: bytes) -> Optional[str]:
     return None
 
 
+def _is_m88k_coff_header(data: bytes) -> bool:
+    return len(data) >= 20 and data[:2] == b'\x01\x6d'
+
+
+def _is_mips64_elf_isa(data: bytes) -> bool:
+    """Detect ELF32 MIPS-III/IV/V/64 or SGI N32 ABI (EF_MIPS_ABI2) requiring CS_MODE_MIPS64."""
+    if len(data) < 40 or data[:4] != b'\x7fELF':
+        return False
+    ei_class = data[4]
+    if ei_class == 2:
+        return True
+    if ei_class != 1:
+        return False
+    bo = '>' if data[5] == 2 else '<'
+    e_machine = struct.unpack_from(bo + 'H', data, 18)[0]
+    if e_machine != 8:  # EM_MIPS
+        return False
+    e_flags = struct.unpack_from(bo + 'I', data, 36)[0]
+    ef_mips_abi2 = 0x00000020
+    ef_mips_arch = e_flags & 0xF0000000
+    # MIPS-III (0x20000000), MIPS-IV (0x30000000), MIPS-V (0x40000000),
+    # MIPS64 (0x60000000), MIPS64R2 (0x80000000) use 64-bit opcodes (sd/ld/daddu).
+    return bool(e_flags & ef_mips_abi2) or ef_mips_arch in (
+        0x20000000,
+        0x30000000,
+        0x40000000,
+        0x60000000,
+        0x80000000,
+    )
+
+
 def _elf_arch(data: bytes) -> str:
     """Return arch string from ELF e_machine or XCOFF/SOM/ECOFF/OpenVMS magic, respecting byte order."""
     if len(data) >= 128 and data[:2] in (b'\x02\x0b', b'\x02\x10', b'\x02\x11', b'\x02\x14') and data[2:4] in (b'\x01\x04', b'\x01\x07', b'\x01\x08', b'\x01\x0b', b'\x01\x0d', b'\x01\x0e'):
@@ -384,6 +436,8 @@ def _elf_arch(data: bytes) -> str:
         return 'x86_16'
     if _is_dos_sys_header(data):
         return 'x86_16'
+    if _is_m88k_coff_header(data):
+        return 'm88k'
     if len(data) >= 0x40 and data[:2] == b'MZ':
         e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
         if 0x40 <= e_lfanew <= len(data) - 6 and data[e_lfanew:e_lfanew + 4] == b'PE\x00\x00':
@@ -409,6 +463,8 @@ def _elf_arch(data: bytes) -> str:
     ei_data = data[5]  # ELFDATA2LSB=1, ELFDATA2MSB=2
     bo = '>' if ei_data == 2 else '<'
     e_machine = struct.unpack_from(bo + 'H', data, 18)[0]
+    if e_machine == 5:     # EM_88K (Motorola 88000 / Data General AViiON)
+        return 'm88k'
     if e_machine == 8:     # EM_MIPS
         return 'mips32' if data[4] == 1 else 'mips64'
     if e_machine in (2, 18):  # EM_SPARC / EM_SPARC32PLUS
@@ -676,6 +732,7 @@ class WindowAnalyzer:
         self._flex286 = None
         self._tns100 = None
         self._tns_pep_map: Dict[Tuple[int, int], Tuple[int, str]] = {}
+        self._m88k_decoder = None
         self._sym_names: Dict[int, str] = {}
         self._vms_proc_names: Dict[int, str] = {}
         self._vms_calls: Dict[int, Tuple[int, str]] = {}
@@ -713,6 +770,8 @@ class WindowAnalyzer:
             self._load_dos_sys()
         elif data and _is_chrp_boot_header(data):
             self._load_chrp_boot()
+        elif self.arch == 'm88k' and data:
+            self._load_m88k()
         elif self.arch in ('mips32', 'mips64') and data and data[:4] == b'\x7fELF':
             self._load_mips()
         elif _LIEF_OK and data:
@@ -738,6 +797,61 @@ class WindowAnalyzer:
         inst._sections = []
         inst._is_pie = False
         return inst
+
+    def _load_m88k(self) -> None:
+        import os
+        import tempfile
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.analyzers.insn_m88k import M88kDecoder
+
+        binary = None
+        is_elf = self.data[:4] == b'\x7fELF'
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.elf' if is_elf else '.coff') as stream:
+                stream.write(self.data)
+                tmp_path = stream.name
+            try:
+                if is_elf:
+                    from ablation.core.elf_m88k_parser import parse as parse_m88k
+                else:
+                    from ablation.core.coff_m88k_parser import parse as parse_m88k
+                binary = parse_m88k(tmp_path)
+            finally:
+                os.unlink(tmp_path)
+        except Exception:
+            self._m88k_decoder = M88kDecoder()
+            return
+
+        self.base_va = int(getattr(binary, 'text_start', 0) or 0)
+        self._is_pie = False
+        self.plt = dict(getattr(binary, 'plt', {}) or {})
+        flat = bytearray()
+        self._sections = []
+        for section in getattr(binary, 'sections', ()):
+            sdata = getattr(section, 'data', b'') or b''
+            if not sdata:
+                continue
+            off = len(flat)
+            flat.extend(sdata)
+            self._sections.append((int(section.vaddr), off, len(sdata)))
+            if getattr(section, 'name', '') in ('.rodata', '.data') or getattr(section, 'is_data', False):
+                _extract_strings_into(sdata, int(section.vaddr), self.strings)
+        text = getattr(binary, 'text', None)
+        if text is not None:
+            self._text_start = int(text.vaddr)
+            self._text_end = int(text.vaddr) + int(text.size)
+        if flat:
+            self.data = bytes(flat)
+        try:
+            self._m88k_decoder = M88kDecoder(binary)
+            self._func_starts = set(self._m88k_decoder.function_starts())
+        except Exception:
+            self._m88k_decoder = M88kDecoder()
+            self._func_starts = set()
+        entry = int(getattr(binary, 'entry', 0) or 0)
+        if entry:
+            self._func_starts.add(entry)
+            self._sym_names[entry] = '_m88k_entry'
 
     def _load_som(self) -> None:
         from ablation.hpux import parse_som
@@ -1971,8 +2085,14 @@ class WindowAnalyzer:
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
             elif self.arch == 'x86_16':
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_16)
+            elif self.arch == 'm88k':
+                from ablation.analyzers.insn_m88k import M88kDecoder
+
+                dec = self._m88k_decoder if self._m88k_decoder is not None else M88kDecoder()
+                self._md = _M88kDisassembler(dec)
             elif self.arch in ('mips32', 'mips64'):
-                mode = capstone.CS_MODE_MIPS32 if self.arch == 'mips32' else capstone.CS_MODE_MIPS64
+                use_mips64 = (self.arch == 'mips64') or _is_mips64_elf_isa(self.data)
+                mode = capstone.CS_MODE_MIPS64 if use_mips64 else capstone.CS_MODE_MIPS32
                 is_elf_be = self.data[:4] == b'\x7fELF' and len(self.data) > 5 and self.data[5] == 2
                 endian = capstone.CS_MODE_BIG_ENDIAN if is_elf_be else capstone.CS_MODE_LITTLE_ENDIAN
                 self._md = capstone.Cs(capstone.CS_ARCH_MIPS, mode | endian)
@@ -1988,7 +2108,7 @@ class WindowAnalyzer:
             else:
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
             self._md.detail = False
-            if self.arch in ('arm32', 'sh3', 'sh4'):
+            if self.arch in ('arm32', 'sh3', 'sh4', 'mips32', 'mips64'):
                 self._md.skipdata = True
         return self._md
 
@@ -2091,7 +2211,7 @@ class WindowAnalyzer:
                 else:
                     nm = self._alpha.symbol_at_va(addr) if self._alpha else None
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
-            elif self.arch in ('x86_32', 'x86_16', 'sparc', 'sparc64', 's390', 'tns16', 'ppc_as', 'timi_opm') and addr in self._func_starts:
+            elif self.arch in ('x86_32', 'x86_16', 'sparc', 'sparc64', 's390', 'tns16', 'ppc_as', 'timi_opm', 'm88k') and addr in self._func_starts:
                 nm = self._sym_names.get(addr)
                 annotations.append(f"[FUNC_START {nm}]" if nm else "[FUNC_START]")
 
@@ -2109,6 +2229,8 @@ class WindowAnalyzer:
                 call_mnems = {'b', 'bl', 'ble', 'bve'}
             elif self.arch == 'alpha':
                 call_mnems = {'bsr', 'jsr', 'jsr_coroutine'}
+            elif self.arch == 'm88k':
+                call_mnems = {'bsr', 'jsr'}
             elif self.arch == 'vax':
                 call_mnems = {'calls', 'callg', 'jsb', 'bsbb', 'bsbw'}
             else:
@@ -2124,7 +2246,7 @@ class WindowAnalyzer:
                         target = insn.branch_target if insn.is_call else None
                 elif self.arch == 'pa-risc':
                     target = insn.branch_target if insn.is_call else None
-                elif self.arch in ('s390', 'tns16', 'ppc_as'):
+                elif self.arch in ('s390', 'tns16', 'ppc_as', 'm88k'):
                     target = getattr(insn, 'branch_target', None) if getattr(insn, 'is_call', False) else None
                 elif self.arch == 'alpha':
                     target = insn.branch_target if insn.is_call else None

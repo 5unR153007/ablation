@@ -4,7 +4,7 @@
 
 Disassembles a configurable byte window centered on any virtual address and annotates each instruction with its PLT call target and `.rodata` string reference. One call returns a formatted text block that an LLM can pattern-match in a single pass.
 
-Supports x86_64, x86_32, ARM32, ARM64, PPC32, PPC64, PPC64LE (ELFv2), and PA-RISC 1.0/1.1 (HP-UX SOM).
+Supports x86_64, x86_32 (ELF, PE, OS/2 LX, i386 COFF), x86_16 (OS/2 NE, FlexOS .286, DOS MZ/SYS), ARM32, ARM64, MIPS32/MIPS64 (including SGI IRIX MIPS-IV N32 `EF_MIPS_ABI2`), Motorola MC88100 (`m88k` ELF32 BE & BCS COFF via `M88kDecoder`), SPARC/SPARC64 (ELF & SunOS 4 dynamic `ZMAGIC` `a.out`), Alpha AXP (ECOFF, PE, OpenVMS `EIHD`), DEC VAX (`IHD`), PPC32, PPC64, PPC64LE (ELFv2), SuperH SH3/SH4 PE, z/OS S/390, Tandem `TNS16`, and PA-RISC 1.0/1.1 (HP-UX SOM & ELF).
 
 ---
 
@@ -98,7 +98,13 @@ The arch is detected from the ELF header: `e_machine == 21` EM_PPC64 with `EI_DA
 | `ppc32` | 20 (EM_PPC) | CS_ARCH_PPC + CS_MODE_32 + CS_MODE_BIG_ENDIAN |
 | `ppc64` | 21 EM_PPC64, big-endian | CS_ARCH_PPC + CS_MODE_64 + CS_MODE_BIG_ENDIAN |
 | `ppc64le` | 21 EM_PPC64, little-endian | CS_ARCH_PPC + CS_MODE_64 + CS_MODE_LITTLE_ENDIAN |
-| `pa-risc` | HP-UX SOM magic, big-endian | Native `PaRiscDecoder`; Capstone has no PA-RISC backend |
+| `pa-risc` | HP-UX SOM magic or ELF `e_machine=15`, big-endian | Native `PaRiscDecoder`; Capstone has no PA-RISC backend |
+| `m88k` | ELF `e_machine=5` (`EM_88K`) or BCS COFF `0x016D`, big-endian | Native `M88kDecoder` (`_M88kDisassembler`); zero LIEF dependency, inline `[FUNC_START]` & PLT annotation |
+| `mips32` / `mips64` | ELF `e_machine=8` (`EM_MIPS`) or WinCE PE `0x0166` | `CS_ARCH_MIPS` with `CS_MODE_MIPS64` auto-selected for `EF_MIPS_ABI2` (`0x20`) or `MIPS-III/IV/V/64` `e_flags` (e.g. SGI IRIX N32 `0x30000024`), else `CS_MODE_MIPS32` (`skipdata=True`) |
+| `sparc` / `sparc64` | ELF `e_machine=2/18/43` or SunOS 4 `a.out` (`ZMAGIC 0x8103010b`) | `CS_ARCH_SPARC` big-endian (`CS_MODE_V9` for `sparc64`) |
+| `alpha` / `vax` | ECOFF `0x0183`, OpenVMS `EIHD`/`IHD`, Alpha PE | Native `AlphaDecoder` / `VaxDecoder` |
+| `sh3` / `sh4` | WinCE PE `0x01A2..0x01A8` | `CS_ARCH_SH` (`CS_MODE_SH3` / `CS_MODE_SH4A`, `skipdata=True`) |
+| `s390` | z/OS S/390 load module or ELF `e_machine=22` | Native `S390Decoder` |
 
 ## HP-UX SOM and PA-RISC support
 
