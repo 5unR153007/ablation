@@ -893,12 +893,15 @@ class WindowAnalyzer:
         self._func_starts = {p.begin_va for p in self._alpha.procedures} | set(self._alpha.hdrr_pdr_addrs)
         if self._alpha.entry:
             self._func_starts.add(self._alpha.entry)
+        for ext in self._alpha.hdrr_externals:
+            if ext.name and ext.value and ext.st in (6, 14):
+                self.plt.setdefault(ext.value, ext.name)
         for sym in self._alpha.dynsym:
             if not sym.name:
                 continue
+            if sym.got_va:
+                self.plt[sym.got_va] = sym.name
             if sym.is_undefined:
-                if sym.got_va:
-                    self.plt[sym.got_va] = sym.name
                 if sym.value:
                     self.plt[sym.value] = sym.name
             elif sym.is_function and sym.value:
@@ -1531,24 +1534,20 @@ class WindowAnalyzer:
             if sym.name:
                 self.plt[va] = sym.name
 
-        # Strings from .data
-        dsec = xb.data
-        if dsec and dsec.data:
-            start = 0
-            buf = dsec.data
-            while start < len(buf):
-                end = buf.find(b'\x00', start)
-                if end < 0:
-                    break
-                chunk = buf[start:end]
-                try:
-                    s = chunk.decode('ascii')
-                except (UnicodeDecodeError, ValueError):
-                    start = end + 1
-                    continue
-                if len(s) >= 4 and s.isprintable():
-                    self.strings[dsec.vaddr + start] = s
-                start = end + 1
+        # Strings from .data, .rodata/.rdata, and embedded XCOFF .text string pools
+        from ablation.analyzers.binary_context import (
+            _extract_embedded_text_strings_into,
+            _extract_strings_into,
+        )
+
+        for sec in xb.sections:
+            if not sec.data:
+                continue
+            sname = (sec.name or "").strip().lower()
+            if sname in (".data", ".rodata", ".rdata", ".sdata", ".const"):
+                _extract_strings_into(sec.data, sec.vaddr, self.strings)
+            elif sname == ".text":
+                _extract_embedded_text_strings_into(sec.data, sec.vaddr, self.strings, min_len=6)
 
     def _load_pe(self, binary) -> None:
         """Populate WindowAnalyzer sections, IAT/thunks, exports, and strings from a PE binary."""

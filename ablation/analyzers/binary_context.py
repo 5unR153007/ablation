@@ -33,6 +33,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import struct
 import warnings
 from pathlib import Path
@@ -115,6 +116,72 @@ def _extract_strings_into(data: bytes, base_va: int, out: dict,
                 out[base_va + start] = data[start:i].decode("ascii", errors="replace")
             else:
                 i = start + 1
+
+
+_EMBEDDED_NUL_STR_RE = re.compile(rb"([\x20-\x7e]{6,})\x00")
+_PLAUSIBLE_TEXT_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+_NOISE_PUNCT_CHARS = frozenset("~`^|{}")
+_SHORT_NOISE_CHARS = frozenset(";<>=\\[]")
+_KNOWN_FIRMWARE_TAGS = frozenset(
+    {"$PnP", "PCIR", "MDGROM", "BOOTP", "TFTP", "DHCP", "IPLCB", "NVRAM", "BIOS", "CHRP"}
+)
+
+
+def _is_plausible_text_string(text: str, *, min_len: int = 6) -> bool:
+    """Filter high-signal ASCII text/symbol strings from opcode-coincidence noise."""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if s in _KNOWN_FIRMWARE_TAGS:
+        return True
+    if len(s) < min_len:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in s):
+        return False
+    if any(ch in _NOISE_PUNCT_CHARS for ch in s):
+        return False
+    if len(s) < 12 and any(ch in _SHORT_NOISE_CHARS for ch in s):
+        return False
+    good = sum(1 for ch in s if ch.isalnum() or ch in " _-./:(),$#@+%!'\"[]")
+    if good / len(s) < 0.85:
+        return False
+    if _PLAUSIBLE_TEXT_WORD_RE.search(s) is None:
+        return False
+    if len(s) < 12 and not any(sep in s for sep in (" ", "_", ".", "/", "-")):
+        flips = 0
+        prev_upper = None
+        for ch in s:
+            if ch.isalpha():
+                cur_upper = ch.isupper()
+                if prev_upper is not None and cur_upper != prev_upper:
+                    flips += 1
+                prev_upper = cur_upper
+        if flips >= 3:
+            return False
+    return True
+
+
+def _extract_embedded_text_strings_into(
+    data: bytes,
+    base_va: int,
+    out: dict,
+    min_len: int = 6,
+) -> None:
+    """Extract high-confidence NUL-terminated ASCII strings embedded inside .text sections.
+
+    AIX/PowerPC XCOFF compilers (XLC) place read-only string pools and PowerPC
+    traceback function names inside .text. Requiring NUL termination and text-quality
+    filtering recovers genuine firmware/application strings without 4-byte opcode noise.
+    """
+    if not data:
+        return
+    for match in _EMBEDDED_NUL_STR_RE.finditer(data):
+        raw = match.group(1)
+        if len(raw) < min_len:
+            continue
+        text = raw.decode("ascii", errors="ignore")
+        if _is_plausible_text_string(text, min_len=min_len):
+            out.setdefault(base_va + match.start(), text)
 
 
 def _detect_arch(binary) -> str:
@@ -373,10 +440,23 @@ class BinaryContext:
         """Return [(target_va, label), ...] for all calls from func_va.
 
         Labels use overlay names when available (hex fallback replaced by
-        discovered name if one has been registered).
+        discovered name if one has been registered), while preserving
+        format-resolved call edge labels (such as Tru64 Alpha ECOFF .got
+        symbols) when self.name(target_va) falls back to a raw hex address.
         """
         raw = self._callees_idx.get(func_va, [])
-        return [(tva, self.name(tva)) for tva, _ in raw]
+        out: List[Tuple[int, str]] = []
+        for tva, edge_lbl in raw:
+            resolved = self.name(tva)
+            if (
+                resolved.startswith("0x")
+                and edge_lbl
+                and not edge_lbl.startswith("0x")
+                and not edge_lbl.startswith("sub_")
+            ):
+                resolved = edge_lbl
+            out.append((tva, resolved))
+        return out
 
     def strings_near(self, va: int, radius: int = 128) -> List[Tuple[int, str]]:
         """Return (string_va, content) pairs within radius bytes of va."""
@@ -3190,10 +3270,16 @@ class BinaryContext:
             if va or not sym.lib:
                 ctx.exports[sym.name] = va
 
-        # Strings from .data (XCOFF has no .rodata; constants live in .data)
-        dsec = xb.data
-        if dsec is not None and dsec.data:
-            _extract_strings_into(dsec.data, dsec.vaddr, ctx.strings)
+        # Strings from .data, .rodata/.rdata, and embedded XCOFF .text pools
+        # (IBM AIX/XLC places constant string literals and PowerPC traceback names in .text).
+        for sec in xb.sections:
+            if not sec.data:
+                continue
+            sname = (sec.name or "").strip().lower()
+            if sname in (".data", ".rodata", ".rdata", ".sdata", ".const"):
+                _extract_strings_into(sec.data, sec.vaddr, ctx.strings)
+            elif sname == ".text":
+                _extract_embedded_text_strings_into(sec.data, sec.vaddr, ctx.strings, min_len=6)
 
         # func_starts: export VAs + BL-target scan on .text
         starts: Set[int] = set(ctx.exports.values())
@@ -3315,9 +3401,9 @@ class BinaryContext:
         for sym in image.dynsym:
             if not sym.name:
                 continue
+            if sym.got_va:
+                ctx.plt[sym.got_va] = sym.name
             if sym.is_undefined:
-                if sym.got_va:
-                    ctx.plt[sym.got_va] = sym.name
                 if sym.value:
                     ctx.plt[sym.value] = sym.name
             elif sym.is_function and sym.value:
@@ -3336,11 +3422,17 @@ class BinaryContext:
         text = image.section('.text')
         if text is not None and text.has_file_data:
             for call in image.call_sites(text.vaddr, text.end_va):
-                target = call['got_va'] if (call['got_va'] and call['resolution'] == 'got_dynsym') else call['target_va']
+                got_va = call['got_va']
+                call_name = call['name']
+                if got_va and call_name:
+                    ctx.plt.setdefault(got_va, call_name)
+                target = got_va if (got_va and call['resolution'] == 'got_dynsym') else call['target_va']
                 if target is None:
                     continue
+                if call_name and call['target_va'] and not call.get('is_external'):
+                    ctx.exports.setdefault(call_name, call['target_va'])
                 owner = call['owner_start'] if call['owner_start'] is not None else text.vaddr
-                label = call['name'] or f'sub_{target:012x}'
+                label = call_name or f'sub_{target:012x}'
                 edges.append((owner, target, label))
 
         ctx.call_edges = edges

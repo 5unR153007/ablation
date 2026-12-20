@@ -241,15 +241,31 @@ from .re_pipeline import (
     ZOE_RE_PIPELINE_CONTRACT,
     ZoeReConfig,
     build_intra_function_cfg,
+    collect_function_disasm,
     triage_binary,
     triage_function,
 )
+from .model_constellation import (
+    CONSTELLATION_CONTRACT,
+    LOCAL_MODEL_CONSTELLATION,
+    LocalModelSpec,
+    discover_constellation,
+    select_cross_family_panel,
+    select_model_for_role,
+)
 
 for _zoe_re_sym in (
+    "CONSTELLATION_CONTRACT",
     "DEFAULT_RE_TAXONOMY",
+    "LOCAL_MODEL_CONSTELLATION",
+    "LocalModelSpec",
     "ZOE_RE_PIPELINE_CONTRACT",
     "ZoeReConfig",
     "build_intra_function_cfg",
+    "collect_function_disasm",
+    "discover_constellation",
+    "select_cross_family_panel",
+    "select_model_for_role",
     "triage_binary",
     "triage_function",
 ):

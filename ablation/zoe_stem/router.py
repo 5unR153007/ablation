@@ -321,13 +321,43 @@ def probe_local_endpoints(
         "ollama": ollama,
         "eliza_studio": eliza_studio,
     }
+    from .model_constellation import (
+        discover_constellation,
+        select_cross_family_panel,
+        select_model_for_role,
+    )
+
+    constellation = discover_constellation(
+        ollama_models,
+        qwen4_online=bool(qwen4.get("available")),
+        qwen05_online=bool(llama.get("available")),
+    )
+    constellation["cross_family_panel"] = select_cross_family_panel(
+        ollama_models,
+        primary_vendor="Alibaba",
+        panel_size=4,
+    )
+    constellation["recommended_roles"] = {
+        "re_peer_consensus": select_model_for_role(
+            "re_peer_consensus", ollama_models, exclude_vendor="Alibaba"
+        ),
+        "code_re_moe": select_model_for_role("code_re_moe", ollama_models),
+        "decision_classifier": select_model_for_role("decision_classifier", ollama_models),
+        "biomedical_advisory": select_model_for_role("biomedical_advisory", ollama_models),
+        "vision_book_ocr": select_model_for_role("vision_book_ocr", ollama_models),
+        "safety_guardrail": select_model_for_role("safety_guardrail", ollama_models),
+        "tool_router": select_model_for_role("tool_router", ollama_models),
+        "embeddings_code": select_model_for_role("embeddings_code", ollama_models),
+        "embeddings_biomed": select_model_for_role("embeddings_biomed", ollama_models),
+    }
     return {
         "loopback_only": True,
         "llama_server": llama,
         "ollama": ollama,
         "eliza_studio": eliza_studio,
         "endpoints": endpoints,
-        "any_llm_live": bool(llama["available"] or ollama["available"]),
+        "constellation": constellation,
+        "any_llm_live": bool(qwen4["available"] or llama["available"] or ollama["available"]),
         "constitutional": constitutional_flags(cloud_tokens_used=0),
     }
 

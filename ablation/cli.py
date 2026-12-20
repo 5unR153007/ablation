@@ -1964,6 +1964,8 @@ def cmd_zoe_re(args):
         ollama_model=args.ollama_model,
         offline=bool(args.offline),
         window=int(args.window),
+        auto_select_peer=bool(getattr(args, "auto_peer", False)),
+        peer_role=str(getattr(args, "peer_role", "re_peer_consensus") or "re_peer_consensus"),
     )
     if args.va is not None:
         payload = triage_function(args.binary, va=int(args.va, 0), config=cfg)
@@ -3110,6 +3112,8 @@ def main():
     p_zoe_re.add_argument('--ollama-url', default='http://127.0.0.1:11434/api/chat', help='loopback Ollama peer endpoint')
     p_zoe_re.add_argument('--qwen-model', default='qwen4', help='local Qwen4 model name')
     p_zoe_re.add_argument('--ollama-model', default='gemma4:e4b', help='local Ollama peer model name')
+    p_zoe_re.add_argument('--auto-peer', action='store_true', help='auto-select strongest installed cross-family Ollama peer from the 2026 constellation')
+    p_zoe_re.add_argument('--peer-role', default='re_peer_consensus', help='constellation role when --auto-peer is set (e.g. re_peer_consensus, decision_classifier, code_re_moe)')
     p_zoe_re.add_argument('--json', action='store_true', help='emit structured JSON output')
     p_zoe_re.set_defaults(func=cmd_zoe_re)
 

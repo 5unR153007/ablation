@@ -2,6 +2,17 @@
 
 ---
 
+## v2.98.0 (Session 106 Tool Gap Closures & 2026 Multi-Family Local Model Constellation)
+
+**Four IBM-RE Multi-ISA Tool Gap Closures & 10-Vendor, 27-Model Local Open-Weight Constellation.**
+
+- **Gap #1 (`binary_context.py`, `window_analyzer.py`):** Registered all Tru64 Alpha ECOFF `.dynsym` `got_va` entries (both external imports and defined/statically linked functions) plus `call_sites` `.got` names into `plt`, and updated `BinaryContext.callees_of()` to preserve format-resolved non-hex edge labels (`+49,397` named callees recovered across `tws_osf_alpha_netman`/`mailman`/`batchman`, `19,982 -> 69,379`, `0` lost labels; `TWS_SSL_connect` jumped `0 -> 8` named OpenSSL callees and achieved live `LOCAL_COMMIT CRYPTO_AUTH` at `D_K=0.00444`).
+- **Gap #2 (`binary_context.py`, `window_analyzer.py`):** Added `_extract_embedded_text_strings_into()` and `_is_plausible_text_string()` to scan XCOFF32/64 `.data`, `.rodata`/`.rdata`, and AIX/XLC embedded `.text` string pools while filtering 4-byte opcode noise (`ppc_iplrom_1997.xcoff` jumped `1 -> 3,362` strings with exact `BinaryContext == WindowAnalyzer` parity).
+- **Gap #3 (`re_pipeline.py`):** Added `collect_function_disasm()` supporting up to 2-hop leading unconditional jump trampoline following plus paragraph-aligned real-mode `x86_16` inline `cs:` switch jump-table decoding (`jmp word ptr cs:[reg + 0xDISP]`), and added `extra_edges` support in `build_intra_function_cfg()` (`rom_madge_multi::_rom0_init_target` jumped `0 -> 88` edges, `1 -> 39` reachable blocks, `0/7 -> 7/7` engines, `-87.05%` worklist cut; `7526b323::sub_aa32` jumped `1/4 -> 25/25` blocks `100%`; `7526b323::sub_191f4` jumped `13/49 -> 43/45` blocks `95.6%`).
+- **Gap #4 (`re_pipeline.py`):** Fixed silent `strings_for_func()` (`AttributeError`) and `strings_near(..., window=256)` (`TypeError` + tuple mismatch) double bug via `_extract_ctx_strings()` (`strings_in_func` + quality-filtered `strings_near` + inline `; "..."` annotations), unlocking `ppc_cd7200::sub_44e0` (`init_phandle_array`, live `LOCAL_COMMIT`) and ROM copyright banners while preserving `2/2` live stripped-firmware `sparse_evidence_guard` catches.
+- **2026 Multi-Family Local Model Constellation (`model_constellation.py`, `router.py`, `re_pipeline.py`, `cli.py`):** Added pure-stdlib 27-model, 10-vendor local constellation registry (Google Gemma 4 / MedGemma 2 / FunctionGemma / EmbeddingGemma-Biomed / ShieldGemma, Alibaba Qwen4-35B-A3B / Qwen3-Coder-30B / Qwen3.5 / Qwen3-Embedding, NVIDIA Nemotron-3.5-Decision / Nemotron-3-Nano, OpenAI GPT-OSS-20B, Recursive Flint-1.1, Ai2 Molmo3, Mistral Ministral-3, IBM Granite-4, Perplexity Decider-Flash, Semantic Router D3.1) mapped onto the 9 Zoe Sisters with `ablation zoe-re --auto-peer --peer-role`.
+- Verified with `tests/test_session106_tool_gaps.py` (`110 passed, 2 skipped`), isolated dual-pass IBM-RE Session 106 proof (`DIFF_RC=0`, `STDERR_BYTES=0+0`, `results.sha256` `5/5 OK`), and live 0-cloud-token verification (`8/8` triages, `SHA384SUMS.live OK`, ledger `79` total runs).
+
 ## v2.97.0 (Session 104 & Book #6 Nielson 1999 Upgrades)
 
 **Book #6 Program Analysis Integration & Four IBM-RE Multi-ISA Tool Gap Closures.**

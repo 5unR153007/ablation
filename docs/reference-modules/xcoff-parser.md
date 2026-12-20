@@ -33,7 +33,7 @@ PPC32 function descriptor: 8 bytes in `.data` at the export VA: `[code_va(4 BE),
 
 Known gap: XCOFF64 optional header and loader symbols use 8-byte VAs and 32-byte symbol records; current parser uses the XCOFF32 layout for both. Not triggered by AIX 4.x (32-bit) targets.
 
-Confirmed on: 36/36 XCOFF32 files from `bos.net.tcp.server.4.3.3.84.bff`.
+Confirmed on: 36/36 XCOFF32 files from `bos.net.tcp.server.4.3.3.84.bff`, plus 1997 RS/6000 PowerPC `IPLROM` (`ppc_iplrom_1997.xcoff`, `764` functions, `714` named symbols, `3,362` extracted `.data`/`.rodata`/embedded-`.text` strings with exact `BinaryContext == WindowAnalyzer` parity in `v2.98.0`).
 
 ## Usage
 

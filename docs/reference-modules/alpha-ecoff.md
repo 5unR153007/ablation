@@ -71,6 +71,8 @@ Highlighted verified binaries (`analysis/dxexec/3bf4ab0546ea9861/20261214T221000
 - **Windows NT Alpha PE32 `MQSeries-RarePlatforms/alphant2/U200084A.ZIP` (`analysis/firmware/20261217T210000Z-powerfw-secex-alpha-pe/`, Session 92):**
   - All **`65 / 65`** Alpha PE32 (`0x0184`) binaries (`2` top-level + `63` unpacked from InstallShield 3.x `data.z` via `ablation.stirling`): **`816,920 / 816,920` (`100.000%`, `0` unknown)** Alpha AXP instructions decoded, `5,101` `.pdata` procedures, `4,163` IAT imports, `759` exports, `33,778` direct `bsr` calls, and `12,587` IAT-resolved `jsr` calls;
   - `deinst.exe`: `BinaryContext` `arch='alpha'`, `base_va=0x400000`, `1,282` `func_starts`, `321` IAT slots, `2,279` strings, `4,316` call edges (`3,125` direct + `1,191` IAT); `amqaqm2.DLL`: `2,457 / 2,460` (`99.88%`) calls resolved (`2,111` direct + `346` IAT).
+- **Tivoli Workload Scheduler 8.3.0-FP0008 Tru64 Alpha ECOFF `.got` Closure (`v2.98.0`, Session 106):**
+  - Registering all `.dynsym` `got_va` slots (both external imports and defined/statically linked routines) plus preserving resolved edge labels in `BinaryContext.callees_of()` recovered **`+49,397`** named callees across `netman`, `mailman`, and `batchman` (`19,982 -> 69,379`, `0` lost labels), lifting `TWS_SSL_connect` from `0 -> 8` named OpenSSL callees and `send_the_mailBDMFT` from `2 -> 23` named callees.
 
 These are format and structural observations, not a vulnerability verdict or proof of complete application coverage.
 

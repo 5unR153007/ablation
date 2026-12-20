@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
+import struct
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 import urllib.request
@@ -69,6 +70,12 @@ _RET_MNEMONICS = frozenset({
 })
 _M88K_RET_REG_RE = re.compile(r"\br1\b")
 _ANONYMOUS_SYM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|sub_[0-9a-fA-F]+|ord_\d+|_[a-z0-9]+_entry)$")
+_X86_16_JMPTBL_RE = re.compile(
+    r"word\s+ptr\s+(?:cs:)?\[[a-z0-9_]+\s*\+\s*0x([0-9a-fA-F]+)\]",
+    re.IGNORECASE,
+)
+_INLINE_QUOTED_STR_RE = re.compile(r';\s*"([^"]{4,})"')
+_INLINE_CALL_ANNOT_RE = re.compile(r";\s*(?:GOT|IAT|PLT|VMS)\s*->\s*([A-Za-z_][A-Za-z0-9_.$@]*)")
 _FORMAT_ENRICH_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 
@@ -302,6 +309,9 @@ class ZoeReConfig:
     taxonomy: Tuple[str, ...] = DEFAULT_RE_TAXONOMY
     sparse_evidence_guard: bool = True
     permutation_guard: bool = True
+    auto_select_peer: bool = False
+    peer_role: str = "re_peer_consensus"
+    ollama_keep_alive: str = "2m"
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -331,23 +341,243 @@ def _http_post_json(url: str, payload: Mapping[str, Any], timeout_s: float) -> O
         return None
 
 
+def _parse_disasm_line(raw: str) -> Optional[Tuple[int, str, str]]:
+    m = _ADDR_RE.match(raw)
+    if not m:
+        return None
+    va = int(m.group(1), 16)
+    rest = raw[m.end():].strip()
+    if not rest:
+        return None
+    parts = rest.split(None, 1)
+    mnem = parts[0].lower().rstrip(".")
+    ops = parts[1] if len(parts) > 1 else ""
+    return va, mnem, ops
+
+
+def collect_function_disasm(
+    wa: Any,
+    target_va: int,
+    *,
+    window: int = 512,
+    arch: str = "",
+) -> Tuple[List[str], List[Tuple[int, int]], Dict[str, Any]]:
+    """Collect function disassembly lines with ROM trampoline and x86-16 jump-table following.
+
+    - Follows leading unconditional direct jump trampolines (up to 2 hops) when the jump
+      target lies outside the initial Capstone window (e.g. x86-16 Option ROM $PnP stubs).
+    - Resolves inline real-mode x86-16 ``jmp word ptr cs:[reg + 0xDISP]`` switch tables
+      when ``table_va - disp`` lands on a 16-byte paragraph boundary, returning explicit
+      ``(dispatch_va, case_va)`` CFG edges and clean case-block disassembly.
+    """
+    raw_lines: List[str] = list(wa.dump(target_va, window=window, align_back=0))
+    extra_edges: List[Tuple[int, int]] = []
+    meta: Dict[str, Any] = {"trampolines_followed": [], "jump_table": None}
+
+    # 1. Leading unconditional direct jump trampoline following (max 2 hops)
+    seen_hops = {int(target_va)}
+    for _ in range(2):
+        parsed = [p for ln in raw_lines if (p := _parse_disasm_line(ln)) is not None]
+        if not parsed:
+            break
+        addr_set = {va for va, _, _ in parsed}
+        hopped = False
+        for idx, (va, mnem, ops) in enumerate(parsed[:3]):
+            is_call, is_ret, is_uncond, _ = _classify_cfg_insn(mnem, ops)
+            if is_call or is_ret:
+                break
+            clean_ops = ops.split(";", 1)[0].strip()
+            if is_uncond and "[" not in clean_ops:
+                hexes = _HEX_TARGET_RE.findall(clean_ops)
+                if len(hexes) == 1:
+                    tgt = int(hexes[0], 16)
+                    if tgt not in addr_set and tgt not in seen_hops:
+                        try:
+                            hop_lines = list(wa.dump(tgt, window=window, align_back=0))
+                        except Exception:
+                            hop_lines = []
+                        hop_parsed = [p for ln in hop_lines if (p := _parse_disasm_line(ln)) is not None]
+                        if hop_parsed and hop_parsed[0][0] == tgt:
+                            # Keep prefix lines up through the trampoline VA, drop inline data header
+                            prefix: List[str] = []
+                            for ln in raw_lines:
+                                prefix.append(ln)
+                                pl = _parse_disasm_line(ln)
+                                if pl is not None and pl[0] == va:
+                                    break
+                            prefix_vas = {
+                                pl[0] for ln in prefix if (pl := _parse_disasm_line(ln)) is not None
+                            }
+                            merged = list(prefix)
+                            for ln in hop_lines:
+                                pl = _parse_disasm_line(ln)
+                                if pl is None or pl[0] not in prefix_vas:
+                                    merged.append(ln)
+                            raw_lines = merged
+                            seen_hops.add(tgt)
+                            meta["trampolines_followed"].append(
+                                {"from_va": f"0x{va:x}", "to_va": f"0x{tgt:x}"}
+                            )
+                            hopped = True
+                break
+        if not hopped:
+            break
+
+    # 2. Real-mode x86_16 inline cs: jump-table resolution
+    eff_arch = (arch or getattr(wa, "arch", "") or "").lower()
+    wa_data = getattr(wa, "data", None)
+    if eff_arch == "x86_16" and isinstance(wa_data, (bytes, bytearray)) and hasattr(wa, "_va_to_offset"):
+        parsed = [p for ln in raw_lines if (p := _parse_disasm_line(ln)) is not None]
+        for idx, (va, mnem, ops) in enumerate(parsed[:24]):
+            if mnem != "jmp" or idx + 1 >= len(parsed):
+                continue
+            clean_ops = ops.split(";", 1)[0]
+            jm = _X86_16_JMPTBL_RE.search(clean_ops)
+            if not jm:
+                continue
+            disp = int(jm.group(1), 16)
+            table_va = parsed[idx + 1][0]
+            seg_base = table_va - disp
+            if seg_base < 0 or (seg_base & 0xF) != 0:
+                continue
+            table_off = wa._va_to_offset(table_va)
+            if table_off < 0 or table_off + 4 > len(wa_data):
+                continue
+
+            raw_targets: List[int] = []
+            min_case_va: Optional[int] = None
+            for i in range(64):
+                entry_va = table_va + 2 * i
+                entry_off = table_off + 2 * i
+                if entry_off + 2 > len(wa_data):
+                    break
+                if min_case_va is not None and entry_va >= min_case_va:
+                    break
+                rel16 = struct.unpack_from("<H", wa_data, entry_off)[0]
+                case_va = seg_base + rel16
+                if case_va < table_va + 2 or case_va >= table_va + 0x4000:
+                    break
+                case_off = wa._va_to_offset(case_va)
+                if case_off < 0 or case_off >= len(wa_data):
+                    break
+                raw_targets.append(case_va)
+                if min_case_va is None or case_va < min_case_va:
+                    min_case_va = case_va
+
+            unique_cases = sorted(set(raw_targets))[:24]
+            if len(unique_cases) >= 2 and min_case_va is not None:
+                # Keep prologue up to and including the indirect dispatch jump; replace raw table bytes
+                prefix_lines: List[str] = []
+                seen_vas: set[int] = set()
+                for ln in raw_lines:
+                    pl = _parse_disasm_line(ln)
+                    prefix_lines.append(ln)
+                    if pl is not None:
+                        seen_vas.add(pl[0])
+                        if pl[0] == va:
+                            break
+                rebuilt = list(prefix_lines)
+                for c_idx, cva in enumerate(unique_cases):
+                    next_cva = unique_cases[c_idx + 1] if c_idx + 1 < len(unique_cases) else None
+                    if next_cva is not None and next_cva > cva:
+                        cwin = min(96, next_cva - cva)
+                    else:
+                        cwin = min(96, max(24, window // 4))
+                    try:
+                        clines = list(wa.dump(cva, window=cwin, align_back=0))
+                    except Exception:
+                        clines = []
+                    decoded_cva = False
+                    for cln in clines:
+                        cpl = _parse_disasm_line(cln)
+                        if cpl is None:
+                            continue
+                        if next_cva is not None and cpl[0] >= next_cva:
+                            break
+                        if cpl[0] == cva:
+                            decoded_cva = True
+                        if cpl[0] not in seen_vas:
+                            seen_vas.add(cpl[0])
+                            rebuilt.append(cln)
+                    if decoded_cva:
+                        extra_edges.append((va, cva))
+                if extra_edges:
+                    raw_lines = rebuilt
+                    meta["jump_table"] = {
+                        "dispatch_va": f"0x{va:x}",
+                        "table_va": f"0x{table_va:x}",
+                        "seg_base": f"0x{seg_base:x}",
+                        "table_entries": len(raw_targets),
+                        "unique_targets": len(extra_edges),
+                    }
+            break
+
+    return raw_lines, extra_edges, meta
+
+
+def _extract_ctx_strings(
+    ctx: Any,
+    target_va: int,
+    raw_lines: Sequence[str] = (),
+    *,
+    radius: int = 256,
+) -> List[str]:
+    """Recover function strings via strings_in_func, filtered strings_near, and inline comments."""
+    from ablation.analyzers.binary_context import _is_plausible_text_string
+
+    def _unpack_str(item: Any) -> str:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            return str(item[1] or "")
+        return str(item or "")
+
+    found: List[str] = []
+    # 1. Exact cross-referenced strings (supports BinaryContext.strings_in_func and legacy mocks)
+    for meth_name in ("strings_in_func", "strings_for_func"):
+        fn = getattr(ctx, meth_name, None)
+        if callable(fn):
+            try:
+                for item in fn(target_va) or ():
+                    sval = _unpack_str(item).strip()
+                    if sval and sval not in found:
+                        found.append(sval)
+            except Exception:
+                pass
+            if found:
+                break
+
+    # 2. Nearby string fallback (positional arg works for both radius= and legacy window= mocks)
+    if not found:
+        near_fn = getattr(ctx, "strings_near", None)
+        if callable(near_fn):
+            try:
+                for item in near_fn(target_va, radius) or ():
+                    sval = _unpack_str(item).strip()
+                    if sval and _is_plausible_text_string(sval) and sval not in found:
+                        found.append(sval)
+            except Exception:
+                pass
+
+    # 3. Inline WindowAnalyzer string annotations (; "...")
+    for ln in raw_lines:
+        m = _INLINE_QUOTED_STR_RE.search(ln)
+        if m:
+            sval = m.group(1).strip()
+            if sval and sval not in found:
+                found.append(sval)
+
+    return found[:32]
+
+
 def build_intra_function_cfg(
     disasm_lines: Sequence[str],
+    extra_edges: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> Tuple[List[Tuple[str, str, float]], str, str]:
     """Extract a multi-ISA intra-function basic-block CFG from WindowAnalyzer lines."""
     parsed_insns: List[Tuple[int, str, str]] = []
     for raw in disasm_lines:
-        m = _ADDR_RE.match(raw)
-        if not m:
-            continue
-        va = int(m.group(1), 16)
-        rest = raw[m.end():].strip()
-        if not rest:
-            continue
-        parts = rest.split(None, 1)
-        mnem = parts[0].lower().rstrip(".")
-        ops = parts[1] if len(parts) > 1 else ""
-        parsed_insns.append((va, mnem, ops))
+        parsed = _parse_disasm_line(raw)
+        if parsed is not None:
+            parsed_insns.append(parsed)
 
     if not parsed_insns:
         return [], "bb_entry", "bb_exit"
@@ -369,6 +599,15 @@ def build_intra_function_cfg(
                     tgt = int(hm, 16)
                     if tgt in addr_set:
                         leaders.add(tgt)
+    for src_va, dst_va in extra_edges or ():
+        if dst_va in addr_set:
+            leaders.add(dst_va)
+        if src_va in addr_set:
+            # Ensure instructions after an indirect dispatch start a fresh block if present
+            for idx, (va, _, _) in enumerate(parsed_insns):
+                if va == src_va and idx + 1 < len(parsed_insns):
+                    leaders.add(parsed_insns[idx + 1][0])
+                    break
 
     sorted_leaders = sorted(leaders)
     va_to_bb: Dict[int, str] = {}
@@ -389,6 +628,13 @@ def build_intra_function_cfg(
             blocks.append((bb_name, insns_in_bb))
 
     edges: List[Tuple[str, str, float]] = []
+    seen_edges: set[Tuple[str, str]] = set()
+
+    def _add_edge(u: str, v: str) -> None:
+        if (u, v) not in seen_edges:
+            seen_edges.add((u, v))
+            edges.append((u, v, 1.0))
+
     call_blocks: List[str] = []
     for bi, (bb_name, insns) in enumerate(blocks):
         if any(_classify_cfg_insn(mnem, ops)[0] for _, mnem, ops in insns):
@@ -401,19 +647,23 @@ def build_intra_function_cfg(
                 for hm in _HEX_TARGET_RE.findall(first_ops.split(";", 1)[0]):
                     tgt = int(hm, 16)
                     if tgt in va_to_bb and va_to_bb[tgt] != bb_name:
-                        edges.append((bb_name, va_to_bb[tgt], 1.0))
+                        _add_edge(bb_name, va_to_bb[tgt])
         if is_branch:
             for hm in _HEX_TARGET_RE.findall(last_ops.split(";", 1)[0]):
                 tgt = int(hm, 16)
                 if tgt in va_to_bb:
-                    edges.append((bb_name, va_to_bb[tgt], 1.0))
+                    _add_edge(bb_name, va_to_bb[tgt])
         if not is_ret and not is_uncond and bi + 1 < len(blocks):
-            edges.append((bb_name, blocks[bi + 1][0], 1.0))
+            _add_edge(bb_name, blocks[bi + 1][0])
+
+    for src_va, dst_va in extra_edges or ():
+        if src_va in va_to_bb and dst_va in va_to_bb:
+            _add_edge(va_to_bb[src_va], va_to_bb[dst_va])
 
     entry_bb = blocks[0][0]
     sink_bb = call_blocks[-1] if call_blocks else blocks[-1][0]
     if not edges and len(blocks) == 1:
-        edges.append((entry_bb, sink_bb, 1.0))
+        _add_edge(entry_bb, sink_bb)
     return edges, entry_bb, sink_bb
 
 
@@ -437,7 +687,7 @@ def _pick_default_functions(ctx: Any, max_functions: int) -> List[int]:
         except Exception:
             pass
         try:
-            strs = ctx.strings_for_func(va)
+            strs = _extract_ctx_strings(ctx, va)
             score += min(len(strs), 10) * 2
         except Exception:
             pass
@@ -482,10 +732,15 @@ def triage_function(
         target_va = int(va)
 
     func_name = ctx.name(target_va)
-    raw_lines = wa.dump(target_va, window=cfg.window, align_back=0)
+    raw_lines, extra_cfg_edges, cfg_disasm_meta = collect_function_disasm(
+        wa, target_va, window=cfg.window, arch=ctx.arch
+    )
     raw_disasm = "\n".join(raw_lines)
 
     fmt_enrich = _enrich_format_symbols(bpath, ctx.arch, target_va, cfg.window, raw_lines)
+    if cfg_disasm_meta.get("trampolines_followed") or cfg_disasm_meta.get("jump_table"):
+        fmt_enrich = dict(fmt_enrich)
+        fmt_enrich["cfg_follow"] = cfg_disasm_meta
     if (not _is_meaningful_symbol(func_name)) and fmt_enrich.get("func_name"):
         func_name = str(fmt_enrich["func_name"])
 
@@ -500,21 +755,14 @@ def triage_function(
     for ename in fmt_enrich.get("callees") or ():
         if ename and ename not in raw_callees:
             raw_callees.append(str(ename))
+    for ln in raw_lines:
+        cm = _INLINE_CALL_ANNOT_RE.search(ln)
+        if cm:
+            cname = cm.group(1)
+            if cname and cname not in raw_callees:
+                raw_callees.append(cname)
 
-    func_strings: List[str] = []
-    try:
-        for _, sval in ctx.strings_for_func(target_va):
-            if sval and sval not in func_strings:
-                func_strings.append(sval)
-    except Exception:
-        pass
-    if not func_strings:
-        try:
-            for sval in ctx.strings_near(target_va, window=256):
-                if sval and sval not in func_strings:
-                    func_strings.append(sval)
-        except Exception:
-            pass
+    func_strings = _extract_ctx_strings(ctx, target_va, raw_lines, radius=256)
 
     domain_callees, suppressed_traces = filter_enterprise_trace_callees(raw_callees)
     meaningful_callees = [c for c in domain_callees if _is_meaningful_symbol(c)]
@@ -533,7 +781,7 @@ def triage_function(
         suppress_enterprise_traces=True,
     )
 
-    cfg_edges, entry_bb, sink_bb = build_intra_function_cfg(raw_lines)
+    cfg_edges, entry_bb, sink_bb = build_intra_function_cfg(raw_lines, extra_edges=extra_cfg_edges)
     crux_res = edmonds_karp_crux_slice(
         {
             "func_addr": f"0x{target_va:x}",
@@ -678,20 +926,46 @@ def triage_function(
                 }
             )
 
+            active_peer_model = cfg.ollama_model
+            if cfg.auto_select_peer:
+                try:
+                    parsed_ol = urlparse(cfg.ollama_url)
+                    tags_url = f"{parsed_ol.scheme}://{parsed_ol.netloc}/api/tags"
+                    if _is_loopback_url(tags_url):
+                        with urllib.request.urlopen(tags_url, timeout=1.5) as tr:
+                            tdata = json.loads(tr.read().decode("utf-8", errors="replace"))
+                        installed_ol = [
+                            str(item.get("name"))
+                            for item in (tdata.get("models") or [])
+                            if isinstance(item, dict) and item.get("name")
+                        ]
+                        from .model_constellation import select_model_for_role
+
+                        active_peer_model = select_model_for_role(
+                            cfg.peer_role,
+                            installed_ol,
+                            exclude_vendor="Alibaba",
+                            default_tag=cfg.ollama_model,
+                        )
+                except Exception:
+                    active_peer_model = cfg.ollama_model
+
             ollama_resp = _http_post_json(
                 cfg.ollama_url,
                 {
-                    "model": cfg.ollama_model,
+                    "model": active_peer_model,
                     "messages": [
                         {"role": "system", "content": "Output only one canonical label from the list."},
                         {"role": "user", "content": compact_prompt},
                     ],
                     "stream": False,
                     "think": False,
+                    "keep_alive": cfg.ollama_keep_alive,
                     "options": {"temperature": 0.0, "num_predict": 16},
                 },
                 timeout_s=cfg.timeout_s,
             )
+            neural_verdict["peer_model"] = active_peer_model
             if ollama_resp and isinstance(ollama_resp.get("message"), Mapping):
                 peer_text = str(ollama_resp["message"].get("content", "")).strip()
                 peer_label = _extract_label_from_text(peer_text, cfg.taxonomy)
