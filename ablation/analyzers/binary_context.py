@@ -314,6 +314,7 @@ class BinaryContext:
         self._str_xref_idx: Dict[int, List[int]] = {}
         self._func_str_idx: Dict[int, List[int]] = {}
         self._stub_aliases: Dict[int, int] = {}
+        self._va_to_export: Dict[int, str] = {}
 
     # ── public factory ────────────────────────────────────────────────────────
 
@@ -561,8 +562,14 @@ class BinaryContext:
         discovered = reg.get_name(self.sha256, va)
         if discovered:
             return discovered
-        for sym, eva in self.exports.items():
-            if eva == va:
+        if self._va_to_export:
+            sym = self._va_to_export.get(va)
+            if sym:
+                return sym
+        elif self.exports:
+            self._va_to_export = {eva: s for s, eva in self.exports.items()}
+            sym = self._va_to_export.get(va)
+            if sym:
                 return sym
         plt_sym = self.plt.get(va)
         if plt_sym:
@@ -855,6 +862,11 @@ class BinaryContext:
             if is_dos_sys(data):
                 return cls._build_dos_sys(data, path, sha)
 
+        if len(data) >= 28:
+            from ablation.analyzers.macho_loader import is_macho_or_fat
+
+            if is_macho_or_fat(data):
+                return cls._build_macho(data, path, sha)
         if not _LIEF_OK:
             return ctx
 
@@ -1702,13 +1714,87 @@ class BinaryContext:
                         starts.add(va)
             except Exception:
                 pass
+            # ARM32 .ARM.exidx (SHT_ARM_EXIDX) PREL31 exact unwind function starts +
+            # Thumb-2 BL-verified target recovery for merged EXIDX_CANTUNWIND runs.
+            try:
+                text_sec = binary.get_section(".text")
+                text_data = bytes(text_sec.content) if text_sec else b""
+                text_va = int(text_sec.virtual_address) if text_sec else 0
+                text_hi = text_va + len(text_data)
+
+                def _looks_thumb_entry(fva: int) -> bool:
+                    off = fva - text_va
+                    if not text_data or off < 0 or off + 4 > len(text_data):
+                        return False
+                    hw0, hw1 = struct.unpack_from("<HH", text_data, off)
+                    # Classic ARM32 push/stmdb-sp! has bytes[2:4] == 0xE92D in LE -> hw1 == 0xE92D
+                    if hw1 == 0xE92D:
+                        return False
+                    # Thumb-16 push {..., lr} (0xB5xx), push (0xB4xx), sub sp (0xB0xx),
+                    # Thumb-32 stmdb sp! (hw0 == 0xE92D), Thumb ldr rN, [pc,#] (0x4800..0x4FFF),
+                    # Thumb-32 ldr.w (0xF8DF), or Thumb mov/bx
+                    if (hw0 & 0xFE00) == 0xB400 or hw0 == 0xE92D or (hw0 & 0xF800) == 0x4800:
+                        return True
+                    if hw0 == 0xF8DF or (hw0 & 0xFF00) == 0xB000 or (hw0 & 0xFF00) == 0x4600:
+                        return True
+                    return False
+
+                exidx_sec = binary.get_section(".ARM.exidx")
+                exidx_starts: List[int] = []
+                if exidx_sec and exidx_sec.size >= 8:
+                    ex_data = bytes(exidx_sec.content)
+                    ex_va = int(exidx_sec.virtual_address)
+                    for ei in range(0, len(ex_data) - 7, 8):
+                        w0 = struct.unpack_from("<I", ex_data, ei)[0]
+                        prel31 = w0 & 0x7FFFFFFF
+                        if prel31 & 0x40000000:
+                            prel31 -= 0x80000000
+                        fva = (ex_va + ei + prel31) & 0xFFFFFFFF
+                        if text_va <= fva < text_hi:
+                            exidx_starts.append(fva)
+                            starts.add(fva)
+                            if _looks_thumb_entry(fva):
+                                thumb.add(fva)
+
+                # If predominantly Thumb-2 code, recover additional internal Thumb-2 functions
+                # targeted by 32-bit Thumb-2 BL instructions (catches EXIDX_CANTUNWIND runs).
+                if text_data and len(text_data) >= 8 and (len(thumb) >= max(4, len(exidx_starts) // 3)):
+                    hw = np.frombuffer(text_data[: (len(text_data) // 2) * 2], dtype="<u2")
+                    if len(hw) >= 2:
+                        hw1_a = hw[:-1]
+                        hw2_a = hw[1:]
+                        is_bl = ((hw1_a & np.uint16(0xF800)) == np.uint16(0xF000)) & (
+                            (hw2_a & np.uint16(0xD000)) == np.uint16(0xD000)
+                        )
+                        bl_pos = np.nonzero(is_bl)[0]
+                        if len(bl_pos) > 0:
+                            h1 = hw1_a[bl_pos].astype(np.int64)
+                            h2 = hw2_a[bl_pos].astype(np.int64)
+                            S = (h1 >> 10) & 1
+                            J1 = (h2 >> 13) & 1
+                            J2 = (h2 >> 11) & 1
+                            I1 = (~(J1 ^ S)) & 1
+                            I2 = (~(J2 ^ S)) & 1
+                            imm = (S << 24) | (I1 << 23) | (I2 << 22) | ((h1 & 0x3FF) << 12) | ((h2 & 0x7FF) << 1)
+                            imm = np.where(imm >= 0x01000000, imm - 0x02000000, imm)
+                            pc_vas = np.int64(text_va) + (bl_pos.astype(np.int64) << 1)
+                            tvas = pc_vas + np.int64(4) + imm
+                            in_text = (tvas >= text_va) & (tvas < text_hi) & ((tvas & 1) == 0)
+                            for cand in np.unique(tvas[in_text]).tolist():
+                                c_int = int(cand)
+                                if c_int in starts:
+                                    continue
+                                if _looks_thumb_entry(c_int):
+                                    starts.add(c_int)
+                                    thumb.add(c_int)
+            except Exception:
+                pass
         # PPC64/PPC32: scan code segment for MFLR r0 function prologues.
         # Every non-leaf function opens with MFLR r0 to save the link register before calling out.
         # Runs as primary fallback (no starts) OR supplementary when starts<100 for ppc64le
         # binaries that use IBM .except instead of standard DWARF EH (IPA, large XLC binaries).
         if self.arch in ('ppc64', 'ppc32') and path and (not starts or len(starts) < 100):
             try:
-                import struct
                 with open(path, 'rb') as fh:
                     raw = fh.read()
                 # EI_DATA at offset 5: 1=ELFDATA2LSB (LE), 2=ELFDATA2MSB (BE)
@@ -2036,12 +2122,7 @@ class BinaryContext:
         self.call_edges = edges
 
     def _build_call_graph_arm32(self, data: bytes, binary) -> None:
-        """ARM32 call graph via numpy BL scan.
-
-        BL (condition=AL) encoding: byte[3] of 4-byte LE word == 0xEB.
-        Target: insn_va + 8 + sign_extend(word[23:0], 24) * 4
-        (ARM pipeline: PC = insn_addr + 8 during execution.)
-        """
+        """ARM32 and Thumb-2 call graph via vectorized ARM BL/BLX + Thumb-2 BL/BLX scan."""
         text_sec = binary.get_section(".text")
         if not text_sec:
             return
@@ -2051,89 +2132,86 @@ class BinaryContext:
         if N < 4:
             return
 
-        buf = np.frombuffer(sec_data, dtype=np.uint8)
-        word_count = N // 4
-        # MSByte of each 4-byte-aligned word (byte index 3, 7, 11, ...)
-        msb = buf[3: word_count * 4: 4]
-        # BL (cond=AL) = 0xEB; BLX label = 0xFA
-        bl_word_idx = np.where((msb == 0xEB) | (msb == 0xFA))[0]
-        if len(bl_word_idx) == 0:
-            self.call_edges = []
-            return
-
-        byte_off = bl_word_idx * 4
-        # Reconstruct 32-bit LE words
-        b0 = buf[byte_off    ].astype(np.uint32)
-        b1 = buf[byte_off + 1].astype(np.uint32)
-        b2 = buf[byte_off + 2].astype(np.uint32)
-        words = b0 | (b1 << 8) | (b2 << 16) | (msb[bl_word_idx].astype(np.uint32) << 24)
-
-        imm24 = words & np.uint32(0xFFFFFF)
-        # Sign-extend 24-bit to 32-bit signed
-        sign_bit = np.uint32(0x800000)
-        fill = np.uint32(0xFF000000)
-        imm_i32 = np.where(imm24 & sign_bit, (imm24 | fill).view(np.int32), imm24.astype(np.int32))
-
-        insn_vas = _va_to_i64(sec_va) + byte_off.astype(np.int64)
-        target_vas = insn_vas + np.int64(8) + imm_i32.astype(np.int64) * 4
-
-        plt_arr  = _va_arr_to_i64(sorted(self.plt.keys())) if self.plt         else np.empty(0, np.int64)
-        func_arr = _va_arr_to_i64(self.func_starts)         if self.func_starts else np.empty(0, np.int64)
-
-        valid = np.zeros(len(target_vas), dtype=bool)
-        if len(plt_arr):
-            hi = np.searchsorted(plt_arr, target_vas)
-            hi = np.minimum(hi, len(plt_arr) - 1)
-            valid |= plt_arr[hi] == target_vas
-        if len(func_arr):
-            hi = np.searchsorted(func_arr, target_vas)
-            hi = np.minimum(hi, len(func_arr) - 1)
-            valid |= func_arr[hi] == target_vas
-
-        insn_vas   = insn_vas[valid]
-        target_vas = target_vas[valid]
-
-        if len(func_arr) and len(insn_vas):
-            owner_idx = np.searchsorted(func_arr, insn_vas, side='right') - 1
-            owner_idx = np.maximum(owner_idx, 0)
-            owner_vas = func_arr[owner_idx]
-        else:
-            owner_vas = insn_vas
-
+        plt_arr = _va_arr_to_i64(sorted(self.plt.keys())) if self.plt else np.empty(0, np.int64)
+        func_arr = _va_arr_to_i64(self.func_starts) if self.func_starts else np.empty(0, np.int64)
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
         edges: List[Tuple[int, int, str]] = []
-        for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
-            label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
-            edges.append((int(owner_va), int(target_va), label))
 
-        # Second pass: capstone scan for Thumb BL/BLX in Thumb functions
+        def _append_valid(insn_vas_arr, target_vas_arr) -> None:
+            if len(target_vas_arr) == 0:
+                return
+            valid = np.zeros(len(target_vas_arr), dtype=bool)
+            if len(plt_arr):
+                hi = np.minimum(np.searchsorted(plt_arr, target_vas_arr), len(plt_arr) - 1)
+                valid |= plt_arr[hi] == target_vas_arr
+            if len(func_arr):
+                hi = np.minimum(np.searchsorted(func_arr, target_vas_arr), len(func_arr) - 1)
+                valid |= func_arr[hi] == target_vas_arr
+            if not np.any(valid):
+                return
+            iv = insn_vas_arr[valid]
+            tv = target_vas_arr[valid]
+            if len(func_arr):
+                owner_idx = np.maximum(np.searchsorted(func_arr, iv, side='right') - 1, 0)
+                ov = func_arr[owner_idx]
+            else:
+                ov = iv
+            for owner_va, target_va in zip(ov.tolist(), tv.tolist()):
+                label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
+                edges.append((int(owner_va), int(target_va), label))
+
+        # Pass 1: 32-bit ARM BL (0xEB) / BLX (0xFA) when binary contains ARM-mode functions
+        mostly_thumb = bool(self.thumb_funcs) and len(self.thumb_funcs) * 2 >= max(1, len(self.func_starts))
+        if not mostly_thumb:
+            buf = np.frombuffer(sec_data, dtype=np.uint8)
+            word_count = N // 4
+            msb = buf[3 : word_count * 4 : 4]
+            bl_word_idx = np.where((msb == 0xEB) | (msb == 0xFA))[0]
+            if len(bl_word_idx) > 0:
+                byte_off = bl_word_idx * 4
+                b0 = buf[byte_off].astype(np.uint32)
+                b1 = buf[byte_off + 1].astype(np.uint32)
+                b2 = buf[byte_off + 2].astype(np.uint32)
+                words = b0 | (b1 << 8) | (b2 << 16) | (msb[bl_word_idx].astype(np.uint32) << 24)
+                imm24 = words & np.uint32(0xFFFFFF)
+                sign_bit = np.uint32(0x800000)
+                fill = np.uint32(0xFF000000)
+                imm_i32 = np.where(imm24 & sign_bit, (imm24 | fill).view(np.int32), imm24.astype(np.int32))
+                insn_vas = _va_to_i64(sec_va) + byte_off.astype(np.int64)
+                target_vas = insn_vas + np.int64(8) + imm_i32.astype(np.int64) * 4
+                _append_valid(insn_vas, target_vas)
+
+        # Pass 2: Vectorized Thumb-2 32-bit BL (T1) and BLX (T2) scan
         if self.thumb_funcs:
-            import capstone
-            sorted_starts = self.func_starts
-            for i, fva in enumerate(sorted_starts):
-                if fva not in self.thumb_funcs:
-                    continue
-                end_va = sorted_starts[i + 1] if i + 1 < len(sorted_starts) else sec_va + N
-                func_size = min(end_va - fva, 4096)
-                if func_size <= 0:
-                    continue
-                off = fva - sec_va
-                if off < 0 or off + func_size > N:
-                    continue
-                chunk = sec_data[off: off + func_size]
-                cs = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
-                cs.detail = False
-                cs.skipdata = True
-                for insn in cs.disasm(chunk, fva):
-                    mn = insn.mnemonic.lower()
-                    if mn not in ('bl', 'blx'):
+            hw = np.frombuffer(sec_data[: (N // 2) * 2], dtype="<u2")
+            if len(hw) >= 2:
+                hw1_a = hw[:-1]
+                hw2_a = hw[1:]
+                pref_ok = (hw1_a & np.uint16(0xF800)) == np.uint16(0xF000)
+                is_bl = pref_ok & ((hw2_a & np.uint16(0xD000)) == np.uint16(0xD000))
+                is_blx = pref_ok & ((hw2_a & np.uint16(0xD001)) == np.uint16(0xC000))
+                for mask_arr, is_x in ((is_bl, False), (is_blx, True)):
+                    pos = np.nonzero(mask_arr)[0]
+                    if len(pos) == 0:
                         continue
-                    try:
-                        target = int(insn.op_str.strip().lstrip('#'), 16)
-                        label = self.plt.get(target, "") or va_to_export.get(target, "")
-                        edges.append((fva, target, label))
-                    except ValueError:
-                        pass
+                    h1 = hw1_a[pos].astype(np.int64)
+                    h2 = hw2_a[pos].astype(np.int64)
+                    S = (h1 >> 10) & 1
+                    J1 = (h2 >> 13) & 1
+                    J2 = (h2 >> 11) & 1
+                    I1 = (~(J1 ^ S)) & 1
+                    I2 = (~(J2 ^ S)) & 1
+                    if is_x:
+                        imm = (S << 24) | (I1 << 23) | (I2 << 22) | ((h1 & 0x3FF) << 12) | ((h2 & 0x7FE) << 1)
+                    else:
+                        imm = (S << 24) | (I1 << 23) | (I2 << 22) | ((h1 & 0x3FF) << 12) | ((h2 & 0x7FF) << 1)
+                    imm = np.where(imm >= 0x01000000, imm - 0x02000000, imm)
+                    iv = _va_to_i64(sec_va) + (pos.astype(np.int64) << 1)
+                    if is_x:
+                        tv = ((iv + np.int64(4)) & np.int64(~3)) + imm
+                    else:
+                        tv = iv + np.int64(4) + imm
+                    _append_valid(iv, tv)
 
         self.call_edges = edges
 
@@ -2525,104 +2603,19 @@ class BinaryContext:
         self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
 
     def _build_string_xref_index_arm64(self, data: bytes, binary) -> None:
-        """AArch64 string xref index via vectorized ADRP+ADD pair scan.
+        """AArch64 string xref index via vectorized non-adjacent ADRP+ADD scan (gap 1..8)."""
+        from ablation.analyzers.macho_loader import scan_arm64_adrp_add_string_xrefs
 
-        ARM64 materialises PC-relative addresses as a two-instruction pair:
-          ADRP X_d, #page_imm   — byte[3] & 0x9F == 0x90; loads 4KB-aligned page.
-          ADD  X_d, X_d, #off12 — byte[3] == 0x91 (64-bit, shift=0); adds page offset.
-        Combined: target = (PC & ~0xFFF) + sign_extend(imm21,21)<<12 + imm12.
-        Only consecutive (i, i+1) pairs with matching Rd/Rn are matched.
-        """
         text_sec = binary.get_section(".text")
         if not text_sec or not self.strings:
             return
         sec_data = bytes(text_sec.content)
         sec_va = int(text_sec.virtual_address)
-        N = len(sec_data)
-        if N < 8:
-            return
-
-        buf = np.frombuffer(sec_data, dtype=np.uint8)
-        word_count = N // 4
-        msb = buf[3: word_count * 4: 4]
-
-        # ADRP: bits 31:29=100, bits 28:24=10000 → byte[3] & 0x9F == 0x90
-        adrp_idx = np.where((msb & np.uint8(0x9F)) == np.uint8(0x90))[0]
-        if len(adrp_idx) == 0:
-            return
-
-        # Guard: next word must be in bounds
-        in_bounds = adrp_idx + 1 < word_count
-        adrp_idx = adrp_idx[in_bounds]
-        if len(adrp_idx) == 0:
-            return
-
-        byte_off = adrp_idx * 4
-        b0 = buf[byte_off    ].astype(np.uint32)
-        b1 = buf[byte_off + 1].astype(np.uint32)
-        b2 = buf[byte_off + 2].astype(np.uint32)
-        b3 = msb[adrp_idx].astype(np.uint32)
-        words_adrp = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-
-        # Decode ADRP fields
-        rd_adrp = words_adrp & np.uint32(0x1F)
-        immlo   = (words_adrp >> 29) & np.uint32(0x3)
-        immhi   = (words_adrp >> 5)  & np.uint32(0x7FFFF)
-        imm21   = (immhi << 2) | immlo
-        # Sign-extend 21-bit → int32
-        sign21 = np.uint32(0x100000)
-        fill21 = np.uint32(0xFFE00000)
-        imm21_i32 = np.where(
-            imm21 & sign21,
-            (imm21 | fill21).view(np.int32),
-            imm21.astype(np.int32),
+        str_xref, func_str = scan_arm64_adrp_add_string_xrefs(
+            sec_data, sec_va, self.strings, self.func_starts, max_gap=8
         )
-
-        insn_vas = _va_to_i64(sec_va) + byte_off.astype(np.int64)
-        # page_base = (insn_va >> 12 + imm21_signed) << 12
-        page_num  = (insn_vas >> 12) + imm21_i32.astype(np.int64)
-        page_base = page_num << 12
-
-        # Decode next instruction (potential ADD)
-        nxt_byte_off = (adrp_idx + 1) * 4
-        nb0 = buf[nxt_byte_off    ].astype(np.uint32)
-        nb1 = buf[nxt_byte_off + 1].astype(np.uint32)
-        nb2 = buf[nxt_byte_off + 2].astype(np.uint32)
-        nb3 = buf[nxt_byte_off + 3].astype(np.uint32)
-        next_words = nb0 | (nb1 << 8) | (nb2 << 16) | (nb3 << 24)
-
-        # ADD (immediate, 64-bit, shift=0): bits 31:22 = 1001000100 = 0x244
-        is_add    = ((next_words >> 22) & np.uint32(0x3FF)) == np.uint32(0x244)
-        add_rn    = (next_words >> 5) & np.uint32(0x1F)
-        imm12     = (next_words >> 10) & np.uint32(0xFFF)
-        reg_match = add_rn == rd_adrp
-
-        valid = is_add & reg_match
-        if not np.any(valid):
-            return
-
-        target_vas   = page_base[valid] + imm12[valid].astype(np.int64)
-        insn_vas_hit = insn_vas[valid]
-
-        str_va_arr = _va_arr_to_i64(sorted(self.strings.keys()))
-        hits    = np.searchsorted(str_va_arr, target_vas)
-        clipped = np.minimum(hits, len(str_va_arr) - 1)
-        str_valid = str_va_arr[clipped] == target_vas
-
-        str_xref: Dict[int, List[int]] = {}
-        func_str: Dict[int, List[int]] = {}
-        for code_va, sva in zip(insn_vas_hit[str_valid].tolist(),
-                                target_vas[str_valid].tolist()):
-            code_va = int(code_va)
-            sva     = int(sva)
-            fva     = self.func_containing(code_va)
-            if fva is None:
-                continue
-            str_xref.setdefault(sva, []).append(code_va)
-            func_str.setdefault(fva, []).append(sva)
-
         self._str_xref_idx = str_xref
-        self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
+        self._func_str_idx = func_str
 
     def _build_string_xref_index_x86_32(self) -> None:
         """i386 absolute-address string xref via I386AbsoluteXrefScanner."""
@@ -2631,15 +2624,14 @@ class BinaryContext:
         scanner.inject(self)
 
     def _build_string_xref_index_arm32(self, data: bytes, binary) -> None:
-        """ARM32 string xref via LDR Rd, [PC, #off] literal pool scan.
+        """ARM32 / Thumb-2 string xref via direct literal-pool LDR and PIE (LDR + ADD rN, pc).
 
-        ARM mode: pool_va = insn_va + 8 + disp  (pipeline prefetch offset)
-        Thumb 16-bit: pool_va = ((insn_va + 4) & ~3) + disp  (word-aligned PC+4)
-        Thumb 32-bit: pool_va = insn_va + 4 + disp
-        The 4-byte word at pool_va is the string pointer.
+        Handles:
+          1. Absolute literal-pool loads: ``ldr rN, [pc, #disp]`` where ``*pool_va`` is a string VA.
+          2. Thumb-2 / ARM32 PIE PIC loads: ``ldr rN, [pc, #disp]`` followed within 1..8 insns by
+             ``add rN, pc`` -> ``target_va = (add_va + (4 if thumb else 8) + signed32(*pool_va)) & 0xFFFFFFFF``.
         """
-        import capstone
-        from capstone import arm as C_ARM
+        import bisect
 
         text_sec = binary.get_section('.text')
         if not text_sec or not self.strings:
@@ -2647,9 +2639,9 @@ class BinaryContext:
 
         text_data = bytes(text_sec.content)
         text_va = int(text_sec.virtual_address)
+        n_text = len(text_data)
         str_va_set = set(self.strings.keys())
 
-        # Build section map for dereferencing pool words
         sec_map: List[Tuple[int, int, bytes]] = []
         for sn in ('.text', '.rodata', '.data', '.data.rel.ro'):
             try:
@@ -2670,47 +2662,138 @@ class BinaryContext:
 
         str_xref: Dict[int, List[int]] = {}
         func_str: Dict[int, List[int]] = {}
-
         sorted_starts = self.func_starts or [text_va]
-        for i, fva in enumerate(sorted_starts):
-            end_va = sorted_starts[i + 1] if i + 1 < len(sorted_starts) else text_va + len(text_data)
-            is_thumb = fva in self.thumb_funcs
-            func_size = min(end_va - fva, 4096)
-            if func_size <= 0:
-                continue
-            off = fva - text_va
-            if off < 0 or off + func_size > len(text_data):
-                continue
-            chunk = text_data[off: off + func_size]
-            mode = capstone.CS_MODE_THUMB if is_thumb else capstone.CS_MODE_ARM
-            cs = capstone.Cs(capstone.CS_ARCH_ARM, mode)
-            cs.detail = True
-            cs.skipdata = True
-            for insn in cs.disasm(chunk, fva):
-                if insn.mnemonic.lower() != 'ldr':
+
+        def _record(code_va: int, sva: int) -> None:
+            fi = bisect.bisect_right(sorted_starts, code_va) - 1
+            if fi < 0:
+                return
+            fva = sorted_starts[fi]
+            str_xref.setdefault(sva, []).append(code_va)
+            func_str.setdefault(fva, []).append(sva)
+
+        # Fast vectorized Thumb-16 LDR rT, [PC, #imm8*4] (0x4800..0x4FFF) + ADD rT, PC (0x4478..0x447F)
+        mostly_thumb = bool(self.thumb_funcs) and len(self.thumb_funcs) * 2 >= max(1, len(sorted_starts))
+        if mostly_thumb and n_text >= 8:
+            hw = np.frombuffer(text_data[: (n_text // 2) * 2], dtype="<u2")
+            n_hw = len(hw)
+            ldr16_pos = np.nonzero((hw & np.uint16(0xF800)) == np.uint16(0x4800))[0]
+            for pi in ldr16_pos.tolist():
+                w = int(hw[pi])
+                rt = (w >> 8) & 0x7
+                imm = (w & 0xFF) << 2
+                insn_va = text_va + pi * 2
+                pool_va = ((insn_va + 4) & ~3) + imm
+                val = _read_word(pool_va)
+                if val is None:
                     continue
-                try:
-                    ops = insn.operands
-                    if len(ops) < 2:
-                        continue
-                    op1 = ops[1]
-                    if op1.type != C_ARM.ARM_OP_MEM:
-                        continue
-                    if insn.reg_name(op1.mem.base).lower() != 'pc':
-                        continue
-                    disp = op1.mem.disp
-                    if is_thumb and insn.size == 2:
-                        pool_va = ((insn.address + 4) & ~3) + disp
-                    elif is_thumb:
-                        pool_va = insn.address + 4 + disp
-                    else:
-                        pool_va = insn.address + 8 + disp
-                    ptr = _read_word(pool_va)
-                    if ptr is not None and ptr in str_va_set:
-                        str_xref.setdefault(ptr, []).append(insn.address)
-                        func_str.setdefault(fva, []).append(ptr)
-                except Exception:
+                if val in str_va_set:
+                    _record(insn_va, val)
                     continue
+                # Check next 1..10 halfwords for Thumb-16 ``add rT, pc`` (encoding: 0x4478 | rt)
+                sval = val - 0x100000000 if (val & 0x80000000) else val
+                add_pc_enc = 0x4478 | rt
+                limit = min(n_hw, pi + 12)
+                for j in range(pi + 1, limit):
+                    hj = int(hw[j])
+                    if hj == add_pc_enc:
+                        add_va = text_va + j * 2
+                        target = (add_va + 4 + sval) & 0xFFFFFFFF
+                        if target in str_va_set:
+                            _record(add_va, target)
+                        break
+                    # Stop if another Thumb-16 LDR overwrites rt
+                    if (hj & 0xF800) == 0x4800 and ((hj >> 8) & 0x7) == rt:
+                        break
+            # Also check Thumb-32 LDR.W rT, [PC, +/-imm12] (hw0: 0xF8DF / 0xF85F) + ADD rT, PC
+            ldr32_pos = np.nonzero((hw[:-1] == np.uint16(0xF8DF)) | (hw[:-1] == np.uint16(0xF85F)))[0]
+            for pi in ldr32_pos.tolist():
+                h0 = int(hw[pi])
+                h1 = int(hw[pi + 1])
+                rt = (h1 >> 12) & 0xF
+                imm12 = h1 & 0xFFF
+                insn_va = text_va + pi * 2
+                base_pc = (insn_va + 4) & ~3
+                pool_va = base_pc + imm12 if h0 == 0xF8DF else base_pc - imm12
+                val = _read_word(pool_va)
+                if val is None:
+                    continue
+                if val in str_va_set:
+                    _record(insn_va, val)
+                    continue
+                sval = val - 0x100000000 if (val & 0x80000000) else val
+                # Thumb-16 add rT, pc: bit 7 = rt[3], bits 2:0 = rt[2:0] -> 0x4478 | ((rt & 8) << 4) | (rt & 7)
+                add_pc_enc = 0x4478 | ((rt & 8) << 4) | (rt & 7)
+                limit = min(n_hw, pi + 14)
+                for j in range(pi + 2, limit):
+                    if int(hw[j]) == add_pc_enc:
+                        add_va = text_va + j * 2
+                        target = (add_va + 4 + sval) & 0xFFFFFFFF
+                        if target in str_va_set:
+                            _record(add_va, target)
+                        break
+        else:
+            import capstone
+            from capstone import arm as C_ARM
+
+            cs_arm = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+            cs_arm.detail = True
+            cs_arm.skipdata = True
+            cs_thumb = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+            cs_thumb.detail = True
+            cs_thumb.skipdata = True
+
+            for i, fva in enumerate(sorted_starts):
+                end_va = sorted_starts[i + 1] if i + 1 < len(sorted_starts) else text_va + n_text
+                is_thumb = fva in self.thumb_funcs
+                func_size = min(end_va - fva, 4096)
+                if func_size <= 0:
+                    continue
+                off = fva - text_va
+                if off < 0 or off + func_size > n_text:
+                    continue
+                chunk = text_data[off : off + func_size]
+                cs = cs_thumb if is_thumb else cs_arm
+                lit_regs: Dict[str, int] = {}
+                for insn in cs.disasm(chunk, fva):
+                    mn = insn.mnemonic.lower()
+                    if mn == 'ldr':
+                        try:
+                            ops = insn.operands
+                            if len(ops) >= 2 and ops[1].type == C_ARM.ARM_OP_MEM:
+                                if insn.reg_name(ops[1].mem.base).lower() == 'pc':
+                                    disp = ops[1].mem.disp
+                                    if is_thumb and insn.size == 2:
+                                        pool_va = ((insn.address + 4) & ~3) + disp
+                                    elif is_thumb:
+                                        pool_va = insn.address + 4 + disp
+                                    else:
+                                        pool_va = insn.address + 8 + disp
+                                    ptr = _read_word(pool_va)
+                                    if ptr is not None:
+                                        if ptr in str_va_set:
+                                            str_xref.setdefault(ptr, []).append(insn.address)
+                                            func_str.setdefault(fva, []).append(ptr)
+                                        elif ops[0].type == C_ARM.ARM_OP_REG:
+                                            lit_regs[insn.reg_name(ops[0].reg).lower()] = ptr
+                        except Exception:
+                            continue
+                    elif mn == 'add' and lit_regs:
+                        try:
+                            ops = insn.operands
+                            if len(ops) >= 2 and ops[0].type == C_ARM.ARM_OP_REG and ops[1].type == C_ARM.ARM_OP_REG:
+                                r0 = insn.reg_name(ops[0].reg).lower()
+                                r1 = insn.reg_name(ops[1].reg).lower()
+                                r2 = insn.reg_name(ops[2].reg).lower() if (len(ops) >= 3 and ops[2].type == C_ARM.ARM_OP_REG) else ""
+                                if r0 in lit_regs and (r1 == 'pc' or r2 == 'pc'):
+                                    val = lit_regs.pop(r0)
+                                    sval = val - 0x100000000 if (val & 0x80000000) else val
+                                    target = (insn.address + (4 if is_thumb else 8) + sval) & 0xFFFFFFFF
+                                    if target in str_va_set:
+                                        str_xref.setdefault(target, []).append(insn.address)
+                                        func_str.setdefault(fva, []).append(target)
+                        except Exception:
+                            continue
 
         self._str_xref_idx = str_xref
         self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
@@ -5766,9 +5849,10 @@ class BinaryContext:
         self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
 
     def _build_string_xref_index_pe_arm64(self, binary) -> None:
-        """Windows ARM64 PE string xrefs via ADRP + ADD immediate pairs."""
+        """Windows ARM64 PE string xrefs via vectorized non-adjacent ADRP + ADD (gap 1..8)."""
+        from ablation.analyzers.macho_loader import scan_arm64_adrp_add_string_xrefs
+
         base = self.base_va
-        str_set = self.strings
         str_xref: Dict[int, List[int]] = {}
         func_str: Dict[int, List[int]] = {}
         try:
@@ -5777,38 +5861,51 @@ class BinaryContext:
                     continue
                 sec_data = bytes(sec.content)
                 sec_va = base + int(sec.virtual_address)
-                n_words = len(sec_data) // 4
-                for wi in range(n_words - 1):
-                    w0 = struct.unpack_from("<I", sec_data, wi * 4)[0]
-                    if (w0 & 0x9F000000) != 0x90000000:
-                        continue
-                    rd = w0 & 0x1F
-                    immlo = (w0 >> 29) & 0x3
-                    immhi = (w0 >> 5) & 0x7FFFF
-                    imm21 = (immhi << 2) | immlo
-                    if imm21 & 0x100000:
-                        imm21 -= 0x200000
-                    pc = sec_va + wi * 4
-                    page = (pc & ~0xFFF) + (imm21 << 12)
-                    w1 = struct.unpack_from("<I", sec_data, (wi + 1) * 4)[0]
-                    if (w1 & 0xFF800000) == 0x91000000 and ((w1 >> 5) & 0x1F) == rd:
-                        imm12 = (w1 >> 10) & 0xFFF
-                        if (w1 >> 22) & 1:
-                            imm12 <<= 12
-                        target = page + imm12
-                        if target in str_set:
-                            fva = self.func_containing(pc)
-                            if fva is not None:
-                                str_xref.setdefault(target, []).append(pc)
-                                func_str.setdefault(fva, []).append(target)
+                sx, fx = scan_arm64_adrp_add_string_xrefs(
+                    sec_data, sec_va, self.strings, self.func_starts, max_gap=8
+                )
+                for k, vs in sx.items():
+                    str_xref.setdefault(k, []).extend(vs)
+                for k, vs in fx.items():
+                    func_str.setdefault(k, []).extend(vs)
         except Exception:
             pass
         self._str_xref_idx = str_xref
         self._func_str_idx = {k: list(dict.fromkeys(v)) for k, v in func_str.items()}
 
+    @classmethod
+    def _build_macho(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.analyzers.macho_loader import (
+            extract_macho_call_edges,
+            extract_macho_string_xrefs,
+            parse_macho,
+        )
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            img = parse_macho(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+        ctx.arch = img.arch
+        ctx.base_va = img.text_vmaddr
+        ctx.plt = dict(img.plt)
+        ctx.exports = dict(img.exports)
+        ctx.strings = dict(img.strings)
+        ctx.func_starts = list(img.func_starts)
+        ctx.call_edges = extract_macho_call_edges(img)
+        sx, fx = extract_macho_string_xrefs(img)
+        ctx._str_xref_idx = sx
+        ctx._func_str_idx = fx
+        ctx._build_indices()
+        return ctx
+
     # ── indices ────────────────────────────────────────────────────────────────
 
     def _build_indices(self) -> None:
+        # Build O(1) reverse export index before scanning call_edges
+        self._va_to_export = {eva: nm for nm, eva in self.exports.items()}
         # Rebuild callers_idx: sym_name -> [(caller_va, label)]
         callers_idx: Dict[str, List[Tuple[int, str]]] = {}
         callees_idx: Dict[int, List[Tuple[int, str]]] = {}
@@ -5829,9 +5926,15 @@ class BinaryContext:
         discovered = reg.get_name(self.sha256, va)
         if discovered:
             return discovered
-        for name, eva in self.exports.items():
-            if eva == va:
-                return name
+        if self._va_to_export:
+            hit = self._va_to_export.get(va)
+            if hit:
+                return hit
+        elif self.exports:
+            self._va_to_export = {eva: nm for nm, eva in self.exports.items()}
+            hit = self._va_to_export.get(va)
+            if hit:
+                return hit
         return f"0x{va:x}"
 
     # ── serialization ─────────────────────────────────────────────────────────

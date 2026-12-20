@@ -77,6 +77,88 @@ ENTERPRISE_TRACE_SYMBOLS: Tuple[str, ...] = (
 )
 
 
+# Compiler / C++ STL / CRT boilerplate markers excluded from candidate ranking
+# and separated from domain callees on large stripped C++ binaries.
+CPP_RUNTIME_BOILERPLATE_MARKERS: Tuple[str, ...] = (
+    "_znst",
+    "_znkst",
+    "_zst",
+    "_zn9__gnu_cxx",
+    "_znwm",
+    "_znam",
+    "_zdlpv",
+    "_zdapv",
+    "__cxa_",
+    "_unwind_",
+    "__gxx_personality",
+    "__stack_chk_fail",
+    "__libc_",
+    "frame_dummy",
+    "register_tm_clones",
+    "deregister_tm_clones",
+    "__do_global_",
+    "__security_check_cookie",
+    "_guard_dispatch_icall",
+    "__std_terminate",
+    "std::basic_string",
+    "std::__1::basic_string",
+    "std::ctype",
+    "operator new",
+    "operator delete",
+)
+
+
+def is_cpp_boilerplate_symbol(name: str) -> bool:
+    """Return True when a symbol is C++ STL / runtime / CRT boilerplate."""
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low.startswith(("??0", "??1", "??2", "??3", "??_")):
+        return True
+    return any(low.startswith(m) or m in low for m in CPP_RUNTIME_BOILERPLATE_MARKERS)
+
+
+def demangle_itanium_basic(name: str) -> str:
+    """Pure-stdlib basic Itanium C++ demangler (_ZN3Pan7Service4InitEv -> Pan::Service::Init, _Z13foo_barv -> foo_bar)."""
+    s = str(name or "").strip()
+    if s.startswith("__Z"):
+        s = s[1:]
+    if not s.startswith("_Z"):
+        return name
+    n = len(s)
+    # Top-level function: _Z<len><ident>...
+    if n > 2 and s[2].isdigit():
+        j = 2
+        while j < n and s[j].isdigit():
+            j += 1
+        length = int(s[2:j])
+        if 0 < length <= n - j:
+            return s[j : j + length]
+        return name
+    if not s.startswith("_ZN") and not s.startswith("_ZNK"):
+        return name
+    pos = 4 if s.startswith("_ZNK") else 3
+    parts: List[str] = []
+    while pos < n and s[pos] != "E":
+        if s[pos] == "S" and pos + 1 < n and s[pos + 1] == "t":
+            parts.append("std")
+            pos += 2
+            continue
+        if s[pos].isdigit():
+            j = pos
+            while j < n and s[j].isdigit():
+                j += 1
+            length = int(s[pos:j])
+            if length <= 0 or j + length > n:
+                break
+            parts.append(s[j : j + length])
+            pos = j + length
+            continue
+        break
+    return "::".join(parts) if len(parts) >= 2 else (parts[0] if parts else name)
+
+
 def is_enterprise_trace_symbol(name: str) -> bool:
     """Return True when a symbol name matches a known enterprise trace/log wrapper."""
     low = str(name or "").strip().lower()
@@ -98,6 +180,24 @@ def filter_enterprise_trace_callees(
         else:
             domain.append(sym)
     return domain, suppressed
+
+
+def filter_re_noise_callees(
+    callees: Sequence[str],
+) -> Tuple[List[str], List[str], List[str]]:
+    """Split callees into (domain_callees, suppressed_trace_callees, suppressed_cpp_boilerplate)."""
+    domain: List[str] = []
+    traces: List[str] = []
+    boilerplate: List[str] = []
+    for raw in callees:
+        sym = str(raw)
+        if is_enterprise_trace_symbol(sym):
+            traces.append(sym)
+        elif is_cpp_boilerplate_symbol(sym):
+            boilerplate.append(sym)
+        else:
+            domain.append(sym)
+    return domain, traces, boilerplate
 
 
 _SYMBOL_TO_PRIMITIVE: Tuple[Tuple[Tuple[str, ...], str, float], ...] = (

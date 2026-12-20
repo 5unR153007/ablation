@@ -26,7 +26,10 @@ import urllib.request
 
 from .cellgemma_re import (
     CellGemmaResidualAnalyzer,
+    demangle_itanium_basic,
     filter_enterprise_trace_callees,
+    filter_re_noise_callees,
+    is_cpp_boilerplate_symbol,
 )
 from .eliza_gear1 import Gear1ElizaEngine
 from .partition_wrapper import build_residual_slice_packet
@@ -686,29 +689,43 @@ def _extract_label_from_text(text: str, taxonomy: Sequence[str]) -> str:
 
 
 def _pick_default_functions(ctx: Any, max_functions: int) -> List[int]:
-    if not getattr(ctx, "func_starts", None):
+    starts = getattr(ctx, "func_starts", None)
+    if not starts:
         return [ctx.base_va] if getattr(ctx, "base_va", 0) else []
+    total = len(starts)
+    if total > 4000:
+        stride = max(1, total // 4000)
+        candidates = starts[::stride]
+    else:
+        candidates = starts
     scored: List[Tuple[int, int]] = []
-    for va in ctx.func_starts[:2000]:
-        score = 0
-        try:
-            callees = ctx.callees_of(va)
-            score += min(len(callees), 20) * 3
-        except Exception:
-            pass
-        try:
-            strs = _extract_ctx_strings(ctx, va)
-            score += min(len(strs), 10) * 2
-        except Exception:
-            pass
+    for va in candidates:
         nm = ""
         try:
             nm = ctx.name(va)
         except Exception:
             pass
+        if is_cpp_boilerplate_symbol(nm):
+            continue
+        score = 0
+        try:
+            callees = ctx.callees_of(va)
+            dom_c = [cname for _, cname in callees if cname and not is_cpp_boilerplate_symbol(cname)]
+            score += min(len(dom_c), 20) * 3
+            if not dom_c and callees:
+                score += min(len(callees), 12)
+        except Exception:
+            pass
+        try:
+            strs = _extract_ctx_strings(ctx, va)
+            score += min(len(strs), 12) * 4
+        except Exception:
+            pass
         if nm and not nm.startswith("0x"):
             score += 4
         scored.append((score, va))
+    if not scored:
+        return list(starts[: max(1, int(max_functions))])
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
     chosen = [va for _, va in scored[: max(1, int(max_functions))]]
     return chosen
@@ -774,7 +791,15 @@ def triage_function(
 
     func_strings = _extract_ctx_strings(ctx, target_va, raw_lines, radius=256)
 
-    domain_callees, suppressed_traces = filter_enterprise_trace_callees(raw_callees)
+    domain_callees, suppressed_traces, suppressed_cpp = filter_re_noise_callees(raw_callees)
+    if func_name and (func_name.startswith("_Z") or func_name.startswith("__Z")):
+        dem = demangle_itanium_basic(func_name)
+        if dem != func_name:
+            func_name = dem
+    domain_callees = [
+        demangle_itanium_basic(c) if c.startswith(("_Z", "__Z")) else c
+        for c in domain_callees
+    ]
     meaningful_callees = [c for c in domain_callees if _is_meaningful_symbol(c)]
     semantic_anchors_count = (
         (1 if _is_meaningful_symbol(func_name) else 0)
@@ -1066,6 +1091,7 @@ def triage_function(
         "slice_token_reduction_pct": token_reduction_pct,
         "domain_callees": domain_callees,
         "suppressed_trace_callees": suppressed_traces,
+        "suppressed_cpp_boilerplate_callees": suppressed_cpp,
         "format_enrichment": fmt_enrich,
         "strings_sample": func_strings[:16],
         "cellgemma_residual": cellgemma,

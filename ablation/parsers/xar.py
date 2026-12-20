@@ -9,6 +9,7 @@ zip-bomb-safe member extraction.
 from __future__ import annotations
 
 import argparse
+import base64
 import bz2
 import hashlib
 import json
@@ -20,9 +21,11 @@ import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 XAR_MAGIC = b"xar!"
+PBZX_MAGIC = b"pbzx"
+BOM_MAGIC = b"BOMStore"
 DEFAULT_MAX_XAR_OUTPUT = 256 * 1024 * 1024
 MAX_XAR_TOC_BYTES = 16 * 1024 * 1024
 MAX_XAR_MEMBERS = 100_000
@@ -77,6 +80,95 @@ class XarMember:
 
 
 @dataclass
+class XarCertificate:
+    """Minimal DER-parsed X.509 certificate metadata from XAR XMLDSig/CMS."""
+
+    sha256: str
+    der_size: int
+    common_names: List[str] = field(default_factory=list)
+    organizations: List[str] = field(default_factory=list)
+    org_units: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "sha256": self.sha256,
+            "der_size": self.der_size,
+            "common_names": list(self.common_names),
+            "organizations": list(self.organizations),
+            "org_units": list(self.org_units),
+        }
+
+
+@dataclass
+class XarSignature:
+    """Parsed <signature> or <x-signature> block from XAR TOC."""
+
+    tag: str
+    style: str
+    offset: int
+    size: int
+    certificates: List[XarCertificate] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "tag": self.tag,
+            "style": self.style,
+            "offset": self.offset,
+            "size": self.size,
+            "certificate_count": len(self.certificates),
+            "certificates": [c.to_dict() for c in self.certificates],
+        }
+
+
+@dataclass
+class BomEntry:
+    """Single entry decoded from an Apple BOMStore Paths B-tree."""
+
+    path: str
+    entry_type: int
+    mode: int
+    size: int
+    crc32: int
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "path": self.path,
+            "type": {1: "file", 2: "dir", 3: "symlink", 4: "device"}.get(self.entry_type, f"type_{self.entry_type}"),
+            "mode": oct(self.mode),
+            "size": self.size,
+            "crc32": f"0x{self.crc32:08x}" if self.crc32 else "",
+        }
+
+
+@dataclass
+class BomArchive:
+    """Parsed Apple BOMStore bill-of-materials archive."""
+
+    version: int
+    block_count: int
+    vars: List[str]
+    entries: List[BomEntry] = field(default_factory=list)
+
+    def to_dict(self, *, include_entries: bool = False) -> Dict[str, object]:
+        file_entries = [e for e in self.entries if e.entry_type == 1]
+        dir_entries = [e for e in self.entries if e.entry_type == 2]
+        out: Dict[str, object] = {
+            "format": "apple_bomstore",
+            "version": self.version,
+            "block_count": self.block_count,
+            "vars": list(self.vars),
+            "entry_count": len(self.entries),
+            "file_count": len(file_entries),
+            "dir_count": len(dir_entries),
+            "total_declared_bytes": sum(e.size for e in file_entries),
+            "sample_paths": [e.path for e in self.entries[:25]],
+        }
+        if include_entries:
+            out["entries"] = [e.to_dict() for e in self.entries]
+        return out
+
+
+@dataclass
 class XarArchive:
     """Parsed macOS XAR archive."""
 
@@ -91,6 +183,7 @@ class XarArchive:
     heap_offset: int
     toc_checksum_verified: Optional[bool]
     members: List[XarMember] = field(default_factory=list)
+    signatures: List[XarSignature] = field(default_factory=list)
     data: bytes = field(repr=False, default=b"")
 
     def get_member(self, path: str) -> Optional[XarMember]:
@@ -152,7 +245,7 @@ class XarArchive:
         return out
 
     def inspect_payload_cpio(self) -> Dict[str, object]:
-        """Inspect nested gzip+cpio Payload / Scripts archives if present."""
+        """Inspect nested gzip+cpio or pbzx+cpio Payload / Scripts archives if present."""
         from ablation.dynix.cpio import parse_cpio
 
         out: Dict[str, object] = {}
@@ -161,13 +254,21 @@ class XarArchive:
             if m.kind != "file" or base not in ("Payload", "Scripts"):
                 continue
             blob = self.read_member_bytes(m, verify_checksum=True)
+            cpio_raw: Optional[bytes] = None
+            container_kind = ""
             if blob[:2] == b"\x1f\x8b":
                 dobj = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 cpio_raw = dobj.decompress(blob, DEFAULT_MAX_XAR_OUTPUT + 1) + dobj.flush()
+                container_kind = "gzip"
+            elif blob[:4] == PBZX_MAGIC:
+                cpio_raw = decompress_pbzx(blob, max_output=DEFAULT_MAX_XAR_OUTPUT)
+                container_kind = "pbzx"
+            if cpio_raw is not None:
                 if len(cpio_raw) > DEFAULT_MAX_XAR_OUTPUT:
                     raise XarError(f"{self.source}: nested {m.path} exceeds output limit")
                 entries = parse_cpio(cpio_raw)
                 out[m.path] = {
+                    "compression": container_kind,
                     "cpio_format": entries[0].format_variant if entries else "empty",
                     "uncompressed_bytes": len(cpio_raw),
                     "entry_count": len(entries),
@@ -175,7 +276,25 @@ class XarArchive:
                 }
         return out
 
-    def to_dict(self, *, include_members: bool = True, inspect_payloads: bool = False) -> Dict[str, object]:
+    def inspect_bom(self, *, include_entries: bool = False) -> Dict[str, object]:
+        """Inspect embedded Apple BOMStore (Bom) files without decompressing Payloads."""
+        out: Dict[str, object] = {}
+        for m in self.members:
+            if m.kind != "file" or Path(m.path).name != "Bom":
+                continue
+            blob = self.read_member_bytes(m, verify_checksum=True)
+            if blob[:8] == BOM_MAGIC:
+                bom = parse_bom(blob)
+                out[m.path] = bom.to_dict(include_entries=include_entries)
+        return out
+
+    def to_dict(
+        self,
+        *,
+        include_members: bool = True,
+        inspect_payloads: bool = False,
+        inspect_bom: bool = False,
+    ) -> Dict[str, object]:
         out: Dict[str, object] = {
             "source": self.source,
             "format": "apple_xar",
@@ -191,7 +310,10 @@ class XarArchive:
             "member_count": len(self.members),
             "file_count": sum(1 for m in self.members if m.kind == "file"),
             "dir_count": sum(1 for m in self.members if m.kind == "directory"),
+            "signatures": [s.to_dict() for s in self.signatures],
         }
+        if inspect_bom:
+            out["bom_archives"] = self.inspect_bom()
         if inspect_payloads:
             out["nested_payloads"] = self.inspect_payload_cpio()
         if include_members:
@@ -205,6 +327,214 @@ def _verify_digest(data: bytes, alg: str, expected_hex: str) -> bool:
         return True
     calc = hashlib.new(name, data).hexdigest()
     return calc.lower() == expected_hex.strip().lower()
+
+
+def _extract_der_rdns(der: bytes) -> Dict[str, List[str]]:
+    oid_map = {
+        b"\x06\x03\x55\x04\x03": "common_names",
+        b"\x06\x03\x55\x04\x0a": "organizations",
+        b"\x06\x03\x55\x04\x0b": "org_units",
+    }
+    res: Dict[str, List[str]] = {v: [] for v in oid_map.values()}
+    n = len(der)
+    for oid, key in oid_map.items():
+        pos = 0
+        seen = res[key]
+        while True:
+            idx = der.find(oid, pos)
+            if idx == -1:
+                break
+            pos = idx + len(oid)
+            if pos + 2 >= n:
+                break
+            tag = der[pos]
+            if tag not in (0x0C, 0x13, 0x14, 0x16, 0x1E):
+                continue
+            lb = der[pos + 1]
+            if lb < 0x80:
+                slen, voff = lb, pos + 2
+            elif lb == 0x81 and pos + 3 <= n:
+                slen, voff = der[pos + 2], pos + 3
+            else:
+                continue
+            if slen <= 0 or voff + slen > n:
+                continue
+            raw_v = der[voff : voff + slen]
+            txt = (
+                raw_v.decode("utf-16-be", errors="ignore").strip()
+                if tag == 0x1E
+                else raw_v.decode("utf-8", errors="replace").strip()
+            )
+            if txt and txt not in seen:
+                seen.append(txt)
+    return res
+
+
+def _parse_toc_signatures(toc_el: ET.Element) -> List[XarSignature]:
+    sigs: List[XarSignature] = []
+    for child in toc_el:
+        local = child.tag.rsplit("}", 1)[-1]
+        if local not in ("signature", "x-signature"):
+            continue
+        style = child.attrib.get("style", "")
+        off = int(child.findtext("offset") or "0")
+        sz = int(child.findtext("size") or "0")
+        certs: List[XarCertificate] = []
+        for elem in child.iter():
+            if elem.tag.rsplit("}", 1)[-1] == "X509Certificate" and elem.text:
+                b64 = "".join(elem.text.split())
+                try:
+                    der = base64.b64decode(b64, validate=False)
+                except Exception:
+                    continue
+                rdns = _extract_der_rdns(der)
+                certs.append(
+                    XarCertificate(
+                        sha256=hashlib.sha256(der).hexdigest(),
+                        der_size=len(der),
+                        common_names=rdns["common_names"],
+                        organizations=rdns["organizations"],
+                        org_units=rdns["org_units"],
+                    )
+                )
+        sigs.append(XarSignature(tag=local, style=style, offset=off, size=sz, certificates=certs))
+    return sigs
+
+
+def decompress_pbzx(data: bytes, *, max_output: int = DEFAULT_MAX_XAR_OUTPUT) -> bytes:
+    """Decompress an Apple ``pbzx`` chunked XZ/raw stream with strict byte-ceiling enforcement."""
+    if len(data) < 12 or data[:4] != PBZX_MAGIC:
+        raise XarError("Not a valid pbzx stream")
+    _flags = struct.unpack_from(">Q", data, 4)[0]
+    pos = 12
+    n = len(data)
+    out_chunks: List[bytes] = []
+    total = 0
+    while pos + 16 <= n:
+        uncomp_sz, comp_sz = struct.unpack_from(">QQ", data, pos)
+        pos += 16
+        if comp_sz == 0 or pos + comp_sz > n:
+            raise XarError(f"Truncated pbzx chunk at offset 0x{pos:x}")
+        chunk = data[pos : pos + comp_sz]
+        pos += comp_sz
+        if comp_sz == uncomp_sz and chunk[:6] != b"\xfd7zXZ\x00":
+            dec = chunk
+        else:
+            dec = lzma.decompress(chunk)
+        total += len(dec)
+        if total > max_output:
+            raise XarError(f"pbzx output exceeds safety limit ({total} > {max_output})")
+        out_chunks.append(dec)
+    return b"".join(out_chunks)
+
+
+def parse_bom(data: bytes) -> BomArchive:
+    """Pure-stdlib Apple BOMStore bill-of-materials parser (decodes Paths B-tree)."""
+    if len(data) < 32 or data[:8] != BOM_MAGIC:
+        raise XarError("Not an Apple BOMStore archive")
+    _magic, ver, nblocks, idx_off, idx_len, vars_off, _vars_len = struct.unpack_from(">8sIIIIII", data, 0)
+    if idx_off + 4 > len(data) or vars_off + 4 > len(data):
+        raise XarError("Invalid BOMStore table offsets")
+
+    n_entries = struct.unpack_from(">I", data, idx_off)[0]
+    if idx_off + 4 + n_entries * 8 > len(data):
+        raise XarError("Truncated BOMStore block table")
+    blocks: List[Tuple[int, int]] = []
+    for i in range(n_entries):
+        addr, length = struct.unpack_from(">II", data, idx_off + 4 + i * 8)
+        blocks.append((addr, length))
+
+    n_vars = struct.unpack_from(">I", data, vars_off)[0]
+    pos = vars_off + 4
+    vars_map: Dict[str, int] = {}
+    for _ in range(n_vars):
+        if pos + 5 > len(data):
+            break
+        blk_idx, name_len = struct.unpack_from(">IB", data, pos)
+        pos += 5
+        if pos + name_len > len(data):
+            break
+        vname = data[pos : pos + name_len].decode("ascii", errors="replace")
+        pos += name_len
+        vars_map[vname] = blk_idx
+
+    entries: List[BomEntry] = []
+    if "Paths" in vars_map and vars_map["Paths"] < len(blocks):
+        p_addr, p_len = blocks[vars_map["Paths"]]
+        if p_len >= 21 and p_addr + 21 <= len(data) and data[p_addr : p_addr + 4] == b"tree":
+            _tm, _tv, root_blk, _nodesz, _pcnt, _unk = struct.unpack_from(">4sIIIIB", data, p_addr)
+            # Walk down to leftmost leaf
+            blk = root_blk
+            visited: Set[int] = set()
+            while 0 < blk < len(blocks) and blk not in visited:
+                visited.add(blk)
+                na, nl = blocks[blk]
+                if nl < 12 or na + nl > len(data):
+                    break
+                is_leaf, count, fwd, _bwd = struct.unpack_from(">HHII", data, na)
+                if is_leaf:
+                    break
+                if count == 0 or na + 16 > len(data):
+                    break
+                blk = struct.unpack_from(">I", data, na + 12)[0]
+
+            # Iterate leaf chain via forward pointers
+            raw_nodes: List[Tuple[int, int, str, int, int, int, int]] = []
+            leaf_visited: Set[int] = set()
+            while 0 < blk < len(blocks) and blk not in leaf_visited:
+                leaf_visited.add(blk)
+                na, nl = blocks[blk]
+                if nl < 12 or na + nl > len(data):
+                    break
+                is_leaf, count, fwd, _bwd = struct.unpack_from(">HHII", data, na)
+                if not is_leaf:
+                    break
+                for j in range(count):
+                    eoff = na + 12 + j * 8
+                    if eoff + 8 > na + nl:
+                        break
+                    val_idx, key_idx = struct.unpack_from(">II", data, eoff)
+                    if key_idx >= len(blocks) or val_idx >= len(blocks):
+                        continue
+                    ka, kl = blocks[key_idx]
+                    va, vl = blocks[val_idx]
+                    if kl < 5 or ka + kl > len(data) or vl < 8 or va + vl > len(data):
+                        continue
+                    parent_id = struct.unpack_from(">I", data, ka)[0]
+                    fname = data[ka + 4 : ka + kl].rstrip(b"\x00").decode("utf-8", errors="replace")
+                    file_id, info_idx = struct.unpack_from(">II", data, va)
+                    etype = mode = fsize = crc32 = 0
+                    if info_idx < len(blocks):
+                        ia, il = blocks[info_idx]
+                        if il >= 23 and ia + il <= len(data):
+                            etype = data[ia]
+                            mode = struct.unpack_from(">H", data, ia + 4)[0]
+                            fsize = struct.unpack_from(">I", data, ia + 18)[0]
+                            if il >= 27:
+                                crc32 = struct.unpack_from(">I", data, ia + 23)[0]
+                    raw_nodes.append((file_id, parent_id, fname, etype, mode, fsize, crc32))
+                blk = fwd
+
+            # Reconstruct full paths from parent_id chain
+            by_id: Dict[int, Tuple[int, str]] = {fid: (pid, fn) for fid, pid, fn, *_ in raw_nodes}
+            for fid, pid, fn, etype, mode, fsize, crc32 in raw_nodes:
+                parts = [fn]
+                cur = pid
+                guard = 0
+                while cur in by_id and guard < 64:
+                    p_parent, p_name = by_id[cur]
+                    parts.append(p_name)
+                    if p_parent == 0 or p_parent == cur:
+                        break
+                    cur = p_parent
+                    guard += 1
+                parts.reverse()
+                full_path = "/".join(parts)
+                if full_path.startswith("./") and len(full_path) > 2:
+                    pass
+                entries.append(BomEntry(path=full_path, entry_type=etype, mode=mode, size=fsize, crc32=crc32))
+
+    return BomArchive(version=ver, block_count=nblocks, vars=list(vars_map.keys()), entries=entries)
 
 
 def is_xar_archive(data: bytes) -> bool:
@@ -303,6 +633,7 @@ def parse_xar(data: bytes, *, source: str = "<memory>") -> XarArchive:
 
     members: List[XarMember] = []
     _walk_toc_files(toc_el, "", members)
+    signatures = _parse_toc_signatures(toc_el)
 
     return XarArchive(
         source=source,
@@ -316,6 +647,7 @@ def parse_xar(data: bytes, *, source: str = "<memory>") -> XarArchive:
         heap_offset=heap_offset,
         toc_checksum_verified=toc_verified,
         members=members,
+        signatures=signatures,
         data=data,
     )
 
@@ -391,8 +723,9 @@ def build_parser(prog: str = "ablation xar") -> argparse.ArgumentParser:
     p_info = sub.add_parser("info", help="inspect a XAR / macOS .pkg archive")
     p_info.add_argument("input")
     p_info.add_argument("--summary-only", action="store_true")
-    p_info.add_argument("--inspect-payloads", action="store_true", help="also summarize nested gzip+cpio Payload/Scripts")
-    p_info.set_defaults(handler=lambda a: (print(json.dumps(read_xar(a.input).to_dict(include_members=not a.summary_only, inspect_payloads=a.inspect_payloads), indent=2)), 0)[1])
+    p_info.add_argument("--inspect-payloads", action="store_true", help="also summarize nested gzip/pbzx+cpio Payload/Scripts")
+    p_info.add_argument("--inspect-bom", action="store_true", help="also parse embedded Apple BOMStore (Bom) file inventories")
+    p_info.set_defaults(handler=lambda a: (print(json.dumps(read_xar(a.input).to_dict(include_members=not a.summary_only, inspect_payloads=a.inspect_payloads, inspect_bom=a.inspect_bom), indent=2)), 0)[1])
 
     p_ext = sub.add_parser("extract", help="safely extract files from a XAR / macOS .pkg archive")
     p_ext.add_argument("input")

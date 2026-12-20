@@ -323,6 +323,18 @@ def cmd_xar(args):
     return xar_main(args.arguments)
 
 
+def cmd_msi(args):
+    from ablation.parsers.msi_ole2 import main as msi_main
+
+    return msi_main(args.arguments)
+
+
+def cmd_macho(args):
+    from ablation.analyzers.macho_loader import main as macho_main
+
+    return macho_main(args.arguments)
+
+
 def cmd_ibm_zos(args):
     from ablation.ibm_zos.cli import main as zos_main
 
@@ -3057,6 +3069,14 @@ def main():
     p_xar = sub.add_parser('xar', help='Apple / macOS XAR (xar!) .pkg archive analysis and safe extraction')
     p_xar.add_argument('arguments', nargs=argparse.REMAINDER, help='info or extract arguments')
     p_xar.set_defaults(func=cmd_xar)
+
+    p_msi = sub.add_parser('msi', help='Windows Installer (.msi) OLE2/CFBF table, Authenticode, and CAB analysis')
+    p_msi.add_argument('arguments', nargs=argparse.REMAINDER, help='inspect or extract-cab arguments')
+    p_msi.set_defaults(func=cmd_msi)
+
+    p_macho = sub.add_parser('macho', help='Mach-O and Universal/Fat Mach-O binary & LC_CODE_SIGNATURE analysis')
+    p_macho.add_argument('arguments', nargs=argparse.REMAINDER, help='info arguments')
+    p_macho.set_defaults(func=cmd_macho)
 
     # ibm-zos
     p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, SMP/E, DB2 DBRM, Compiled REXX, S/390 load module, OMF object deck, SECEX, and side-deck analysis')

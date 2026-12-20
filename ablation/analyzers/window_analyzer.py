@@ -722,8 +722,11 @@ class WindowAnalyzer:
         self._text_start: int = 0
         self._text_end: int = 0
         self._md: Optional[capstone.Cs] = None
+        self._md_thumb: Optional[capstone.Cs] = None
         self._direct_calls: List[Tuple[int, int, str]] = []
         self._sections = []
+        self._macho = None
+        self._thumb_funcs = set()
         self._som = None
         self._alpha = None
         self._alpha_pe = None
@@ -774,6 +777,8 @@ class WindowAnalyzer:
             self._load_m88k()
         elif self.arch in ('mips32', 'mips64') and data and data[:4] == b'\x7fELF':
             self._load_mips()
+        elif data and len(data) >= 28 and self._is_macho_data(data):
+            self._load_macho()
         elif _LIEF_OK and data:
             self._load_lief()
 
@@ -1450,6 +1455,34 @@ class WindowAnalyzer:
                     self.strings[rodata.header.sh_addr + start] = value.decode('ascii')
                 start = end + 1
 
+    @staticmethod
+    def _is_macho_data(data: bytes) -> bool:
+        from ablation.analyzers.macho_loader import is_macho_or_fat
+
+        return is_macho_or_fat(data)
+
+    def _load_macho(self) -> None:
+        from ablation.analyzers.macho_loader import parse_macho
+
+        try:
+            img = parse_macho(self.data, source=self.path or "<memory>")
+        except Exception:
+            return
+        self._macho = img
+        self.data = img.slice_bytes
+        self.arch = img.arch
+        self.base_va = img.text_vmaddr
+        self._is_pie = False
+        self._sections = [(s.addr, s.offset, s.size) for s in img.sections if s.size > 0 and s.offset > 0]
+        text_sec = img.get_section("__TEXT", "__text")
+        if text_sec is not None:
+            self._text_start = text_sec.addr
+            self._text_end = text_sec.addr + text_sec.size
+        self.plt = dict(img.plt)
+        self.strings = dict(img.strings)
+        self._sym_names = {va: nm for nm, va in img.exports.items()}
+        self._func_starts = set(img.func_starts)
+
     def _load_lief(self) -> None:
         # XCOFF: use xcoff_parser directly (LIEF does not support XCOFF)
         if self.data[:2] in (b'\x01\xdf', b'\x01\xf7', b'\x01\xef'):
@@ -1496,6 +1529,38 @@ class WindowAnalyzer:
 
         # Build .rodata string map
         self._build_strings(binary)
+
+        # Record Thumb-2 entries for ARM32 ELF binaries (from .dynsym & .ARM.exidx)
+        if self.arch == 'arm32':
+            try:
+                for sym in binary.dynamic_symbols:
+                    if sym.value and (sym.value & 1):
+                        self._thumb_funcs.add(sym.value & ~1)
+                exidx = binary.get_section(".ARM.exidx")
+                tsec = binary.get_section(".text")
+                if exidx and tsec and exidx.size >= 8:
+                    ex_data = bytes(exidx.content)
+                    ex_va = int(exidx.virtual_address)
+                    td = bytes(tsec.content)
+                    tva = int(tsec.virtual_address)
+                    for ei in range(0, len(ex_data) - 7, 8):
+                        w0 = struct.unpack_from("<I", ex_data, ei)[0]
+                        prel31 = w0 & 0x7FFFFFFF
+                        if prel31 & 0x40000000:
+                            prel31 -= 0x80000000
+                        fva = (ex_va + ei + prel31) & 0xFFFFFFFF
+                        off = fva - tva
+                        if 0 <= off <= len(td) - 4:
+                            hw0, hw1 = struct.unpack_from("<HH", td, off)
+                            if hw1 != 0xE92D and (
+                                (hw0 & 0xFE00) == 0xB400
+                                or hw0 == 0xE92D
+                                or (hw0 & 0xF800) == 0x4800
+                                or hw0 == 0xF8DF
+                            ):
+                                self._thumb_funcs.add(fva)
+            except Exception:
+                pass
 
     def _load_xcoff(self) -> None:
         """Populate text bounds, plt, and strings from an XCOFF binary.
@@ -2212,6 +2277,24 @@ class WindowAnalyzer:
                 c['va']: c for c in self._alpha.call_sites(start_va, start_va + len(chunk))
             }
         md = self._cs()
+        if self.arch == 'arm32':
+            use_thumb = bool(start_va & 1) or (start_va & ~1) in self._thumb_funcs
+            if not use_thumb and len(chunk) >= 4:
+                hw0, hw1 = struct.unpack_from('<HH', chunk, 0)
+                if hw1 != 0xE92D and (
+                    (hw0 & 0xFE00) == 0xB400
+                    or hw0 == 0xE92D
+                    or (hw0 & 0xF800) == 0x4800
+                    or hw0 == 0xF8DF
+                    or (len(self._thumb_funcs) >= 8)
+                ):
+                    use_thumb = True
+            if use_thumb:
+                start_va = start_va & ~1
+                if self._md_thumb is None:
+                    self._md_thumb = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+                    self._md_thumb.skipdata = True
+                md = self._md_thumb
         for insn in md.disasm(chunk, start_va):
             mnemonic = insn.mnemonic
             op_str = insn.op_str
