@@ -826,7 +826,6 @@ def parse_som(data: bytes, source: str = "<bytes>") -> SomImage:
         ("space strings", header["space_strings_location"], header["space_strings_size"]),
         ("space dictionary", header["space_location"], header["space_total"] * 36),
         ("subspace dictionary", header["subspace_location"], header["subspace_total"] * 40),
-        ("dynamic loader header", text_file, 0x70),
     ):
         _bounded(data, offset, size, label)
     space_strings = data[header["space_strings_location"]:header["space_strings_location"] + header["space_strings_size"]]
@@ -852,82 +851,99 @@ def parse_som(data: bytes, source: str = "<bytes>") -> SomImage:
         space_index, flags, file_offset, initialized_size, va, size, alignment, name_index, fixup_index, fixup_count = struct.unpack_from(">10I", data, offset)
         subspaces.append(Subspace(index, _cstring(space_strings, name_index), space_index, flags, file_offset, initialized_size, va, size, alignment, fixup_index, fixup_count))
 
-    dynamic_header = dict(zip(DL_WORDS, struct.unpack_from(">28I", data, text_file)))
-    if dynamic_header["hdr_version"] not in SUPPORTED_DL_HDR_VERSIONS:
-        raise SomError(f"unsupported dynamic-loader version {dynamic_header['hdr_version']:#x}")
-    if dynamic_header["dlt_count"] + dynamic_header["plt_count"] != dynamic_header["import_list_count"]:
-        raise SomError("DLT and PLT counts do not cover the import list")
-    for count_key in ("shlib_list_count", "import_list_count", "export_list_count", "dreloc_count", "dlt_count", "plt_count"):
-        if dynamic_header[count_key] > MAX_TABLE_ENTRIES:
-            raise SomError(f"{count_key} exceeds safety limit: {dynamic_header[count_key]}")
-    strings_offset = text_file + dynamic_header["string_table_loc"]
-    strings_size = dynamic_header["string_table_size"]
-    _bounded(data, strings_offset, strings_size, "dynamic strings")
-    strings = data[strings_offset:strings_offset + strings_size]
+    shlib_info_sub = next((item for item in subspaces if item.name == "$SHLIB_INFO$"), None)
+    has_nonempty_shlib_info = shlib_info_sub is not None and shlib_info_sub.initialized_size >= 0x70
+    cand_dl_header: Optional[dict] = None
+    if text_file + 0x70 <= len(data):
+        cand_dl_header = dict(zip(DL_WORDS, struct.unpack_from(">28I", data, text_file)))
 
-    def name_at(index: int) -> Optional[str]:
-        return None if index == 0xFFFFFFFF else _cstring(strings, index)
-
-    embedded_path: Optional[str] = None
-    if dynamic_header["hdr_version"] != 0x054EF630 and dynamic_header["embedded_path"] != 0xFFFFFFFF:
-        if dynamic_header["embedded_path"] < strings_size:
-            candidate = _cstring(strings, dynamic_header["embedded_path"])
-            if candidate:
-                embedded_path = candidate
+    is_static_som = (
+        not has_nonempty_shlib_info
+        and (cand_dl_header is None or cand_dl_header["hdr_version"] not in SUPPORTED_DL_HDR_VERSIONS)
+    )
 
     shared_libraries = []
-    for index in range(dynamic_header["shlib_list_count"]):
-        offset = text_file + dynamic_header["shlib_list_loc"] + index * 8
-        _bounded(data, offset, 8, "shared-library entry")
-        name_index, flags, bind, highwater = struct.unpack_from(">IBBH", data, offset)
-        shared_libraries.append({"index": index, "name": name_at(name_index), "flags": flags, "bind": bind, "highwater_mark": highwater})
-
     imports: list[ImportEntry] = []
-    for index in range(dynamic_header["import_list_count"]):
-        offset = text_file + dynamic_header["import_list_loc"] + index * 8
-        _bounded(data, offset, 8, "import entry")
-        name_index, reserved2, symbol_type, reserved1 = struct.unpack_from(">IHBB", data, offset)
-        imports.append(ImportEntry(index, name_at(name_index), reserved2, symbol_type, reserved1, offset))
-
     exports: list[ExportEntry] = []
-    for index in range(dynamic_header["export_list_count"]):
-        offset = text_file + dynamic_header["export_list_loc"] + index * 20
-        _bounded(data, offset, 20, "export entry")
-        next_index, name_index, value, info, symbol_type, flags, module_index = struct.unpack_from(">iiiIBBH", data, offset)
-        exports.append(ExportEntry(index, next_index, name_at(name_index), value, info, symbol_type, flags, module_index, offset))
-
     dynamic_relocations: list[DynamicRelocation] = []
-    for index in range(dynamic_header["dreloc_count"]):
-        offset = text_file + dynamic_header["dreloc_loc"] + index * 20
-        _bounded(data, offset, 20, "dynamic relocation")
-        shlib, symbol, location, value, dtype, _reserved, module_index = struct.unpack_from(">IIIIBBH", data, offset)
-        dynamic_relocations.append(DynamicRelocation(index, shlib, symbol, location, value, dtype, module_index, offset))
-
     dlt: list[DltEntry] = []
-    for index in range(dynamic_header["dlt_count"]):
-        offset = data_file + dynamic_header["dlt_loc"] + index * 4
-        dlt.append(DltEntry(index, index, _u32(data, offset), offset))
-
     plt: list[PltEntry] = []
-    plt_va = exec_header["exec_dmem"] + dynamic_header["plt_loc"]
-    for index in range(dynamic_header["plt_count"]):
-        offset = data_file + dynamic_header["plt_loc"] + index * 8
-        _bounded(data, offset, 8, "PLT entry")
-        proc_addr, ltptr_value = struct.unpack_from(">II", data, offset)
-        plt.append(PltEntry(index, dynamic_header["dlt_count"] + index, plt_va + index * 8, proc_addr, ltptr_value, offset))
-
     initializers: list[dict] = []
-    init_count = dynamic_header["initializer_count"]
-    init_loc = dynamic_header["initializer"]
-    if dynamic_header["hdr_version"] != 0x054EF630 and init_count > 0 and init_loc != 0xFFFFFFFF:
-        if init_count > MAX_TABLE_ENTRIES:
-            raise SomError(f"initializer_count exceeds safety limit: {init_count}")
-        init_base = text_file + init_loc
-        _bounded(data, init_base, init_count * 4, "initializer table")
-        for index in range(init_count):
-            imp_idx = _u32(data, init_base + index * 4)
-            imp_name = imports[imp_idx].name if 0 <= imp_idx < len(imports) else None
-            initializers.append({"index": index, "import_index": imp_idx, "name": imp_name})
+    embedded_path: Optional[str] = None
+
+    if is_static_som:
+        dynamic_header = {k: 0 for k in DL_WORDS}
+        dynamic_header["static_linked"] = True
+    else:
+        _bounded(data, text_file, 0x70, "dynamic loader header")
+        dynamic_header = dict(zip(DL_WORDS, struct.unpack_from(">28I", data, text_file)))
+        if dynamic_header["hdr_version"] not in SUPPORTED_DL_HDR_VERSIONS:
+            raise SomError(f"unsupported dynamic-loader version {dynamic_header['hdr_version']:#x}")
+        if dynamic_header["dlt_count"] + dynamic_header["plt_count"] != dynamic_header["import_list_count"]:
+            raise SomError("DLT and PLT counts do not cover the import list")
+        for count_key in ("shlib_list_count", "import_list_count", "export_list_count", "dreloc_count", "dlt_count", "plt_count"):
+            if dynamic_header[count_key] > MAX_TABLE_ENTRIES:
+                raise SomError(f"{count_key} exceeds safety limit: {dynamic_header[count_key]}")
+        strings_offset = text_file + dynamic_header["string_table_loc"]
+        strings_size = dynamic_header["string_table_size"]
+        _bounded(data, strings_offset, strings_size, "dynamic strings")
+        strings = data[strings_offset:strings_offset + strings_size]
+
+        def name_at(index: int) -> Optional[str]:
+            return None if index == 0xFFFFFFFF else _cstring(strings, index)
+
+        if dynamic_header["hdr_version"] != 0x054EF630 and dynamic_header["embedded_path"] != 0xFFFFFFFF:
+            if dynamic_header["embedded_path"] < strings_size:
+                candidate = _cstring(strings, dynamic_header["embedded_path"])
+                if candidate:
+                    embedded_path = candidate
+
+        for index in range(dynamic_header["shlib_list_count"]):
+            offset = text_file + dynamic_header["shlib_list_loc"] + index * 8
+            _bounded(data, offset, 8, "shared-library entry")
+            name_index, flags, bind, highwater = struct.unpack_from(">IBBH", data, offset)
+            shared_libraries.append({"index": index, "name": name_at(name_index), "flags": flags, "bind": bind, "highwater_mark": highwater})
+
+        for index in range(dynamic_header["import_list_count"]):
+            offset = text_file + dynamic_header["import_list_loc"] + index * 8
+            _bounded(data, offset, 8, "import entry")
+            name_index, reserved2, symbol_type, reserved1 = struct.unpack_from(">IHBB", data, offset)
+            imports.append(ImportEntry(index, name_at(name_index), reserved2, symbol_type, reserved1, offset))
+
+        for index in range(dynamic_header["export_list_count"]):
+            offset = text_file + dynamic_header["export_list_loc"] + index * 20
+            _bounded(data, offset, 20, "export entry")
+            next_index, name_index, value, info, symbol_type, flags, module_index = struct.unpack_from(">iiiIBBH", data, offset)
+            exports.append(ExportEntry(index, next_index, name_at(name_index), value, info, symbol_type, flags, module_index, offset))
+
+        for index in range(dynamic_header["dreloc_count"]):
+            offset = text_file + dynamic_header["dreloc_loc"] + index * 20
+            _bounded(data, offset, 20, "dynamic relocation")
+            shlib, symbol, location, value, dtype, _reserved, module_index = struct.unpack_from(">IIIIBBH", data, offset)
+            dynamic_relocations.append(DynamicRelocation(index, shlib, symbol, location, value, dtype, module_index, offset))
+
+        for index in range(dynamic_header["dlt_count"]):
+            offset = data_file + dynamic_header["dlt_loc"] + index * 4
+            dlt.append(DltEntry(index, index, _u32(data, offset), offset))
+
+        plt_va = exec_header["exec_dmem"] + dynamic_header["plt_loc"]
+        for index in range(dynamic_header["plt_count"]):
+            offset = data_file + dynamic_header["plt_loc"] + index * 8
+            _bounded(data, offset, 8, "PLT entry")
+            proc_addr, ltptr_value = struct.unpack_from(">II", data, offset)
+            plt.append(PltEntry(index, dynamic_header["dlt_count"] + index, plt_va + index * 8, proc_addr, ltptr_value, offset))
+
+        init_count = dynamic_header["initializer_count"]
+        init_loc = dynamic_header["initializer"]
+        if dynamic_header["hdr_version"] != 0x054EF630 and init_count > 0 and init_loc != 0xFFFFFFFF:
+            if init_count > MAX_TABLE_ENTRIES:
+                raise SomError(f"initializer_count exceeds safety limit: {init_count}")
+            init_base = text_file + init_loc
+            _bounded(data, init_base, init_count * 4, "initializer table")
+            for index in range(init_count):
+                imp_idx = _u32(data, init_base + index * 4)
+                imp_name = imports[imp_idx].name if 0 <= imp_idx < len(imports) else None
+                initializers.append({"index": index, "import_index": imp_idx, "name": imp_name})
 
     unwind: list[UnwindEntry] = []
     unwind_start = next((item for item in subspaces if item.name == "$UNWIND_START$"), None)

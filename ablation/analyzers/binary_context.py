@@ -216,6 +216,9 @@ def _detect_arch(binary) -> str:
         # EM_386 (i386/x86 32-bit): lief reports '386' or 'I386'
         if '386' in m or 'I386' in m:
             return 'x86_32'
+        # EM_IA_64 (Intel Itanium / IPF): lief reports 'IA_64'
+        if 'IA_64' in m or 'IA64' in m:
+            return 'ia64'
     except Exception:
         return 'unknown'
     return 'unknown'
@@ -841,6 +844,11 @@ class BinaryContext:
                 return cls._build_openvms_image(data, path, sha)
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
+        if len(data) >= 52 and data[:4] == b'\x7fELF':
+            from ablation.analyzers.insn_ia64 import is_ia64_elf
+
+            if is_ia64_elf(data):
+                return cls._build_ia64_elf(data, path, sha)
         if len(data) >= 52 and data[:6] == b'\x7fELF\x01\x02' and int.from_bytes(data[18:20], 'big') == 20 and int.from_bytes(data[48:50], 'big') == 0:
             from ablation.powerfw.chrp import is_chrp_boot_image
 
@@ -1528,7 +1536,8 @@ class BinaryContext:
         if not got_to_sym:
             return
 
-        # Read TOC (r2) from .opd[0] — second 8-byte word of first function descriptor.
+        # Read TOC (r2) from .opd[0] (second 8-byte word of first function descriptor)
+        # or fall back to .got + 0x8000 per PPC64 ELFv1 ABI convention.
         r2: Optional[int] = None
         try:
             opd = binary.get_section('.opd')
@@ -1536,11 +1545,19 @@ class BinaryContext:
                 r2 = struct.unpack_from('>Q', bytes(opd.content), 8)[0]
         except Exception:
             pass
+        if r2 is None:
+            try:
+                got = binary.get_section('.got')
+                if got:
+                    r2 = int(got.virtual_address) + 0x8000
+            except Exception:
+                pass
 
         if r2 is None:
             return
 
-        # Scan .text for the 7-word stub pattern.
+        # Scan .text for PPC64 BE ELFv1 PLT call stubs (both eager `bctr` and
+        # GNU ld lazy-binding `cmpldi r2, 0; bnectr+; b glink` forms).
         try:
             text = binary.get_section('.text')
             if not text:
@@ -1550,80 +1567,94 @@ class BinaryContext:
         except Exception:
             return
 
-        for off in range(0, len(text_data) - 23, 4):
+        def _is_bctr_or_lazy_glink(buf: bytes, pos: int) -> bool:
+            if pos + 4 > len(buf):
+                return False
+            w = struct.unpack_from('>I', buf, pos)[0]
+            if w == 0x4E800420:  # bctr (eager stub)
+                return True
+            # GNU ld ELFv1 lazy-binding tail: cmpldi r2, 0 (0x28220000); bnectr+ (bcctr); b <glink>
+            if w == 0x28220000 and pos + 12 <= len(buf):
+                w_bc = struct.unpack_from('>I', buf, pos + 4)[0]
+                w_b = struct.unpack_from('>I', buf, pos + 8)[0]
+                if (w_bc & 0xFC0007FE) == 0x4C000420 and (w_b & 0xFC000003) == 0x48000000:
+                    return True
+            return False
+
+        for off in range(0, len(text_data) - 19, 4):
             w0 = struct.unpack_from('>I', text_data, off)[0]
 
-            # ── 7-instruction stub: addis r12,r2,HI + std r2,N(r1) + ld r11,LO(r12) + … ──
-            # Used when GOT offset from r2 does not fit in 16 bits.
+            # 7 / 9-instruction big-TOC stub: addis r12,r2,HI + std r2,N(r1) + ld r11/r12,LO(r12) + ...
             if (w0 & 0xFFFF0000) == 0x3D820000 and len(text_data) - off >= 28:
                 w1 = struct.unpack_from('>I', text_data, off + 4)[0]
                 if (w1 & 0xFFFF0000) == 0xF8410000:   # std r2, N(r1)
                     w2 = struct.unpack_from('>I', text_data, off + 8)[0]
-                    if (w2 & 0xFFFF0000) == 0xE96C0000:  # ld r11, LO(r12)
+                    w2_hi = w2 & 0xFFFF0000
+                    if w2_hi in (0xE96C0000, 0xE98C0000):  # ld r11/r12, LO(r12)
                         w3 = struct.unpack_from('>I', text_data, off + 12)[0]
-                        if (w3 & 0xFFFF0000) == 0xE84C0000:  # ld r2, LO+8(r12)
-                            w4 = struct.unpack_from('>I', text_data, off + 16)[0]
-                            if w4 == 0x7D6903A6:  # mtctr r11
-                                w5 = struct.unpack_from('>I', text_data, off + 20)[0]
-                                if (w5 & 0xFFFF0000) == 0xE96C0000:  # ld r11, LO+16(r12)
-                                    w6 = struct.unpack_from('>I', text_data, off + 24)[0]
-                                    if w6 == 0x4E800420:  # bctr
-                                        hi = w0 & 0xFFFF
-                                        lo = w2 & 0xFFFF
-                                        if hi & 0x8000:
-                                            hi -= 0x10000
-                                        if lo & 0x8000:
-                                            lo -= 0x10000
-                                        desc_va = r2 + (hi << 16) + lo
-                                        sym = got_to_sym.get(desc_va)
-                                        if sym:
-                                            self.plt[text_va + off] = sym
-                                        continue
+                        w4 = struct.unpack_from('>I', text_data, off + 16)[0]
+                        matched_big = False
+                        # Variant A: ld r2,LO+8(r12); mtctr r11; ld r11,LO+16(r12); (bctr | lazy)
+                        if (w3 & 0xFFFF0000) == 0xE84C0000 and w4 in (0x7D6903A6, 0x7D8903A6):
+                            w5 = struct.unpack_from('>I', text_data, off + 20)[0]
+                            if (w5 & 0xFFFF0000) == 0xE96C0000 and _is_bctr_or_lazy_glink(text_data, off + 24):
+                                matched_big = True
+                            elif _is_bctr_or_lazy_glink(text_data, off + 20):
+                                matched_big = True
+                        # Variant B: mtctr r12; ld r2,LO+8(r12); (bctr | lazy)
+                        elif w3 in (0x7D6903A6, 0x7D8903A6) and (w4 & 0xFFFF0000) == 0xE84C0000:
+                            if _is_bctr_or_lazy_glink(text_data, off + 20):
+                                matched_big = True
+                        if matched_big:
+                            hi = w0 & 0xFFFF
+                            lo = w2 & 0xFFFF
+                            if hi & 0x8000:
+                                hi -= 0x10000
+                            if lo & 0x8000:
+                                lo -= 0x10000
+                            desc_va = (r2 + (hi << 16) + lo) & 0xFFFFFFFFFFFFFFFF
+                            sym = got_to_sym.get(desc_va)
+                            if sym:
+                                self.plt[text_va + off] = sym
+                            continue
 
-            # ── 6 / 5-instruction stubs: std r2,N(r1) prefix ──
-            # Both forms start with std r2,N(r1) (0xF841xxxx), then differ by the target
-            # register of the ld instruction that follows:
-            #   r11 → 6-instruction form (0xE962):
-            #     std r2,N(r1); ld r11,LO(r2); mtctr r11; ld r11,LO+16(r2); ld r2,LO+8(r2); bctr
-            #   r12 → 5-instruction form (0xE982):
-            #     std r2,N(r1); ld r12,LO(r2); mtctr r12; ld r2,LO+8(r2); bctr
-            # Both: desc_va = r2 + sign_extend16(LO). Used when GOT offset fits in ±32KB.
+            # 5 / 6 / 7-instruction small-TOC stubs: std r2,N(r1) prefix
             if (w0 & 0xFFFF0000) != 0xF8410000:   # std r2, N(r1)
-                continue
-            if len(text_data) - off < 20:
                 continue
             w1 = struct.unpack_from('>I', text_data, off + 4)[0]
             w1_upper = w1 & 0xFFFF0000
 
-            if w1_upper == 0xE9620000:             # ld r11, LO(r2)  → 6-instruction form
+            if w1_upper == 0xE9620000:             # ld r11, LO(r2)
                 if len(text_data) - off < 24:
                     continue
                 w2 = struct.unpack_from('>I', text_data, off + 8)[0]
                 if w2 != 0x7D6903A6:               # mtctr r11
                     continue
                 w3 = struct.unpack_from('>I', text_data, off + 12)[0]
-                if (w3 & 0xFFFF0000) != 0xE9620000:  # ld r11, LO+16(r2)
-                    continue
                 w4 = struct.unpack_from('>I', text_data, off + 16)[0]
-                if (w4 & 0xFFFF0000) != 0xE8420000:  # ld r2, LO+8(r2)
+                # 6-insn: ld r11,LO+16(r2); ld r2,LO+8(r2); bctr/lazy
+                if (w3 & 0xFFFF0000) == 0xE9620000 and (w4 & 0xFFFF0000) == 0xE8420000:
+                    if not _is_bctr_or_lazy_glink(text_data, off + 20):
+                        continue
+                # 5/7-insn: ld r2,LO+8(r2); bctr/lazy
+                elif (w3 & 0xFFFF0000) == 0xE8420000:
+                    if not _is_bctr_or_lazy_glink(text_data, off + 16):
+                        continue
+                else:
                     continue
-                w5 = struct.unpack_from('>I', text_data, off + 20)[0]
-                if w5 != 0x4E800420:               # bctr
-                    continue
-            elif w1_upper == 0xE9820000:           # ld r12, LO(r2)  → 5-instruction form
+            elif w1_upper == 0xE9820000:           # ld r12, LO(r2) (5-insn eager or 7-insn lazy)
                 w2 = struct.unpack_from('>I', text_data, off + 8)[0]
                 if w2 != 0x7D8903A6:               # mtctr r12
                     continue
                 w3 = struct.unpack_from('>I', text_data, off + 12)[0]
                 if (w3 & 0xFFFF0000) != 0xE8420000:  # ld r2, LO+8(r2)
                     continue
-                w4 = struct.unpack_from('>I', text_data, off + 16)[0]
-                if w4 != 0x4E800420:               # bctr
+                if not _is_bctr_or_lazy_glink(text_data, off + 16):
                     continue
             else:
                 continue
 
-            # GOT descriptor VA: r2 + sign_extend16(LO from first ld instruction)
+            # GOT/PLT descriptor VA: r2 + sign_extend16(LO from first ld instruction)
             lo_s = w1 & 0xFFFF
             if lo_s & 0x8000:
                 lo_s -= 0x10000
@@ -1632,14 +1663,41 @@ class BinaryContext:
             if sym:
                 self.plt[text_va + off] = sym
 
+    def _ppc64_opd_info(self, binary) -> Tuple[int, int, bytes, int, int]:
+        """Return (opd_va, opd_end, opd_bytes, text_va, text_end) for PPC64 BE ELFv1, else zeros."""
+        if self.arch != 'ppc64':
+            return 0, 0, b"", 0, 0
+        try:
+            if binary.header.identity[5] != 2:  # ELFDATA2MSB only (ELFv1)
+                return 0, 0, b"", 0, 0
+            opd = binary.get_section('.opd')
+            text = binary.get_section('.text')
+            if not opd or not text:
+                return 0, 0, b"", 0, 0
+            opd_bytes = bytes(opd.content)
+            opd_va = int(opd.virtual_address)
+            text_va = int(text.virtual_address)
+            text_end = text_va + int(text.size)
+            return opd_va, opd_va + len(opd_bytes), opd_bytes, text_va, text_end
+        except Exception:
+            return 0, 0, b"", 0, 0
+
     def _extract_exports(self, binary) -> None:
+        opd_va, opd_end, opd_bytes, text_va, text_end = self._ppc64_opd_info(binary)
+
+        def _norm_va(va: int) -> int:
+            if self.arch == 'arm32' and (va & 1):
+                va &= ~1
+            if opd_bytes and opd_va <= va <= opd_end - 8:
+                code_va = struct.unpack_from('>Q', opd_bytes, va - opd_va)[0]
+                if text_va <= code_va < text_end:
+                    return code_va
+            return va
+
         try:
             for sym in binary.exported_functions:
                 if sym.name and sym.value:
-                    va = sym.value
-                    if self.arch == 'arm32' and (va & 1):
-                        va &= ~1
-                    self.exports[sym.name] = va
+                    self.exports[sym.name] = _norm_va(int(sym.value))
         except Exception:
             pass
         if not self.exports:
@@ -1648,10 +1706,7 @@ class BinaryContext:
                     if (sym.name and sym.value and
                             str(getattr(sym, 'binding', '')).endswith('GLOBAL') and
                             str(getattr(sym, 'type', '')).endswith('FUNC')):
-                        va = sym.value
-                        if self.arch == 'arm32' and (va & 1):
-                            va &= ~1
-                        self.exports[sym.name] = va
+                        self.exports[sym.name] = _norm_va(int(sym.value))
             except Exception:
                 pass
 
@@ -1785,10 +1840,31 @@ class BinaryContext:
                                     starts.add(va)
             except Exception:
                 pass
-        # Augment from exports (already LSB-stripped)
+        # Augment from exports (already LSB-stripped and PPC64 ELFv1 .opd-dereferenced)
         for va in self.exports.values():
             if va:
                 starts.add(va)
+        # PPC64 BE ELFv1: harvest all .opd function-descriptor code pointers into func_starts
+        # and ensure no raw .opd descriptor VAs remain in starts (which break bisect in .text).
+        if self.arch == 'ppc64' and _LIEF_OK and binary:
+            opd_va, opd_end, opd_bytes, text_va, text_end = self._ppc64_opd_info(binary)
+            if opd_bytes and len(opd_bytes) >= 16:
+                toc_va = struct.unpack_from('>Q', opd_bytes, 8)[0]
+                cleaned: Set[int] = set()
+                for va in starts:
+                    if opd_va <= va <= opd_end - 8:
+                        code_va = struct.unpack_from('>Q', opd_bytes, va - opd_va)[0]
+                        if text_va <= code_va < text_end:
+                            cleaned.add(code_va)
+                    else:
+                        cleaned.add(va)
+                # Scan 8-byte aligned slots in .opd for (code_va in .text, toc_va) pairs
+                # (handles both 16-byte overlapping and 24-byte GNU ld ELFv1 descriptors).
+                for off in range(0, len(opd_bytes) - 15, 8):
+                    cva, tva = struct.unpack_from('>QQ', opd_bytes, off)
+                    if tva == toc_va and text_va <= cva < text_end and (cva & 3) == 0:
+                        cleaned.add(cva)
+                starts = cleaned
         # ARM32: also scan dynamic_symbols for FUNC type to catch non-exported funcs
         if self.arch == 'arm32' and _LIEF_OK:
             try:
@@ -3543,8 +3619,9 @@ class BinaryContext:
                 ctx.exports.setdefault(item.name, item.value)
         export_names: Set[str] = {e.name for e in image.exports if e.name}
         # Propagate SOM symbol-table code entries (CODE/ENTRY/PRI_PROG/SEC_PROG)
-        # so PA-RISC 1.0/1.1 executables retain their full named procedure table.
+        # so PA-RISC 1.0/1.1 executables (including static SOM) retain their full procedure table.
         sym_code_starts: Set[int] = set()
+        sym_va_to_name: Dict[int, str] = {}
         for sym in image.symbols:
             if (
                 sym.name
@@ -3553,6 +3630,7 @@ class BinaryContext:
                 and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG')
             ):
                 ctx.exports.setdefault(sym.name, sym.va)
+                sym_va_to_name.setdefault(sym.va, sym.name)
                 sym_code_starts.add(sym.va)
         # Primary PLT pass: standard HP-UX SOM external shlib imports (reserved2 != 0xFFFF).
         for item in image.plt:
@@ -3596,7 +3674,7 @@ class BinaryContext:
                         owner = call_va
                     else:
                         owner = section.va
-                label = call['name'] or ctx.plt.get(target, '') or f'sub_{target:08x}'
+                label = call['name'] or ctx.plt.get(target, '') or sym_va_to_name.get(target, '') or f'sub_{target:08x}'
                 edges.append((owner, target, label))
         ctx.call_edges = edges
         ctx._build_indices()
@@ -5131,6 +5209,31 @@ class BinaryContext:
                     edges.append((owner, instruction.branch_target, label))
                 va += 4
         ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    # ── Intel Itanium (IA-64 / IPF) ELF32/ELF64 support ──────────────────────
+
+    @classmethod
+    def _build_ia64_elf(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext from a pure-stdlib HP-UX/Linux Intel Itanium ELF image."""
+        from ablation.analyzers.insn_ia64 import parse_ia64_elf
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            img = parse_ia64_elf(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        ctx.arch = 'ia64'
+        ctx.base_va = img.base_va
+        ctx.exports = dict(img.exports)
+        ctx.plt = dict(img.plt)
+        ctx.strings = dict(img.strings)
+        ctx.func_starts = list(img.func_starts)
+        ctx.call_edges = list(img.call_edges)
         ctx._build_indices()
         return ctx
 

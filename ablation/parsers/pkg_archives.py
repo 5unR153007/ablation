@@ -27,6 +27,8 @@ import re
 import struct
 import sys
 import tarfile
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -1184,6 +1186,385 @@ def extract_svr4_datastream(
     return files
 
 
+# ── Pure-Stdlib PKZIP Method 6 (Implode / Explode) & Legacy ZIP Archive ──────
+
+
+class _LsbBitReader:
+    """Fast LSB-first bit reader for PKZIP Method 6 (Implode) bitstreams."""
+
+    __slots__ = ("_data", "_pos", "_n", "_buf", "_bits")
+
+    def __init__(self, data: bytes, start: int = 0) -> None:
+        self._data = data
+        self._pos = start
+        self._n = len(data)
+        self._buf = 0
+        self._bits = 0
+
+    def read_bits(self, count: int) -> int:
+        while self._bits < count:
+            if self._pos >= self._n:
+                raise PkgArchiveError("truncated PKZIP Method 6 (Implode) bitstream")
+            self._buf |= self._data[self._pos] << self._bits
+            self._pos += 1
+            self._bits += 8
+        val = self._buf & ((1 << count) - 1)
+        self._buf >>= count
+        self._bits -= count
+        return val
+
+    def decode_sf(self, lookup: Dict[Tuple[int, int], int], min_len: int, max_len: int) -> int:
+        """Decode one Shannon-Fano symbol (LSB-first bit-reversed canonical code)."""
+        code = 0
+        bits_read = 0
+        while bits_read < max_len:
+            if self._bits == 0:
+                if self._pos >= self._n:
+                    raise PkgArchiveError("truncated PKZIP Method 6 Shannon-Fano symbol")
+                self._buf = self._data[self._pos]
+                self._pos += 1
+                self._bits = 8
+            code |= (self._buf & 1) << bits_read
+            self._buf >>= 1
+            self._bits -= 1
+            bits_read += 1
+            if bits_read >= min_len:
+                sym = lookup.get((bits_read, code))
+                if sym is not None:
+                    return sym
+        raise PkgArchiveError("invalid PKZIP Method 6 Shannon-Fano code")
+
+
+def _reverse_bits(val: int, width: int) -> int:
+    out = 0
+    for _ in range(width):
+        out = (out << 1) | (val & 1)
+        val >>= 1
+    return out
+
+
+def _read_pkzip_sf_tree(data: bytes, offset: int, expected_syms: int) -> Tuple[Dict[Tuple[int, int], int], int, int, int]:
+    """Decode one PKZIP APPNOTE 5.2 Shannon-Fano tree starting at *offset*.
+
+    Returns ``(lookup[(bit_len, lsb_code)] -> symbol, min_len, max_len, next_offset)``.
+    """
+    if offset >= len(data):
+        raise PkgArchiveError("truncated PKZIP Method 6 Shannon-Fano tree header")
+    pair_count = data[offset] + 1
+    pos = offset + 1
+    if pos + pair_count > len(data):
+        raise PkgArchiveError("truncated PKZIP Method 6 Shannon-Fano tree run-length pairs")
+
+    lengths: List[int] = []
+    for b in data[pos : pos + pair_count]:
+        run_len = (b >> 4) + 1
+        bit_len = (b & 0x0F) + 1
+        lengths.extend([bit_len] * run_len)
+    pos += pair_count
+
+    if len(lengths) != expected_syms:
+        raise PkgArchiveError(
+            f"PKZIP Method 6 tree symbol count mismatch: got {len(lengths)}, expected {expected_syms}"
+        )
+
+    # PKZIP APPNOTE 5.2 canonical Shannon-Fano assignment:
+    # Sort by (bit_len ASC, symbol ASC) then iterate backwards == (bit_len DESC, symbol DESC),
+    # stepping from code=0 by 1 << (16 - bit_len), then bit-reverse for LSB-first reading.
+    indexed = sorted(
+        [(lengths[sym], sym) for sym in range(expected_syms)],
+        key=lambda t: (-t[0], -t[1]),
+    )
+    code = 0
+    code_inc = 0
+    last_len = 0
+    lookup: Dict[Tuple[int, int], int] = {}
+    min_len = min(lengths)
+    max_len = max(lengths)
+    for bit_len, sym in indexed:
+        code += code_inc
+        if bit_len != last_len:
+            last_len = bit_len
+            code_inc = 1 << (16 - last_len)
+        msb_code = (code >> (16 - bit_len)) & ((1 << bit_len) - 1)
+        lsb_code = _reverse_bits(msb_code, bit_len)
+        lookup[(bit_len, lsb_code)] = sym
+
+    return lookup, min_len, max_len, pos
+
+
+def explode_pkzip(
+    data: bytes,
+    flag_bits: int,
+    expected_size: int,
+    *,
+    max_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
+) -> bytes:
+    """Pure-stdlib PKZIP Method 6 (Implode -> Explode) decompressor per APPNOTE 5.2.
+
+    Supports both 4 KB (`flag_bits & 0x02 == 0`) and 8 KB (`flag_bits & 0x02 != 0`)
+    sliding dictionaries and both 2-tree (`flag_bits & 0x04 == 0`, raw 8-bit literals,
+    min_match=2) and 3-tree (`flag_bits & 0x04 != 0`, Shannon-Fano literals, min_match=3)
+    modes.
+    """
+    if expected_size < 0 or expected_size > max_bytes:
+        raise PkgArchiveError(f"PKZIP Method 6 expected_size {expected_size} exceeds limit {max_bytes}")
+    if expected_size == 0:
+        return b""
+
+    use_8k = bool(flag_bits & 0x02)
+    use_3trees = bool(flag_bits & 0x04)
+    dist_bits = 7 if use_8k else 6
+    min_match = 3 if use_3trees else 2
+
+    pos = 0
+    lit_tree: Optional[Tuple[Dict[Tuple[int, int], int], int, int]] = None
+    if use_3trees:
+        lt, lmin, lmax, pos = _read_pkzip_sf_tree(data, pos, 256)
+        lit_tree = (lt, lmin, lmax)
+    len_tree, len_min, len_max, pos = _read_pkzip_sf_tree(data, pos, 64)
+    dist_tree, dist_min, dist_max, pos = _read_pkzip_sf_tree(data, pos, 64)
+
+    reader = _LsbBitReader(data, start=pos)
+    out = bytearray()
+
+    while len(out) < expected_size:
+        is_literal = reader.read_bits(1)
+        if is_literal:
+            if lit_tree is not None:
+                bval = reader.decode_sf(lit_tree[0], lit_tree[1], lit_tree[2])
+            else:
+                bval = reader.read_bits(8)
+            out.append(bval)
+        else:
+            dist_lo = reader.read_bits(dist_bits)
+            dist_hi = reader.decode_sf(dist_tree, dist_min, dist_max)
+            distance = ((dist_hi << dist_bits) | dist_lo) + 1
+            len_sym = reader.decode_sf(len_tree, len_min, len_max)
+            length = len_sym + min_match
+            if len_sym == 63:
+                length += reader.read_bits(8)
+            if len(out) + length > max_bytes:
+                raise PkgArchiveError("PKZIP Method 6 expansion exceeds max_bytes safety ceiling")
+            for _ in range(length):
+                if len(out) >= expected_size:
+                    break
+                if distance > len(out):
+                    out.append(0)
+                else:
+                    out.append(out[-distance])
+
+    return bytes(out[:expected_size])
+
+
+_ZIP_METHOD_NAMES: Dict[int, str] = {
+    0: "stored",
+    1: "shrink",
+    6: "implode",
+    8: "deflate",
+    12: "bzip2",
+    14: "lzma",
+}
+
+
+@dataclass(frozen=True)
+class ZipMemberInfo:
+    """Metadata for one member inside a ZIP archive (including PKZIP Method 6)."""
+
+    filename: str
+    compress_type: int
+    method_name: str
+    flag_bits: int
+    compress_size: int
+    file_size: int
+    crc32: int
+    encrypted: bool
+    is_dir: bool
+    supported: bool
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "filename": self.filename,
+            "compress_type": self.compress_type,
+            "method_name": self.method_name,
+            "flag_bits": f"0x{self.flag_bits:x}",
+            "compress_size": self.compress_size,
+            "file_size": self.file_size,
+            "crc32": f"0x{self.crc32:08x}",
+            "encrypted": self.encrypted,
+            "is_dir": self.is_dir,
+            "supported": self.supported,
+        }
+
+
+@dataclass(frozen=True)
+class ZipArchiveInfo:
+    """Summary of a ZIP archive inspected with pure-stdlib + Method 6 Explode support."""
+
+    source: str
+    size: int
+    sha256: str
+    member_count: int
+    method_counts: Dict[str, int]
+    implode_count: int
+    encrypted_count: int
+    members: Tuple[ZipMemberInfo, ...]
+
+    def to_dict(self, *, limit: int = 200) -> Dict[str, object]:
+        return {
+            "source": self.source,
+            "format": "zip",
+            "size": self.size,
+            "sha256": self.sha256,
+            "member_count": self.member_count,
+            "method_counts": dict(self.method_counts),
+            "implode_count": self.implode_count,
+            "encrypted_count": self.encrypted_count,
+            "members": [m.to_dict() for m in self.members[:limit]],
+        }
+
+
+def _read_zip_local_raw(zip_bytes: bytes, info: zipfile.ZipInfo) -> bytes:
+    """Locate and return raw compressed payload bytes for *info* from its local file header."""
+    off = info.header_offset
+    if off < 0 or off + 30 > len(zip_bytes) or zip_bytes[off : off + 4] != b"PK\x03\x04":
+        raise PkgArchiveError(f"{info.filename}: invalid ZIP local file header at 0x{off:x}")
+    fn_len, ex_len = struct.unpack_from("<HH", zip_bytes, off + 26)
+    data_start = off + 30 + fn_len + ex_len
+    data_end = data_start + info.compress_size
+    if data_end > len(zip_bytes):
+        raise PkgArchiveError(f"{info.filename}: truncated ZIP payload")
+    return zip_bytes[data_start:data_end]
+
+
+def parse_zip_archive(data: bytes, *, source: str = "<memory>") -> ZipArchiveInfo:
+    """Inspect a ZIP archive, reporting stored, deflate, bzip2, lzma, and PKZIP Method 6 members."""
+    sha = hashlib.sha256(data).hexdigest()
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise PkgArchiveError(f"{source}: invalid ZIP archive: {exc}") from exc
+
+    members: List[ZipMemberInfo] = []
+    method_counts: Dict[str, int] = {}
+    implode_count = 0
+    encrypted_count = 0
+    with zf:
+        for zi in zf.infolist():
+            mname = _ZIP_METHOD_NAMES.get(zi.compress_type, f"method_{zi.compress_type}")
+            method_counts[mname] = method_counts.get(mname, 0) + 1
+            enc = bool(zi.flag_bits & 0x01)
+            if enc:
+                encrypted_count += 1
+            if zi.compress_type == 6:
+                implode_count += 1
+            supported = (not enc) and (zi.compress_type in (0, 6, 8, 12, 14))
+            members.append(
+                ZipMemberInfo(
+                    filename=zi.filename,
+                    compress_type=zi.compress_type,
+                    method_name=mname,
+                    flag_bits=zi.flag_bits,
+                    compress_size=zi.compress_size,
+                    file_size=zi.file_size,
+                    crc32=zi.CRC,
+                    encrypted=enc,
+                    is_dir=zi.is_dir(),
+                    supported=supported,
+                )
+            )
+    return ZipArchiveInfo(
+        source=source,
+        size=len(data),
+        sha256=sha,
+        member_count=len(members),
+        method_counts=method_counts,
+        implode_count=implode_count,
+        encrypted_count=encrypted_count,
+        members=tuple(members),
+    )
+
+
+def read_zip_member_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
+    verify_crc: bool = True,
+) -> bytes:
+    """Decompress one member from *data* (supporting Stored, Deflate, BZip2, LZMA, and Method 6 Implode)."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise PkgArchiveError(f"invalid ZIP archive: {exc}") from exc
+
+    with zf:
+        try:
+            zi = zf.getinfo(filename)
+        except KeyError as exc:
+            raise PkgArchiveError(f"ZIP member not found: {filename}") from exc
+        if zi.flag_bits & 0x01:
+            raise PkgArchiveError(f"{filename}: encrypted ZIP member skipped fail-closed")
+        if zi.file_size > max_bytes:
+            raise PkgArchiveError(f"{filename}: uncompressed size {zi.file_size} exceeds limit {max_bytes}")
+        if zi.compress_type == 6:
+            raw_comp = _read_zip_local_raw(data, zi)
+            out = explode_pkzip(raw_comp, zi.flag_bits, zi.file_size, max_bytes=max_bytes)
+            if verify_crc:
+                actual_crc = zlib.crc32(out) & 0xFFFFFFFF
+                if actual_crc != zi.CRC:
+                    raise PkgArchiveError(
+                        f"{filename}: PKZIP Method 6 CRC-32 mismatch (got 0x{actual_crc:08x}, expected 0x{zi.CRC:08x})"
+                    )
+            return out
+        return zf.read(zi)
+
+
+def extract_zip_archive(
+    zip_path: str | Path,
+    output_dir: str | Path,
+    *,
+    overwrite: bool = False,
+    max_bytes: int = DEFAULT_MAX_PKG_BYTES,
+) -> List[Dict[str, object]]:
+    """Safely extract regular members from a ZIP archive (including PKZIP Method 6 Implode)."""
+    src = Path(zip_path)
+    data = src.read_bytes()
+    info = parse_zip_archive(data, source=str(src))
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    files: List[Dict[str, object]] = []
+    total = 0
+
+    for member in info.members:
+        if member.is_dir:
+            continue
+        if member.encrypted:
+            raise PkgArchiveError(f"{member.filename}: encrypted ZIP member refused fail-closed")
+        if total + member.file_size > max_bytes:
+            raise PkgArchiveError(f"ZIP total extracted size exceeds safety limit {max_bytes}")
+        rel = _safe_rel_path(member.filename)
+        dest = (out_root / rel).resolve()
+        if out_root not in dest.parents and dest != out_root:
+            raise PkgArchiveError(f"unsafe extraction target: {member.filename!r}")
+        if dest.exists() and not overwrite:
+            raise PkgArchiveError(f"refusing to overwrite existing file: {dest}")
+        payload = read_zip_member_bytes(data, member.filename, max_bytes=max_bytes, verify_crc=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        total += len(payload)
+        files.append(
+            {
+                "name": str(rel),
+                "compress_type": member.compress_type,
+                "method": member.method_name,
+                "size": len(payload),
+                "crc32": f"0x{member.crc32:08x}",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        )
+    return files
+
+
 # ── CLI (ablation pkg) ────────────────────────────────────────────────────────
 
 
@@ -1243,6 +1624,16 @@ def build_pkg_parser(prog: str = "ablation pkg") -> argparse.ArgumentParser:
     p_se.add_argument("output")
     p_se.add_argument("--overwrite", action="store_true")
     p_se.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
+
+    p_zi = sub.add_parser("zip-info", help="inspect a ZIP archive (including PKZIP Method 6 Implode)")
+    p_zi.add_argument("input")
+    p_zi.add_argument("--limit", type=int, default=200)
+
+    p_ze = sub.add_parser("zip-extract", help="safely extract a ZIP archive (including PKZIP Method 6 Implode)")
+    p_ze.add_argument("input")
+    p_ze.add_argument("output")
+    p_ze.add_argument("--overwrite", action="store_true")
+    p_ze.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
     return parser
 
 
@@ -1287,6 +1678,25 @@ def main_pkg(argv: Optional[Sequence[str]] = None) -> int:
             return _emit(arc.to_dict(include_entries=not args.headers_only, limit=args.limit))
         if args.command == "svr4-extract":
             files = extract_svr4_datastream(
+                args.input,
+                args.output,
+                overwrite=args.overwrite,
+                max_bytes=args.max_bytes,
+            )
+            return _emit(
+                {
+                    "source": str(args.input),
+                    "output_dir": str(args.output),
+                    "extracted_count": len(files),
+                    "files": files,
+                }
+            )
+        if args.command == "zip-info":
+            p = Path(args.input)
+            zinfo = parse_zip_archive(p.read_bytes(), source=str(p))
+            return _emit(zinfo.to_dict(limit=args.limit))
+        if args.command == "zip-extract":
+            files = extract_zip_archive(
                 args.input,
                 args.output,
                 overwrite=args.overwrite,

@@ -69,6 +69,29 @@ class _M88kDisassembler:
             )
 
 
+class _Ia64Disassembler:
+    def __init__(self, decoder):
+        self.decoder = decoder
+        self.detail = False
+        self.skipdata = False
+
+    def disasm(self, data, address):
+        # IA-64 bundles are 16-byte aligned; snap offset to 16-byte bundle stride
+        aligned_len = len(data) - (len(data) % 16)
+        for offset in range(0, aligned_len, 16):
+            bundle = data[offset : offset + 16]
+            for insn in self.decoder.decode_bundle(bundle, address + offset):
+                yield SimpleNamespace(
+                    address=insn.address,
+                    mnemonic=insn.mnemonic,
+                    op_str=insn.op_str.strip(),
+                    bytes=bundle[: insn.size],
+                    size=insn.size,
+                    branch_target=insn.branch_target,
+                    is_call=insn.is_call,
+                )
+
+
 class _PaRiscDisassembler:
     def __init__(self, decoder):
         self.decoder = decoder
@@ -485,6 +508,8 @@ def _elf_arch(data: bytes) -> str:
         return 'ppc32'
     if e_machine == 21:    # EM_PPC64
         return 'ppc64le' if ei_data == 1 else 'ppc64'
+    if e_machine == 50:    # EM_IA_64 (Intel Itanium / IPF)
+        return 'ia64'
     return 'x86_64'
 
 
@@ -775,6 +800,8 @@ class WindowAnalyzer:
             self._load_chrp_boot()
         elif self.arch == 'm88k' and data:
             self._load_m88k()
+        elif self.arch == 'ia64' and data and data[:4] == b'\x7fELF':
+            self._load_ia64()
         elif self.arch in ('mips32', 'mips64') and data and data[:4] == b'\x7fELF':
             self._load_mips()
         elif data and len(data) >= 28 and self._is_macho_data(data):
@@ -857,6 +884,32 @@ class WindowAnalyzer:
         if entry:
             self._func_starts.add(entry)
             self._sym_names[entry] = '_m88k_entry'
+
+    def _load_ia64(self) -> None:
+        from ablation.analyzers.insn_ia64 import Ia64Decoder, parse_ia64_elf
+
+        try:
+            img = parse_ia64_elf(self.data, source=self.path or '<memory>')
+        except Exception:
+            self._ia64_decoder = Ia64Decoder()
+            return
+
+        self.base_va = img.base_va
+        self._is_pie = False
+        self._text_start = img.text_va
+        self._text_end = img.text_va + img.text_size
+        self._sections = [
+            (s.vaddr, s.offset, s.size)
+            for s in img.sections
+            if s.size > 0 and s.vaddr > 0 and s.sh_type != 8 and s.offset + s.size <= len(self.data)
+        ]
+        self.plt = dict(img.plt)
+        for nm, va in img.exports.items():
+            self.plt.setdefault(va, nm)
+            self._sym_names.setdefault(va, nm)
+        self.strings = dict(img.strings)
+        self._func_starts = set(img.func_starts)
+        self._ia64_decoder = Ia64Decoder()
 
     def _load_som(self) -> None:
         from ablation.hpux import parse_som
@@ -1597,37 +1650,60 @@ class WindowAnalyzer:
         except Exception:
             return
 
-        # Build a VA-mapped image from XCOFF sections.
-        # AIX shared library members store vaddr=0 for all sections; the actual
-        # load addresses come from the optional header.  When all vaddrs are 0,
-        # fall back to sequential physical layout: sections sorted by their file
-        # offset (scnptr), placed end-to-end starting at VA 0.
+        # Build a VA-mapped image from XCOFF loadable sections only.
+        # Non-loadable sections (.pad, .loader, .debug, .typchk, .except, .info) often carry
+        # vaddr=0; copying them over a flat VA image clobbers low-VA .text (e.g. AIX 3.2/4.1
+        # executables where .text starts at vaddr=0x200 and .debug is 0x36cd2 bytes at vaddr=0).
+        _NON_LOADABLE_XCOFF = frozenset({
+            ".pad", ".loader", ".debug", ".typchk", ".except", ".info", ".ovrflo",
+        })
         if xb.sections:
-            data_sections = [s for s in xb.sections if s.size > 0 and s.data]
-            all_zero_vaddr = all(s.vaddr == 0 for s in data_sections)
+            loadable = [
+                s for s in xb.sections
+                if s.size > 0
+                and s.data
+                and (s.name or "").strip().lower() not in _NON_LOADABLE_XCOFF
+                and not (s.name or "").strip().lower().startswith(".dw")
+            ]
+            all_zero_vaddr = bool(loadable) and all(s.vaddr == 0 for s in loadable)
 
-            if all_zero_vaddr and data_sections:
+            if all_zero_vaddr and loadable:
                 # Assign VAs sequentially by scnptr order (physical file order)
-                ordered = sorted(data_sections, key=lambda s: s.offset)
+                ordered = sorted(loadable, key=lambda s: s.offset)
                 va = 0
                 for sec in ordered:
                     sec.vaddr = va
                     va += sec.size
 
-            max_va = max((s.vaddr + s.size for s in xb.sections if s.size > 0), default=0)
+            tsec_ref = xb.text
+            t_start = tsec_ref.vaddr if tsec_ref else 0
+            t_end = (tsec_ref.vaddr + tsec_ref.size) if tsec_ref else 0
+            # Filter out segment-relative vaddr=0 .data sections that overlap a non-zero-VA .text
+            non_overlapping = []
+            for s in loadable:
+                if tsec_ref is not None and s is not tsec_ref and t_start > 0:
+                    s_end = s.vaddr + len(s.data)
+                    if not (s_end <= t_start or s.vaddr >= t_end):
+                        continue
+                non_overlapping.append(s)
+
+            max_va = max((s.vaddr + len(s.data) for s in non_overlapping), default=0)
             if 0 < max_va <= 64 * 1024 * 1024:
                 image = bytearray(max_va)
-                for sec in xb.sections:
-                    if sec.data and sec.size > 0:
-                        image[sec.vaddr: sec.vaddr + len(sec.data)] = sec.data
+                # Copy non-.text loadable sections first, then .text last so .text is never clobbered
+                for sec in non_overlapping:
+                    if sec is not tsec_ref:
+                        image[sec.vaddr : sec.vaddr + len(sec.data)] = sec.data
+                if tsec_ref is not None and tsec_ref.data and tsec_ref.size > 0:
+                    image[tsec_ref.vaddr : tsec_ref.vaddr + len(tsec_ref.data)] = tsec_ref.data
                 self.data = bytes(image)
                 self.base_va = 0
-                self._sections = [(s.vaddr, s.vaddr, s.size) for s in xb.sections if s.size > 0]
+                self._sections = [(s.vaddr, s.vaddr, len(s.data)) for s in non_overlapping]
             else:
                 # High-VA XCOFF64 (e.g. 0x100000000): map directly to file offsets
                 self._sections = [
                     (s.vaddr, s.offset, s.size)
-                    for s in xb.sections
+                    for s in loadable
                     if s.size > 0 and s.offset > 0
                 ]
                 self.base_va = xb.text.vaddr if xb.text else 0
@@ -1769,7 +1845,10 @@ class WindowAnalyzer:
         if self.arch == 'ppc64le':
             self._build_plt_ppc64le_elfv2(binary)
             return
-        if self.arch in ('ppc32', 'ppc64'):
+        if self.arch == 'ppc64':
+            self._build_plt_ppc64be_elfv1(binary)
+            return
+        if self.arch == 'ppc32':
             self._build_plt_ppc32_bss(binary)
             return
         # Map: GOT VA -> symbol name from .rela.plt (ELF64) or .rel.plt (ELF32)
@@ -2149,6 +2228,140 @@ class WindowAnalyzer:
                 stub_va = text_va + (i - 1) * 4
                 self.plt[stub_va] = sym
 
+    def _build_plt_ppc64be_elfv1(self, binary) -> None:
+        """PLT call-stub & .opd descriptor resolver for PPC64 Big-Endian ELFv1."""
+        got_to_sym: Dict[int, str] = {}
+        try:
+            rela_plt = binary.get_section('.rela.plt')
+            if rela_plt:
+                rela_data = bytes(rela_plt.content)
+                for off in range(0, len(rela_data) - 23, 24):
+                    r_offset, r_info = struct.unpack_from('>QQ', rela_data, off)
+                    sym_idx = r_info >> 32
+                    try:
+                        sym = binary.dynamic_symbols[sym_idx]
+                        if sym.name:
+                            got_to_sym[r_offset] = sym.name.split('@')[0]
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        r2: Optional[int] = None
+        opd_va = opd_end = 0
+        opd_bytes = b""
+        try:
+            opd = binary.get_section('.opd')
+            if opd:
+                opd_bytes = bytes(opd.content)
+                opd_va = int(opd.virtual_address)
+                opd_end = opd_va + len(opd_bytes)
+                if len(opd_bytes) >= 16:
+                    r2 = struct.unpack_from('>Q', opd_bytes, 8)[0]
+        except Exception:
+            pass
+        if r2 is None:
+            try:
+                got = binary.get_section('.got')
+                if got:
+                    r2 = int(got.virtual_address) + 0x8000
+            except Exception:
+                pass
+
+        text_sec = binary.get_section('.text')
+        if text_sec is None:
+            return
+        text_data = bytes(text_sec.content)
+        text_va = int(text_sec.virtual_address)
+        text_end = text_va + len(text_data)
+
+        # Dereference .opd export descriptors so WindowAnalyzer resolves real .text symbols
+        if opd_bytes:
+            try:
+                for sym in binary.dynamic_symbols:
+                    if sym.name and sym.value and opd_va <= int(sym.value) <= opd_end - 8:
+                        code_va = struct.unpack_from('>Q', opd_bytes, int(sym.value) - opd_va)[0]
+                        if text_va <= code_va < text_end:
+                            clean_nm = sym.name.split('@')[0]
+                            self._sym_names.setdefault(code_va, clean_nm)
+                            self._func_starts.add(code_va)
+            except Exception:
+                pass
+
+        if not got_to_sym or r2 is None or len(text_data) < 20:
+            return
+
+        def _is_tail(pos: int) -> bool:
+            if pos + 4 > len(text_data):
+                return False
+            w = struct.unpack_from('>I', text_data, pos)[0]
+            if w == 0x4E800420:
+                return True
+            if w == 0x28220000 and pos + 12 <= len(text_data):
+                w_bc = struct.unpack_from('>I', text_data, pos + 4)[0]
+                w_b = struct.unpack_from('>I', text_data, pos + 8)[0]
+                if (w_bc & 0xFC0007FE) == 0x4C000420 and (w_b & 0xFC000003) == 0x48000000:
+                    return True
+            return False
+
+        for off in range(0, len(text_data) - 19, 4):
+            w0 = struct.unpack_from('>I', text_data, off)[0]
+            if (w0 & 0xFFFF0000) == 0x3D820000 and len(text_data) - off >= 28:
+                w1 = struct.unpack_from('>I', text_data, off + 4)[0]
+                w2 = struct.unpack_from('>I', text_data, off + 8)[0]
+                if (w1 & 0xFFFF0000) == 0xF8410000 and (w2 & 0xFFFF0000) in (0xE96C0000, 0xE98C0000):
+                    w3 = struct.unpack_from('>I', text_data, off + 12)[0]
+                    w4 = struct.unpack_from('>I', text_data, off + 16)[0]
+                    ok = False
+                    if (w3 & 0xFFFF0000) == 0xE84C0000 and w4 in (0x7D6903A6, 0x7D8903A6):
+                        w5 = struct.unpack_from('>I', text_data, off + 20)[0]
+                        if ((w5 & 0xFFFF0000) == 0xE96C0000 and _is_tail(off + 24)) or _is_tail(off + 20):
+                            ok = True
+                    elif w3 in (0x7D6903A6, 0x7D8903A6) and (w4 & 0xFFFF0000) == 0xE84C0000 and _is_tail(off + 20):
+                        ok = True
+                    if ok:
+                        hi = w0 & 0xFFFF
+                        lo = w2 & 0xFFFF
+                        if hi & 0x8000:
+                            hi -= 0x10000
+                        if lo & 0x8000:
+                            lo -= 0x10000
+                        sym = got_to_sym.get((r2 + (hi << 16) + lo) & 0xFFFFFFFFFFFFFFFF)
+                        if sym:
+                            self.plt[text_va + off] = sym
+                        continue
+            if (w0 & 0xFFFF0000) != 0xF8410000:
+                continue
+            w1 = struct.unpack_from('>I', text_data, off + 4)[0]
+            w1_hi = w1 & 0xFFFF0000
+            if w1_hi == 0xE9820000:
+                w2 = struct.unpack_from('>I', text_data, off + 8)[0]
+                w3 = struct.unpack_from('>I', text_data, off + 12)[0]
+                if w2 != 0x7D8903A6 or (w3 & 0xFFFF0000) != 0xE8420000 or not _is_tail(off + 16):
+                    continue
+            elif w1_hi == 0xE9620000 and len(text_data) - off >= 24:
+                w2 = struct.unpack_from('>I', text_data, off + 8)[0]
+                w3 = struct.unpack_from('>I', text_data, off + 12)[0]
+                w4 = struct.unpack_from('>I', text_data, off + 16)[0]
+                if w2 != 0x7D6903A6:
+                    continue
+                if (w3 & 0xFFFF0000) == 0xE9620000 and (w4 & 0xFFFF0000) == 0xE8420000:
+                    if not _is_tail(off + 20):
+                        continue
+                elif (w3 & 0xFFFF0000) == 0xE8420000:
+                    if not _is_tail(off + 16):
+                        continue
+                else:
+                    continue
+            else:
+                continue
+            lo_s = w1 & 0xFFFF
+            if lo_s & 0x8000:
+                lo_s -= 0x10000
+            sym = got_to_sym.get((r2 + lo_s) & 0xFFFFFFFFFFFFFFFF)
+            if sym:
+                self.plt[text_va + off] = sym
+
     def _build_strings(self, binary) -> None:
         for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1", ".data"):
             try:
@@ -2216,6 +2429,14 @@ class WindowAnalyzer:
 
                 dec = self._m88k_decoder if self._m88k_decoder is not None else M88kDecoder()
                 self._md = _M88kDisassembler(dec)
+            elif self.arch == 'ia64':
+                from ablation.analyzers.insn_ia64 import Ia64Decoder
+
+                dec = getattr(self, '_ia64_decoder', None)
+                if dec is None:
+                    dec = Ia64Decoder()
+                    self._ia64_decoder = dec
+                self._md = _Ia64Disassembler(dec)
             elif self.arch in ('mips32', 'mips64'):
                 use_mips64 = (self.arch == 'mips64') or _is_mips64_elf_isa(self.data)
                 mode = capstone.CS_MODE_MIPS64 if use_mips64 else capstone.CS_MODE_MIPS32

@@ -73,11 +73,15 @@ _CALL_MNEMONICS = frozenset({
     "bsr", "jsr", "bas", "basr", "bras", "brasl", "ble",
     # DEC VAX procedure and subroutine calls
     "calls", "callg", "jsb", "bsbb", "bsbw",
+    # Intel Itanium (IA-64) bundle calls
+    "br.call", "brl.call",
 })
 _RET_MNEMONICS = frozenset({
     "ret", "retq", "retn", "bx", "blr", "jr", "rts", "retl", "restore",
     # DEC VAX subroutine/exception returns
     "rsb", "rei",
+    # Intel Itanium (IA-64) bundle returns
+    "br.ret",
 })
 _M88K_RET_REG_RE = re.compile(r"\br1\b")
 _ANONYMOUS_SYM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|sub_[0-9a-fA-F]+|ord_\d+|_[a-z0-9]+_entry)$")
@@ -108,8 +112,15 @@ def _classify_cfg_insn(mnem: str, ops: str) -> Tuple[bool, bool, bool, bool]:
     is_call = is_parisc_call or (base in _CALL_MNEMONICS)
     is_parisc_ret = base in ("bv", "be") and ("(rp)" in clean_ops or ",rp)" in clean_ops)
     is_m88k_ret = base == "jmp" and _M88K_RET_REG_RE.search(clean_ops) is not None
-    is_ret = (not is_call) and (base in _RET_MNEMONICS or is_parisc_ret or is_m88k_ret)
-    is_uncond = (not is_call) and (not is_ret) and (base in ("jmp", "b", "ba", "bra", "j", "br", "brb", "brw"))
+    is_ia64_pred = clean_ops.startswith("(p")
+    is_ret = (not is_call) and (
+        ((base in _RET_MNEMONICS) and not (base == "br.ret" and is_ia64_pred))
+        or is_parisc_ret
+        or is_m88k_ret
+    )
+    is_uncond = (not is_call) and (not is_ret) and (not is_ia64_pred) and (
+        base in ("jmp", "b", "ba", "bra", "j", "br", "brb", "brw")
+    )
     is_branch = (not is_call) and (not is_ret) and any(
         base == p or base.startswith(p) for p in _BRANCH_PREFIXES
     )
