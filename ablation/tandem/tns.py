@@ -41,7 +41,246 @@ _SHT_NAMES = {
     8: "SHT_NOBITS",
     9: "SHT_REL",
     11: "SHT_DYNSYM",
+    0x700000C8: "SHT_TANDEM_INFO",
+    0x700000C9: "SHT_TANDEM_GINFO",
+    0x700000CC: "SHT_TANDEM_ENTRY_VECTOR",
 }
+
+SHT_TANDEM_INFO = 0x700000C8
+SHT_TANDEM_GINFO = 0x700000C9
+SHT_TANDEM_ENTRY_VECTOR = 0x700000CC
+
+
+@dataclass(frozen=True)
+class TnsrGinfoExport:
+    """Exported Tandem NonStop Code 700 procedure from .tandem_ginfo + .entry.vector."""
+
+    name: str
+    text_va: int
+    entry_vec_va: int
+    size: int
+    flags: int = 0
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "name": self.name,
+            "text_va": f"0x{self.text_va:x}",
+            "entry_vec_va": f"0x{self.entry_vec_va:x}",
+            "size": self.size,
+            "flags": f"0x{self.flags:x}",
+        }
+
+
+@dataclass(frozen=True)
+class TnsrGinfoImport:
+    """Imported external Tandem NonStop Code 700 routine from .tandem_ginfo."""
+
+    name: str
+    target_va: int
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "name": self.name,
+            "target_va": f"0x{self.target_va:x}",
+        }
+
+
+@dataclass(frozen=True)
+class TnsrCode700Tables:
+    """Decoded Tandem NonStop Code 700 SRL .entry.vector and .tandem_ginfo tables."""
+
+    exports: Tuple[TnsrGinfoExport, ...]
+    imports: Tuple[TnsrGinfoImport, ...]
+    entry_vector_targets: Tuple[Tuple[int, int], ...]
+    ginfo_version: int = 0
+    has_ginfo: bool = False
+    has_entry_vector: bool = False
+    text_va: int = 0
+    text_size: int = 0
+
+
+def parse_tnsr_code700_tables(data: bytes) -> Optional[TnsrCode700Tables]:
+    """Pure-stdlib parser for Tandem NonStop Code 700 MIPS32-BE .entry.vector and .tandem_ginfo.
+
+    Returns None when the input is not an ELF32 big-endian EM_MIPS binary containing
+    Tandem Code 700 SRL sections (.entry.vector or .tandem_ginfo).
+    """
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return None
+    if data[4] != 1 or data[5] != 2:  # ELF32 big-endian
+        return None
+    (
+        _e_type,
+        e_mach,
+        _e_ver,
+        _e_entry,
+        _e_phoff,
+        e_shoff,
+        _e_flags,
+        _e_ehsize,
+        _e_phent,
+        _e_phnum,
+        e_shent,
+        e_shnum,
+        e_shstrndx,
+    ) = struct.unpack_from(">HHIIIIIHHHHHH", data, 16)
+    if e_mach != 8 or e_shent < 40 or e_shnum == 0 or e_shnum > 4096:
+        return None
+    if e_shoff + e_shent * e_shnum > len(data):
+        return None
+
+    raw_secs = [
+        struct.unpack_from(">IIIIIIIIII", data, e_shoff + i * e_shent)
+        for i in range(e_shnum)
+    ]
+    shstr = b""
+    if e_shstrndx < len(raw_secs):
+        _, _, _, _, soff, ssz, _, _, _, _ = raw_secs[e_shstrndx]
+        if soff + ssz <= len(data):
+            shstr = data[soff : soff + ssz]
+
+    def _cstr(tbl: bytes, idx: int) -> str:
+        if idx >= len(tbl):
+            return ""
+        end = tbl.find(b"\x00", idx)
+        return tbl[idx : end if end >= 0 else len(tbl)].decode("ascii", errors="replace")
+
+    ev_sec = None
+    ginfo_sec = None
+    text_va = 0
+    text_size = 0
+    for rec in raw_secs:
+        sh_name, sh_type, _sh_flags, sh_addr, sh_off, sh_size, *_rest = rec
+        sname = _cstr(shstr, sh_name)
+        if sname == ".text" and sh_size > 0:
+            text_va = sh_addr
+            text_size = sh_size
+        if sh_type == SHT_TANDEM_ENTRY_VECTOR or sname == ".entry.vector":
+            if sh_off + sh_size <= len(data) and sh_size >= 16:
+                ev_sec = (sh_addr, sh_off, sh_size)
+        elif sh_type == SHT_TANDEM_GINFO or sname == ".tandem_ginfo":
+            if sh_off + sh_size <= len(data) and sh_size >= 128:
+                ginfo_sec = (sh_addr, sh_off, sh_size)
+
+    if ev_sec is None and ginfo_sec is None:
+        return None
+
+    # 1. Decode 16-byte MIPS32-BE jump trampoline slots in .entry.vector
+    ev_targets: List[Tuple[int, int]] = []
+    ev_slot_by_idx: Dict[int, Tuple[int, int]] = {}
+    if ev_sec is not None:
+        ev_addr, ev_off, ev_sz = ev_sec
+        slot_count = min(ev_sz // 16, _TNS_MAX_SYMBOLS)
+        for idx in range(slot_count):
+            w0 = struct.unpack_from(">I", data, ev_off + idx * 16)[0]
+            if (w0 >> 26) == 2:  # MIPS J (opcode 2)
+                slot_va = ev_addr + idx * 16
+                target_va = ((slot_va + 4) & 0xF0000000) | ((w0 & 0x03FFFFFF) << 2)
+                ev_targets.append((slot_va, target_va))
+                ev_slot_by_idx[idx] = (slot_va, target_va)
+
+    exports: List[TnsrGinfoExport] = []
+    imports: List[TnsrGinfoImport] = []
+    ginfo_ver = 0
+
+    # 2. Decode .tandem_ginfo exported procedures and external imports
+    if ginfo_sec is not None:
+        _gi_addr, gi_off, gi_sz = ginfo_sec
+        gi = data[gi_off : gi_off + gi_sz]
+        hdr = struct.unpack_from(">32I", gi, 0)
+        ginfo_ver = int(hdr[0])
+
+        # Exported procedure descriptors: hdr[13]=count, hdr[14]=tbl_off, hdr[15]=entsz, hdr[16]=str_off, hdr[17]=str_sz
+        fn_cnt, fn_tbl_off, fn_entsz = hdr[13], hdr[14], hdr[15]
+        fn_str_off, fn_str_sz = hdr[16], hdr[17]
+        if (
+            0 < fn_cnt <= _TNS_MAX_SYMBOLS
+            and fn_entsz >= 28
+            and fn_tbl_off + fn_cnt * fn_entsz <= gi_sz
+            and fn_str_off + fn_str_sz <= gi_sz
+        ):
+            for idx in range(fn_cnt):
+                rec_off = fn_tbl_off + idx * fn_entsz
+                name_off, va1, _u2, _u3, va2, fsize, flags = struct.unpack_from(">7I", gi, rec_off)
+                ppos = fn_str_off + name_off
+                if ppos >= fn_str_off + fn_str_sz:
+                    continue
+                slen = gi[ppos]
+                if slen == 0 or ppos + 1 + slen > fn_str_off + fn_str_sz:
+                    continue
+                name = gi[ppos + 1 : ppos + 1 + slen].decode("ascii", errors="replace").strip()
+                if not name:
+                    continue
+                target_va = va1 or va2
+                ev_va = 0
+                if idx in ev_slot_by_idx:
+                    cand_ev_va, cand_tgt = ev_slot_by_idx[idx]
+                    if cand_tgt == target_va or target_va == 0:
+                        ev_va = cand_ev_va
+                        if target_va == 0:
+                            target_va = cand_tgt
+                if target_va:
+                    exports.append(
+                        TnsrGinfoExport(
+                            name=name,
+                            text_va=target_va,
+                            entry_vec_va=ev_va,
+                            size=fsize,
+                            flags=flags,
+                        )
+                    )
+
+        # Imported external routines: hdr[5]=count, hdr[6]=va_table_off, hdr[8]=names_off, hdr[9]=names_sz
+        imp_cnt, imp_vas_off = hdr[5], hdr[6]
+        imp_names_off, imp_names_sz = hdr[8], hdr[9]
+        if (
+            0 < imp_cnt <= _TNS_MAX_SYMBOLS
+            and imp_vas_off + imp_cnt * 4 <= gi_sz
+            and imp_names_off + imp_names_sz <= gi_sz
+        ):
+            imp_vas = struct.unpack_from(f">{imp_cnt}I", gi, imp_vas_off)
+            imp_names: List[str] = []
+            pos = imp_names_off
+            end = imp_names_off + imp_names_sz
+            while pos < end and len(imp_names) < imp_cnt:
+                nlen = gi[pos]
+                if nlen == 0:
+                    pos += 1
+                    continue
+                if pos + 1 + nlen > end:
+                    break
+                nm = gi[pos + 1 : pos + 1 + nlen].decode("ascii", errors="replace").strip()
+                imp_names.append(nm)
+                pos += 1 + nlen
+                if pos < end and gi[pos] == 0:
+                    pos += 1
+            for iva, inm in zip(imp_vas, imp_names):
+                if iva and inm:
+                    imports.append(TnsrGinfoImport(name=inm, target_va=int(iva)))
+
+    # Fallback: stripped .entry.vector without .tandem_ginfo names
+    if not exports and ev_targets:
+        for idx, (slot_va, target_va) in enumerate(ev_targets):
+            exports.append(
+                TnsrGinfoExport(
+                    name=f"entry_vec_{idx}",
+                    text_va=target_va,
+                    entry_vec_va=slot_va,
+                    size=0,
+                    flags=0,
+                )
+            )
+
+    return TnsrCode700Tables(
+        exports=tuple(exports),
+        imports=tuple(imports),
+        entry_vector_targets=tuple(ev_targets),
+        ginfo_version=ginfo_ver,
+        has_ginfo=ginfo_sec is not None,
+        has_entry_vector=ev_sec is not None,
+        text_va=text_va,
+        text_size=text_size,
+    )
 
 
 @dataclass(frozen=True)
@@ -88,6 +327,10 @@ class TnsrElfSummary:
     sample_functions: Tuple[str, ...]
     text_bytes: int
     mips_instruction_words: int
+    entry_vector_count: int = 0
+    ginfo_export_count: int = 0
+    ginfo_import_count: int = 0
+    sample_imports: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -107,7 +350,11 @@ class TnsrElfSummary:
             "symtab_count": self.symtab_count,
             "dynsym_count": self.dynsym_count,
             "defined_func_count": self.defined_func_count,
+            "entry_vector_count": self.entry_vector_count,
+            "ginfo_export_count": self.ginfo_export_count,
+            "ginfo_import_count": self.ginfo_import_count,
             "sample_functions": list(self.sample_functions),
+            "sample_imports": list(self.sample_imports),
             "sections": [s.to_dict() for s in self.sections],
         }
 
@@ -284,6 +531,14 @@ def parse_tnsr_code700_elf(data: bytes, *, source: str = "<memory>") -> TnsrElfS
                     if sname and sname not in defined_funcs:
                         defined_funcs.append(sname)
 
+    tables = parse_tnsr_code700_tables(data)
+    ev_count = len(tables.entry_vector_targets) if tables else 0
+    ginfo_exp_count = len(tables.exports) if tables else 0
+    ginfo_imp_count = len(tables.imports) if tables else 0
+    sample_imps: Tuple[str, ...] = tuple(imp.name for imp in tables.imports[:25]) if tables else ()
+    if not defined_funcs and tables and tables.exports:
+        defined_funcs = [exp.name for exp in tables.exports]
+
     return TnsrElfSummary(
         source=source,
         file_size=len(data),
@@ -302,6 +557,10 @@ def parse_tnsr_code700_elf(data: bytes, *, source: str = "<memory>") -> TnsrElfS
         sample_functions=tuple(defined_funcs[:25]),
         text_bytes=text_bytes,
         mips_instruction_words=text_bytes // 4,
+        entry_vector_count=ev_count,
+        ginfo_export_count=ginfo_exp_count,
+        ginfo_import_count=ginfo_imp_count,
+        sample_imports=sample_imps,
     )
 
 

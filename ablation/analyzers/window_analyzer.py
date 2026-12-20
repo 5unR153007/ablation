@@ -240,11 +240,11 @@ class _PpcAsDisassembler:
 
 @contextlib.contextmanager
 def _quiet_lief_scope():
-    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT 10001)."""
+    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT, Tandem SHT_LOPROC)."""
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
-            message=r".*is not a valid TYPE.*",
+            message=r".*is not a valid (?:TYPE|SHT|SECTION_TYPES|TYPES).*",
             category=RuntimeWarning,
         )
         if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
@@ -1442,8 +1442,30 @@ class WindowAnalyzer:
                 for symbol in section.iter_symbols():
                     if symbol.name and symbol.entry.st_value:
                         self.plt[symbol.entry.st_value] = symbol.name
-        rodata = elf.get_section_by_name('.rodata')
-        if rodata is not None:
+        # Tandem NonStop Code 700 MIPS32-BE SRL (.entry.vector + .tandem_ginfo)
+        if len(self.data) >= 52 and self.data[4] == 1 and self.data[5] == 2:
+            try:
+                from ablation.tandem.tns import parse_tnsr_code700_tables
+
+                tables = parse_tnsr_code700_tables(self.data)
+            except Exception:
+                tables = None
+            if tables is not None:
+                for imp in tables.imports:
+                    if imp.target_va and imp.name:
+                        self.plt.setdefault(imp.target_va, imp.name)
+                for exp in tables.exports:
+                    if exp.text_va:
+                        self._func_starts.add(exp.text_va)
+                        if exp.name:
+                            self._sym_names.setdefault(exp.text_va, exp.name)
+                            self.plt.setdefault(exp.text_va, exp.name)
+                    if exp.entry_vec_va and exp.name:
+                        self.plt.setdefault(exp.entry_vec_va, exp.name)
+        for sec_name in ('.rodata', '.rodata1', '.rdata', '.data.rel.ro', '.data1', '.data'):
+            rodata = elf.get_section_by_name(sec_name)
+            if rodata is None:
+                continue
             contents = rodata.data()
             start = 0
             while start < len(contents):
@@ -1452,7 +1474,7 @@ class WindowAnalyzer:
                     break
                 value = contents[start:end]
                 if len(value) >= 4 and all(0x20 <= byte < 0x7f for byte in value):
-                    self.strings[rodata.header.sh_addr + start] = value.decode('ascii')
+                    self.strings.setdefault(rodata.header.sh_addr + start, value.decode('ascii'))
                 start = end + 1
 
     @staticmethod
@@ -1970,8 +1992,9 @@ class WindowAnalyzer:
         """
         bo = '>' if (len(self.data) > 5 and self.data[5] == 2) else '<'
 
-        # 1. Build index → sym_name from .rela.plt (Elf32_Rela: r_offset, r_info, r_addend)
+        # 1. Build index -> sym_name and direct r_offset map from .rela.plt (Elf32_Rela)
         index_to_sym: List[str] = []
+        direct_slots: Dict[int, str] = {}
         try:
             rela_plt = binary.get_section('.rela.plt')
             if rela_plt is None:
@@ -1981,11 +2004,15 @@ class WindowAnalyzer:
             for off in range(0, len(rela_data), 12):
                 if off + 12 > len(rela_data):
                     break
-                _, r_info, _ = struct.unpack_from(bo + 'III', rela_data, off)
+                r_offset, r_info, _ = struct.unpack_from(bo + 'III', rela_data, off)
                 sym_idx = r_info >> 8
+                r_type = r_info & 0xFF
                 try:
                     sym = dyn_syms[sym_idx] if sym_idx < len(dyn_syms) else None
-                    index_to_sym.append(sym.name if sym and sym.name else '')
+                    sname = sym.name if sym and sym.name else ''
+                    index_to_sym.append(sname)
+                    if sname and r_type == 21:  # R_PPC_JMP_SLOT
+                        direct_slots[r_offset] = sname
                 except Exception:
                     index_to_sym.append('')
         except Exception:
@@ -1993,14 +2020,23 @@ class WindowAnalyzer:
         if not index_to_sym:
             return
 
-        # 2. Get .plt section VA (BSS — no file content)
+        # 2. Get .plt section VA (BSS - no file content)
         try:
             plt_sec = binary.get_section('.plt')
         except Exception:
             return
         if plt_sec is None:
             return
-        plt_va = plt_sec.virtual_address
+        plt_va = int(plt_sec.virtual_address)
+        plt_size = int(plt_sec.size)
+        if plt_size > 0:
+            direct_hits = 0
+            for slot_va, sym_name in direct_slots.items():
+                if plt_va <= slot_va < plt_va + plt_size:
+                    self.plt[slot_va] = sym_name
+                    direct_hits += 1
+            if direct_hits:
+                return
         stub_size = 8
         plt_est_end = plt_va + 512 + len(index_to_sym) * stub_size
 
@@ -2114,7 +2150,7 @@ class WindowAnalyzer:
                 self.plt[stub_va] = sym
 
     def _build_strings(self, binary) -> None:
-        for sec_name in (".rodata", ".data.rel.ro", ".data"):
+        for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1", ".data"):
             try:
                 sec = binary.get_section(sec_name)
             except Exception:
@@ -2130,7 +2166,7 @@ class WindowAnalyzer:
                     i += 1
                 if i - start >= 4:
                     s = sec_data[start:i].decode("ascii", errors="replace")
-                    self.strings[sec_va + start] = s
+                    self.strings.setdefault(sec_va + start, s)
                 else:
                     i = start + 1
 

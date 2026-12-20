@@ -649,11 +649,14 @@ def build_intra_function_cfg(
             edges.append((u, v, 1.0))
 
     call_blocks: List[str] = []
+    ret_blocks: set[str] = set()
     for bi, (bb_name, insns) in enumerate(blocks):
         if any(_classify_cfg_insn(mnem, ops)[0] for _, mnem, ops in insns):
             call_blocks.append(bb_name)
         _, last_mnem, last_ops = insns[-1]
         is_call, is_ret, is_uncond, is_branch = _classify_cfg_insn(last_mnem, last_ops)
+        if is_ret:
+            ret_blocks.add(bb_name)
         if bi == 0 and insns:
             _, first_mnem, first_ops = insns[0]
             if first_mnem == "b" and ",rp" in first_ops.lower():
@@ -674,7 +677,42 @@ def build_intra_function_cfg(
             _add_edge(va_to_bb[src_va], va_to_bb[dst_va])
 
     entry_bb = blocks[0][0]
-    sink_bb = call_blocks[-1] if call_blocks else blocks[-1][0]
+    succ_map: Dict[str, List[str]] = {}
+    for u, v, _w in edges:
+        succ_map.setdefault(u, []).append(v)
+    reachable: set[str] = {entry_bb}
+    bfs_q: List[str] = [entry_bb]
+    q_head = 0
+    while q_head < len(bfs_q):
+        cur_bb = bfs_q[q_head]
+        q_head += 1
+        for nxt_bb in succ_map.get(cur_bb, ()):
+            if nxt_bb not in reachable:
+                reachable.add(nxt_bb)
+                bfs_q.append(nxt_bb)
+
+    # Prefer a reachable non-entry sink block so multi-block CFGs never collapse to entry_bb == sink_bb.
+    non_entry_reachable_calls = [b for b in call_blocks if b != entry_bb and b in reachable]
+    non_entry_reachable_exits = [
+        b for b, _ in blocks
+        if b != entry_bb and b in reachable and (b in ret_blocks or not succ_map.get(b))
+    ]
+    non_entry_reachable = [b for b, _ in blocks if b != entry_bb and b in reachable]
+    non_entry_calls = [b for b in call_blocks if b != entry_bb]
+
+    if non_entry_reachable_calls:
+        sink_bb = non_entry_reachable_calls[-1]
+    elif non_entry_reachable_exits:
+        sink_bb = non_entry_reachable_exits[-1]
+    elif non_entry_reachable:
+        sink_bb = non_entry_reachable[-1]
+    elif non_entry_calls:
+        sink_bb = non_entry_calls[-1]
+    elif len(blocks) > 1:
+        sink_bb = blocks[-1][0]
+    else:
+        sink_bb = entry_bb
+
     if not edges and len(blocks) == 1:
         _add_edge(entry_bb, sink_bb)
     return edges, entry_bb, sink_bb

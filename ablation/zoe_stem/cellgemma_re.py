@@ -296,6 +296,16 @@ class CFGMinCutDominatorEngine:
         capacities: Sequence[Tuple[str, str, float]],
     ) -> Dict[str, Any]:
         """Isolate exact minimal edge cut separating untrusted source from dangerous sink."""
+        if not source or not sink or source == sink:
+            return {
+                "source": source,
+                "sink": sink,
+                "max_flow": 0.0,
+                "min_cut_edges": [],
+                "source_partition": [source] if source else [],
+                "degenerate": True,
+            }
+
         adj: Dict[str, Dict[str, float]] = {}
         for u, v, cap in capacities:
             adj.setdefault(u, {})
@@ -325,6 +335,8 @@ class CFGMinCutDominatorEngine:
                 prev = parent[cur]
                 bottleneck = min(bottleneck, residual[prev][cur])
                 cur = prev
+            if bottleneck <= 1e-12 or not math.isfinite(bottleneck):
+                break
             cur = sink
             while cur != source:
                 prev = parent[cur]

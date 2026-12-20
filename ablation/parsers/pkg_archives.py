@@ -48,6 +48,7 @@ RPM_MAGIC = b"\xed\xab\xee\xdb"
 RPM_HDR_MAGIC = b"\x8e\xad\xe8\x01"
 AR_MAGIC = b"!<arch>\n"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+SVR4_DATASTREAM_MAGIC = b"# PaCkAgE DaTaStReAm"
 
 # Canonical RPM Main Header tags (rpmtag.h)
 RPM_TAG_NAMES: Dict[int, str] = {
@@ -875,6 +876,314 @@ def audit_tar_safety(
     )
 
 
+# ── SVR4 "# PaCkAgE DaTaStReAm" (pkgadd / pkgtrans) pure-stdlib parser ───────
+
+
+def _maybe_decompress_svr4(
+    data: bytes,
+    *,
+    max_bytes: int = DEFAULT_MAX_PKG_BYTES,
+) -> Tuple[str, bytes]:
+    """Accept raw or compressed (gzip/bzip2/xz/zstd/LZW .Z) SVR4 datastream bytes."""
+    if data.startswith(SVR4_DATASTREAM_MAGIC):
+        return "none", data
+    comp, raw = _decompress_bounded(data, max_bytes=max_bytes)
+    return comp, raw
+
+
+def is_svr4_datastream(data: bytes) -> bool:
+    """Return True if data begins with an SVR4 '# PaCkAgE DaTaStReAm' header."""
+    return len(data) >= len(SVR4_DATASTREAM_MAGIC) and data.startswith(SVR4_DATASTREAM_MAGIC)
+
+
+def _cpio_stream_end_offset(data: bytes, start: int) -> int:
+    """Compute exact end offset (past TRAILER!!!) of a CPIO archive starting at ``start``."""
+    pos = start
+    n = len(data)
+    while pos + 6 <= n:
+        magic = data[pos : pos + 6]
+        if magic in (b"070701", b"070702"):
+            if pos + 110 > n:
+                return n
+            try:
+                filesize = int(data[pos + 54 : pos + 62].decode("ascii"), 16)
+                namesize = int(data[pos + 94 : pos + 102].decode("ascii"), 16)
+            except ValueError:
+                return n
+            name_end = pos + 110 + namesize
+            if name_end > n:
+                return n
+            raw_name = data[pos + 110 : name_end].rstrip(b"\x00")
+            data_start = (name_end + 3) & ~3
+            next_pos = (data_start + filesize + 3) & ~3
+            if raw_name == b"TRAILER!!!":
+                return min(next_pos, n)
+            if next_pos <= pos:
+                return n
+            pos = next_pos
+        elif magic == b"070707":
+            if pos + 76 > n:
+                return n
+            try:
+                namesize = int(data[pos + 59 : pos + 65].decode("ascii"), 8)
+                filesize = int(data[pos + 65 : pos + 76].decode("ascii"), 8)
+            except ValueError:
+                return n
+            name_end = pos + 76 + namesize
+            if name_end > n:
+                return n
+            raw_name = data[pos + 76 : name_end].rstrip(b"\x00")
+            next_pos = name_end + filesize
+            if raw_name == b"TRAILER!!!":
+                return min(next_pos, n)
+            if next_pos <= pos:
+                return n
+            pos = next_pos
+        else:
+            break
+    return n
+
+
+def _parse_svr4_pkginfo(raw: bytes) -> Dict[str, str]:
+    """Parse KEY=VALUE pairs from an SVR4 pkginfo file."""
+    info: Dict[str, str] = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if k:
+            info[k] = v.strip().strip('"').strip("'")
+    return info
+
+
+@dataclass(frozen=True)
+class Svr4PackageSpec:
+    """Single package declaration parsed from an SVR4 datastream header."""
+
+    pkg_id: str
+    parts: int
+    blocks: int
+    pkginfo: Dict[str, str] = field(default_factory=dict)
+    payload_offset: int = 0
+    payload_magic: str = ""
+    entries: Tuple[CpioEntry, ...] = field(default_factory=tuple)
+
+    def to_dict(self, *, include_entries: bool = True, limit: int = 200) -> Dict[str, object]:
+        out: Dict[str, object] = {
+            "pkg_id": self.pkg_id,
+            "parts": self.parts,
+            "blocks": self.blocks,
+            "pkginfo": self.pkginfo,
+            "payload_offset": f"0x{self.payload_offset:x}",
+            "payload_magic": self.payload_magic,
+            "entry_count": len(self.entries),
+        }
+        if include_entries:
+            out["entries"] = [
+                {
+                    "name": e.name,
+                    "size": len(e.data),
+                    "mode": oct(e.mode),
+                    "magic_hex": e.data[:4].hex(),
+                }
+                for e in self.entries[:limit]
+            ]
+        return out
+
+
+@dataclass(frozen=True)
+class Svr4DatastreamArchive:
+    """Parsed SVR4 '# PaCkAgE DaTaStReAm' package stream (Solaris, SINIX, NCR, UnixWare)."""
+
+    source: str
+    size: int
+    sha256: str
+    compression: str
+    header_magic: str
+    header_offset_end: int
+    header_entries: Tuple[CpioEntry, ...]
+    packages: Tuple[Svr4PackageSpec, ...]
+
+    def to_dict(self, *, include_entries: bool = True, limit: int = 200) -> Dict[str, object]:
+        total_entries = sum(len(p.entries) for p in self.packages)
+        return {
+            "source": self.source,
+            "format": "svr4_datastream",
+            "size": self.size,
+            "sha256": self.sha256,
+            "compression": self.compression,
+            "header_magic": self.header_magic,
+            "header_offset_end": f"0x{self.header_offset_end:x}",
+            "header_entry_count": len(self.header_entries),
+            "package_count": len(self.packages),
+            "total_payload_entries": total_entries,
+            "packages": [
+                p.to_dict(include_entries=include_entries, limit=limit)
+                for p in self.packages
+            ],
+        }
+
+
+def parse_svr4_datastream(
+    data: bytes,
+    *,
+    source: str = "<memory>",
+    parse_payload: bool = True,
+    max_bytes: int = DEFAULT_MAX_PKG_BYTES,
+) -> Svr4DatastreamArchive:
+    """Parse an SVR4 '# PaCkAgE DaTaStReAm' (optionally compressed) package stream."""
+    sha = hashlib.sha256(data).hexdigest()
+    comp, raw = _maybe_decompress_svr4(data, max_bytes=max_bytes)
+    if not is_svr4_datastream(raw):
+        raise PkgArchiveError(f"{source}: not an SVR4 '# PaCkAgE DaTaStReAm' archive")
+
+    eoh = raw.find(b"# end of header")
+    if eoh < 0 or eoh > 65536:
+        raise PkgArchiveError(f"{source}: missing '# end of header' marker in SVR4 datastream")
+    nl = raw.find(b"\n", eoh)
+    header_end = nl + 1 if nl >= 0 else eoh + len(b"# end of header")
+    first_cpio_off = (header_end + 511) & ~511
+
+    header_lines = [
+        ln.strip()
+        for ln in raw[:header_end].decode("ascii", errors="replace").splitlines()
+        if ln.strip()
+    ]
+    header_magic = header_lines[0] if header_lines else SVR4_DATASTREAM_MAGIC.decode("ascii")
+
+    declared_pkgs: List[Tuple[str, int, int]] = []
+    for ln in header_lines[1:]:
+        if ln.startswith("#"):
+            break
+        parts = ln.split()
+        if len(parts) >= 3:
+            try:
+                declared_pkgs.append((parts[0], int(parts[1]), int(parts[2])))
+            except ValueError:
+                declared_pkgs.append((parts[0], 1, 0))
+        elif parts:
+            declared_pkgs.append((parts[0], 1, 0))
+
+    # Locate sequential 512-byte-aligned CPIO streams:
+    # stream 0 = header CPIO (<pkg>/pkginfo + <pkg>/pkgmap), streams 1..N = package payload CPIOs.
+    streams: List[Tuple[int, str, Tuple[CpioEntry, ...]]] = []
+    pos = first_cpio_off
+    n = len(raw)
+    max_streams = max(16, len(declared_pkgs) + 4)
+    while pos + 6 <= n and len(streams) < max_streams:
+        magic = raw[pos : pos + 6]
+        if magic in (b"070701", b"070702", b"070707"):
+            stream_end = _cpio_stream_end_offset(raw, pos)
+            if parse_payload or len(streams) == 0:
+                parsed_entries = tuple(parse_cpio(raw[pos:stream_end]))
+            else:
+                parsed_entries = ()
+            streams.append((pos, magic.decode("ascii"), parsed_entries))
+            nxt = (stream_end + 511) & ~511
+            if nxt <= pos:
+                break
+            pos = nxt
+        else:
+            pos += 512
+
+    header_entries: Tuple[CpioEntry, ...] = streams[0][2] if streams else ()
+    payload_streams = streams[1:] if len(streams) > 1 else []
+
+    pkginfo_by_pkg: Dict[str, Dict[str, str]] = {}
+    for he in header_entries:
+        norm = he.name.lstrip("./")
+        if norm.endswith("/pkginfo") or norm == "pkginfo":
+            pkg_key = norm.split("/", 1)[0] if "/" in norm else ""
+            pkginfo_by_pkg[pkg_key] = _parse_svr4_pkginfo(he.data)
+
+    packages: List[Svr4PackageSpec] = []
+    count = max(len(declared_pkgs), len(payload_streams))
+    for idx in range(count):
+        if idx < len(declared_pkgs):
+            pkg_id, nparts, nblocks = declared_pkgs[idx]
+        else:
+            pkg_id, nparts, nblocks = f"pkg_{idx}", 1, 0
+        if idx < len(payload_streams):
+            p_off, p_magic, p_entries = payload_streams[idx]
+        else:
+            p_off, p_magic, p_entries = 0, "", ()
+        pinfo = dict(pkginfo_by_pkg.get(pkg_id, {}))
+        if not pinfo:
+            for pe in p_entries:
+                if pe.name.lstrip("./") == "pkginfo":
+                    pinfo = _parse_svr4_pkginfo(pe.data)
+                    break
+        packages.append(
+            Svr4PackageSpec(
+                pkg_id=pkg_id,
+                parts=nparts,
+                blocks=nblocks,
+                pkginfo=pinfo,
+                payload_offset=p_off,
+                payload_magic=p_magic,
+                entries=p_entries,
+            )
+        )
+
+    return Svr4DatastreamArchive(
+        source=source,
+        size=len(raw),
+        sha256=sha,
+        compression=comp,
+        header_magic=header_magic,
+        header_offset_end=first_cpio_off,
+        header_entries=header_entries,
+        packages=tuple(packages),
+    )
+
+
+def extract_svr4_datastream(
+    path: str | Path,
+    output_dir: str | Path,
+    *,
+    overwrite: bool = False,
+    max_bytes: int = DEFAULT_MAX_PKG_BYTES,
+) -> List[Dict[str, object]]:
+    """Safely extract regular payload files from an SVR4 '# PaCkAgE DaTaStReAm' archive."""
+    src = Path(path)
+    out = Path(output_dir)
+    if out.is_symlink():
+        raise PkgArchiveError(f"Refusing to extract into symlink: {out}")
+    out.mkdir(parents=True, exist_ok=True)
+    root_real = out.resolve()
+
+    arc = parse_svr4_datastream(
+        src.read_bytes(),
+        source=str(src),
+        parse_payload=True,
+        max_bytes=max_bytes,
+    )
+    written = 0
+    files: List[Dict[str, object]] = []
+    multi = len(arc.packages) > 1
+    for pkg in arc.packages:
+        for entry in pkg.entries:
+            if not entry.is_regular:
+                continue
+            written += len(entry.data)
+            if written > max_bytes:
+                raise PkgArchiveError(f"SVR4 extraction exceeds max_bytes ({max_bytes})")
+            rel = f"{pkg.pkg_id}/{entry.name}" if multi else entry.name
+            dest = _write_safe_file(out, root_real, rel, entry.data, overwrite)
+            files.append(
+                {
+                    "pkg_id": pkg.pkg_id,
+                    "name": entry.name,
+                    "output_path": str(dest),
+                    "size": len(entry.data),
+                    "sha256": hashlib.sha256(entry.data).hexdigest(),
+                }
+            )
+    return files
+
+
 # ── CLI (ablation pkg) ────────────────────────────────────────────────────────
 
 
@@ -922,6 +1231,18 @@ def build_pkg_parser(prog: str = "ablation pkg") -> argparse.ArgumentParser:
     p_ta.add_argument("--max-member-bytes", type=int, default=DEFAULT_MAX_MEMBER_BYTES)
     p_ta.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
     p_ta.add_argument("--max-ratio", type=float, default=DEFAULT_MAX_EXPANSION_RATIO)
+
+    p_si = sub.add_parser("svr4-info", help="inspect an SVR4 '# PaCkAgE DaTaStReAm' package stream")
+    p_si.add_argument("input")
+    p_si.add_argument("--headers-only", action="store_true")
+    p_si.add_argument("--limit", type=int, default=100)
+    p_si.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
+
+    p_se = sub.add_parser("svr4-extract", help="safely extract regular files from an SVR4 datastream")
+    p_se.add_argument("input")
+    p_se.add_argument("output")
+    p_se.add_argument("--overwrite", action="store_true")
+    p_se.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
     return parser
 
 
@@ -955,6 +1276,30 @@ def main_pkg(argv: Optional[Sequence[str]] = None) -> int:
                 max_ratio=args.max_ratio,
             )
             return _emit(rep.to_dict())
+        if args.command == "svr4-info":
+            p = Path(args.input)
+            arc = parse_svr4_datastream(
+                p.read_bytes(),
+                source=str(p),
+                parse_payload=not args.headers_only,
+                max_bytes=args.max_bytes,
+            )
+            return _emit(arc.to_dict(include_entries=not args.headers_only, limit=args.limit))
+        if args.command == "svr4-extract":
+            files = extract_svr4_datastream(
+                args.input,
+                args.output,
+                overwrite=args.overwrite,
+                max_bytes=args.max_bytes,
+            )
+            return _emit(
+                {
+                    "source": str(args.input),
+                    "output_dir": str(args.output),
+                    "extracted_count": len(files),
+                    "files": files,
+                }
+            )
     except (PkgArchiveError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

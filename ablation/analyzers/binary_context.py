@@ -223,11 +223,11 @@ def _detect_arch(binary) -> str:
 
 @contextlib.contextmanager
 def _quiet_lief_scope():
-    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT 10001)."""
+    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT, Tandem SHT_LOPROC)."""
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
-            message=r".*is not a valid TYPE.*",
+            message=r".*is not a valid (?:TYPE|SHT|SECTION_TYPES|TYPES).*",
             category=RuntimeWarning,
         )
         if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
@@ -892,13 +892,16 @@ class BinaryContext:
         ctx.base_va = binary.imagebase
         ctx.arch = _detect_arch(binary)
 
-        ctx._extract_plt(binary)
-        ctx._extract_exports(binary)
-        ctx._extract_strings(binary)
-        ctx._extract_func_starts(path, binary)
-        ctx._build_call_graph(data, binary)
-        ctx._build_indices()
         with _quiet_lief_scope():
+            ctx._extract_plt(binary)
+            ctx._extract_exports(binary)
+            tandem_loaded = ctx._extract_tandem_code700(data, binary)
+            ctx._extract_strings(binary)
+            ctx._extract_func_starts(path, binary)
+            if tandem_loaded:
+                ctx._augment_tandem_code700_func_starts(data, binary)
+            ctx._build_call_graph(data, binary)
+            ctx._build_indices()
             ctx._build_string_xref_index(data, binary)
 
         return ctx
@@ -1179,6 +1182,7 @@ class BinaryContext:
         stub corresponds to one external symbol.
         """
         got_to_sym: Dict[int, str] = {}
+        jmp_slot_vas: Dict[int, str] = {}
         try:
             rela_plt = binary.get_section('.rela.plt')
             if rela_plt:
@@ -1186,10 +1190,13 @@ class BinaryContext:
                 for off in range(0, len(rela_data) - 11, 12):
                     r_offset, r_info, _r_addend = struct.unpack_from('>III', rela_data, off)
                     sym_idx = r_info >> 8  # ELF32: sym in upper 24 bits
+                    r_type = r_info & 0xFF
                     try:
                         sym = binary.dynamic_symbols[sym_idx]
                         if sym.name:
                             got_to_sym[r_offset] = sym.name
+                            if r_type == 21:  # R_PPC_JMP_SLOT
+                                jmp_slot_vas[r_offset] = sym.name
                     except Exception:
                         pass
         except Exception:
@@ -1198,7 +1205,20 @@ class BinaryContext:
         if not got_to_sym:
             return
 
-        # Scan .text for 4-instruction call stub pattern:
+        # Classic Linux PPC32 BSS-PLT: .plt is SHT_NOBITS (stubs written by ld.so at load time),
+        # and R_PPC_JMP_SLOT r_offset points directly to the PLT stub VA targeted by .text BL insns.
+        try:
+            plt_sec = binary.get_section('.plt')
+            if plt_sec is not None and int(plt_sec.size) > 0:
+                plt_va = int(plt_sec.virtual_address)
+                plt_end = plt_va + int(plt_sec.size)
+                for slot_va, sym_name in jmp_slot_vas.items():
+                    if plt_va <= slot_va < plt_end:
+                        self.plt[slot_va] = sym_name
+        except Exception:
+            pass
+
+        # Scan .text for 4-instruction Secure-PLT call stub pattern:
         #   lis  r11, HI    (0x3D60xxxx)
         #   lwz  r11, LO(r11) (0x816Bxxxx)
         #   mtctr r11       (0x7D6903A6)
@@ -1635,8 +1655,75 @@ class BinaryContext:
             except Exception:
                 pass
 
+    def _extract_tandem_code700(self, data: bytes, binary) -> bool:
+        """Populate exports, PLT imports, and entry-vector trampolines for Tandem Code 700 SRLs."""
+        if self.arch not in ("mips32", "mips64") or len(data) < 52 or data[4] != 1 or data[5] != 2:
+            return False
+        try:
+            from ablation.tandem.tns import parse_tnsr_code700_tables
+
+            tables = parse_tnsr_code700_tables(data)
+        except Exception:
+            return False
+        if tables is None:
+            return False
+
+        for imp in tables.imports:
+            if imp.target_va and imp.name:
+                self.plt.setdefault(imp.target_va, imp.name)
+        for exp in tables.exports:
+            if exp.text_va and exp.name:
+                self.exports.setdefault(exp.name, exp.text_va)
+            if exp.entry_vec_va and exp.name:
+                self.plt.setdefault(exp.entry_vec_va, exp.name)
+        self._tandem_code700_tables = tables
+        return True
+
+    def _augment_tandem_code700_func_starts(self, data: bytes, binary) -> None:
+        """Merge .tandem_ginfo exports, .entry.vector targets, and internal .text JAL targets."""
+        tables = getattr(self, "_tandem_code700_tables", None)
+        if tables is None:
+            return
+        starts: Set[int] = set(self.func_starts)
+        for exp in tables.exports:
+            if exp.text_va:
+                starts.add(exp.text_va)
+        for _slot_va, tgt_va in tables.entry_vector_targets:
+            if tgt_va:
+                starts.add(tgt_va)
+
+        # Recover internal (non-exported) .text procedures called via MIPS32-BE JAL
+        try:
+            text_sec = binary.get_section(".text")
+            if text_sec is not None:
+                td = bytes(text_sec.content)
+                tva = int(text_sec.virtual_address)
+                tend = tva + len(td)
+                if len(td) >= 4:
+                    if _NUMPY_OK:
+                        words = np.frombuffer(td[: (len(td) // 4) * 4], dtype=np.dtype(">u4")).astype(np.uint32)
+                        jal_idx = np.where((words >> 26) == np.uint32(3))[0]
+                        if len(jal_idx):
+                            ds_addr = _va_to_i64(tva) + jal_idx.astype(np.int64) * 4 + np.int64(4)
+                            tgts = (ds_addr & np.int64(0xF0000000)) | (
+                                (words[jal_idx] & np.uint32(0x03FFFFFF)).astype(np.int64) << 2
+                            )
+                            in_text = tgts[(tgts >= tva) & (tgts < tend)]
+                            for va in np.unique(in_text).tolist():
+                                starts.add(int(va))
+                    else:
+                        for i in range(0, len(td) - 3, 4):
+                            w = struct.unpack_from(">I", td, i)[0]
+                            if (w >> 26) == 3:
+                                tgt = ((tva + i + 4) & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+                                if tva <= tgt < tend:
+                                    starts.add(tgt)
+        except Exception:
+            pass
+        self.func_starts = sorted(starts)
+
     def _extract_strings(self, binary) -> None:
-        for sec_name in (".rodata", ".data.rel.ro"):
+        for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1"):
             try:
                 sec = binary.get_section(sec_name)
             except Exception:
@@ -1651,7 +1738,7 @@ class BinaryContext:
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
                         "ignore",
-                        message=r".*is not a valid TYPE.*",
+                        message=r".*is not a valid (?:TYPE|SHT|SECTION_TYPES|TYPES).*",
                         category=RuntimeWarning,
                     )
                     for seg in binary.segments:
