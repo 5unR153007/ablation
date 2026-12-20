@@ -867,10 +867,33 @@ class WindowAnalyzer:
             for section in self._som.subspaces
         ]
         self._func_starts = {item.start for item in self._som.unwind} | {self._som.entry}
+        export_names = {e.name for e in self._som.exports if e.name}
+        for sym in self._som.symbols:
+            if (
+                sym.name
+                and sym.va
+                and not sym.name.startswith('$')
+                and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG')
+            ):
+                self._func_starts.add(sym.va)
+                self.plt.setdefault(sym.va, sym.name)
+        ext_hits = 0
         for item in self._som.plt:
             symbol = self._som.import_for_plt(item)
-            if item.proc_addr and symbol.type == 3 and symbol.external and symbol.name:
+            if item.proc_addr and symbol is not None and symbol.type == 3 and symbol.external and symbol.name:
                 self.plt[item.proc_addr] = symbol.name
+                ext_hits += 1
+        if ext_hits == 0:
+            for item in self._som.plt:
+                symbol = self._som.import_for_plt(item)
+                if (
+                    item.proc_addr
+                    and symbol is not None
+                    and symbol.name
+                    and symbol.type == 3
+                    and symbol.name not in export_names
+                ):
+                    self.plt[item.proc_addr] = symbol.name
         for section in self._som.subspaces:
             if section.name in ('$LIT$', '$DATA$', '$STATICDATA$', '$SHORTDATA$', '$SHORTSTATICDATA$') and section.initialized_size:
                 _extract_strings_into(self.data[section.file_offset:section.file_offset + section.initialized_size], section.va, self.strings)
@@ -1528,11 +1551,14 @@ class WindowAnalyzer:
             self._text_start = tsec.vaddr
             self._text_end   = tsec.vaddr + tsec.size
 
-        # Export VA → name for annotation
+        # Export VA -> name and AIX glink stub PLT entries for annotation
+        from ablation.core.xcoff_parser import resolve_glink_plt
+        for glink_va, imp_name in resolve_glink_plt(xb).items():
+            self.plt[glink_va] = imp_name
         for sym in xb.exports:
             va = sym.code_va if sym.code_va else sym.va
             if sym.name:
-                self.plt[va] = sym.name
+                self.plt.setdefault(va, sym.name)
 
         # Strings from .data, .rodata/.rdata, and embedded XCOFF .text string pools
         from ablation.analyzers.binary_context import (

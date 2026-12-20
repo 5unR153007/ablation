@@ -719,6 +719,123 @@ def classify_toc_slots(binary: XcoffBinary) -> Dict[int, XcoffTocSlot]:
     return result
 
 
+def resolve_glink_plt(binary: XcoffBinary) -> Dict[int, str]:
+    """Resolve AIX XCOFF32/XCOFF64 glink stub VAs in ``.text`` to imported symbol names.
+
+    Uses the ``.loader`` ``LDSYM`` and ``LDREL`` tables (IBM AIX ``<ldsym.h>`` 3-based
+    ``l_symndx`` indexing: 0=.text, 1=.data, 2=.bss, >=3 maps to ``LDSYM[l_symndx - 3]``)
+    across the full signed 16-bit PowerPC TOC displacement range ``[-32768, 32767]``,
+    then matches PowerPC glink stubs in ``.text`` (``lwz r12, disp(r2)`` for XCOFF32 or
+    ``ld r12, disp(r2)`` for XCOFF64 followed by ``stw/std r2`` or ``lwz/ld r0, 0(r12)``).
+    """
+    if not binary.loader_data or not binary.toc_va or binary.text is None or not binary.text.data:
+        return {}
+
+    ldr = binary.loader_data
+    is64 = binary.arch == 'ppc64'
+    ldsym_names: List[str] = []
+    slot_va_to_name: Dict[int, str] = {}
+
+    if not is64:
+        if len(ldr) < 32:
+            return {}
+        (_l_ver, l_nsyms, l_nreloc, _l_istlen,
+         _l_nimpid, _l_impoff, l_stlen, l_stoff) = struct.unpack_from(_LDHDR32_FMT, ldr, 0)
+        stab = ldr[l_stoff:l_stoff + l_stlen] if l_stoff + l_stlen <= len(ldr) else b''
+        sym_base = 32
+        for i in range(l_nsyms):
+            off = sym_base + i * _LDSYM32_SZ
+            if off + _LDSYM32_SZ > len(ldr):
+                break
+            name8 = ldr[off:off + 8]
+            l_zeroes, l_noff = struct.unpack_from('>II', name8, 0)
+            if l_zeroes != 0:
+                sname = name8.rstrip(b'\x00').decode('ascii', errors='replace')
+            elif l_noff < len(stab):
+                np = stab.find(b'\x00', l_noff)
+                sname = stab[l_noff:np if np >= 0 else None].decode('utf-8', errors='replace')
+            else:
+                sname = ''
+            ldsym_names.append(sname)
+
+        rel_base = sym_base + l_nsyms * _LDSYM32_SZ
+        for r in range(l_nreloc):
+            off = rel_base + r * _LDREL32_SZ
+            if off + _LDREL32_SZ > len(ldr):
+                break
+            l_vaddr, l_symndx, _l_rtype, _l_rsecnm = struct.unpack_from(_LDREL32_FMT, ldr, off)
+            idx = l_symndx - 3
+            if 0 <= idx < len(ldsym_names) and ldsym_names[idx]:
+                slot_va_to_name[l_vaddr] = ldsym_names[idx]
+    else:
+        if len(ldr) < _LDHDR64_SZ:
+            return {}
+        (_l_ver, l_nsyms, l_nreloc, _l_istlen,
+         _l_nimpid, l_stlen, _l_impoff, l_stoff,
+         l_symoff, l_rldoff) = struct.unpack_from(_LDHDR64_FMT, ldr, 0)
+        stab = ldr[l_stoff:l_stoff + l_stlen] if l_stoff + l_stlen <= len(ldr) else ldr[l_stoff:]
+        for i in range(l_nsyms):
+            off = l_symoff + i * _LDSYM64_SZ
+            if off + _LDSYM64_SZ > len(ldr):
+                break
+            _l_val, l_noff, _sc, _smt, _smc, _ifile, _parm = struct.unpack_from(_LDSYM64_FMT, ldr, off)
+            if l_noff < len(stab):
+                np = stab.find(b'\x00', l_noff)
+                sname = stab[l_noff:np if np >= 0 else None].decode('utf-8', errors='replace')
+            else:
+                sname = ''
+            ldsym_names.append(sname)
+
+        # LDREL64 is 16 bytes: Q l_vaddr, H l_rtype, H l_rsecnm, i l_symndx
+        for r in range(l_nreloc):
+            off = l_rldoff + r * 16
+            if off + 16 > len(ldr):
+                break
+            l_vaddr, _l_rtype, _l_rsecnm, l_symndx = struct.unpack_from('>QHHi', ldr, off)
+            idx = l_symndx - 3
+            if 0 <= idx < len(ldsym_names) and ldsym_names[idx]:
+                slot_va_to_name[l_vaddr] = ldsym_names[idx]
+
+    if not slot_va_to_name:
+        return {}
+
+    td = binary.text.data
+    tv = binary.text.vaddr
+    toc_va = binary.toc_va
+    glink_plt: Dict[int, str] = {}
+    n_bytes = len(td)
+
+    for pos in range(0, n_bytes - 12, 4):
+        w0, w1 = struct.unpack_from('>2I', td, pos)
+        if not is64:
+            # XCOFF32 glink: lwz r12, disp(r2) [0x8182xxxx] followed by
+            # stw r2, 20(r1) [0x90410014] or lwz r0, 0(r12) [0x800c0000]
+            if (w0 & 0xFFFF0000) != 0x81820000:
+                continue
+            if w1 not in (0x90410014, 0x800C0000):
+                continue
+            disp = w0 & 0xFFFF
+            if disp & 0x8000:
+                disp -= 0x10000
+        else:
+            # XCOFF64 glink: ld r12, disp(r2) [0xe982xxxx, disp aligned to 4] followed by
+            # std r2, 40(r1) [0xf8410028] or ld r0, 0(r12) [0xe80c0000]
+            if (w0 & 0xFFFF0003) != 0xE9820000:
+                continue
+            if w1 not in (0xF8410028, 0xE80C0000):
+                continue
+            disp = w0 & 0xFFFC
+            if disp & 0x8000:
+                disp -= 0x10000
+
+        slot_va = toc_va + disp
+        sym_name = slot_va_to_name.get(slot_va)
+        if sym_name:
+            glink_plt[tv + pos] = sym_name
+
+    return glink_plt
+
+
 def parse(path: str | Path, data: Optional[bytes] = None) -> XcoffBinary:
     """Parse an XCOFF32 or XCOFF64 binary.
 
@@ -806,7 +923,7 @@ def parse(path: str | Path, data: Optional[bytes] = None) -> XcoffBinary:
         sections.append(sec)
         sec_map[name] = sec
 
-        if scn_flags & STYP_LOADER:
+        if (scn_flags & STYP_LOADER) and scn_flags != 0xFFFFFFFF and sec_data:
             loader_data = sec_data
 
     binary = XcoffBinary(

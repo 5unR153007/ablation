@@ -60,13 +60,21 @@ _BRANCH_PREFIXES = (
     "ble", "bgt", "bt", "bf", "bra", "bc", "bcr", "brc",
     # PA-RISC compare/add/move-and-branch conditional instructions
     "cmpb", "cmpib", "comb", "comib", "addb", "addib", "movb", "movib",
+    # DEC VAX conditional, loop, bit-test, and case branches
+    "brb", "brw", "beql", "bneq", "blss", "bgeq", "bleq", "bgtr",
+    "blbc", "blbs", "aob", "sob", "acbl", "casel", "casew", "caseb",
+    "bbc", "bbs",
 )
 _CALL_MNEMONICS = frozenset({
     "call", "callq", "bl", "blx", "blr", "jal", "jalr", "bal",
     "bsr", "jsr", "bas", "basr", "bras", "brasl", "ble",
+    # DEC VAX procedure and subroutine calls
+    "calls", "callg", "jsb", "bsbb", "bsbw",
 })
 _RET_MNEMONICS = frozenset({
     "ret", "retq", "retn", "bx", "blr", "jr", "rts", "retl", "restore",
+    # DEC VAX subroutine/exception returns
+    "rsb", "rei",
 })
 _M88K_RET_REG_RE = re.compile(r"\br1\b")
 _ANONYMOUS_SYM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|sub_[0-9a-fA-F]+|ord_\d+|_[a-z0-9]+_entry)$")
@@ -98,7 +106,7 @@ def _classify_cfg_insn(mnem: str, ops: str) -> Tuple[bool, bool, bool, bool]:
     is_parisc_ret = base in ("bv", "be") and ("(rp)" in clean_ops or ",rp)" in clean_ops)
     is_m88k_ret = base == "jmp" and _M88K_RET_REG_RE.search(clean_ops) is not None
     is_ret = (not is_call) and (base in _RET_MNEMONICS or is_parisc_ret or is_m88k_ret)
-    is_uncond = (not is_call) and (not is_ret) and (base in ("jmp", "b", "ba", "bra", "j", "br"))
+    is_uncond = (not is_call) and (not is_ret) and (base in ("jmp", "b", "ba", "bra", "j", "br", "brb", "brw"))
     is_branch = (not is_call) and (not is_ret) and any(
         base == p or base.startswith(p) for p in _BRANCH_PREFIXES
     )
@@ -311,6 +319,8 @@ class ZoeReConfig:
     permutation_guard: bool = True
     auto_select_peer: bool = False
     peer_role: str = "re_peer_consensus"
+    peer_max_active_b: Optional[float] = None
+    peer_max_total_b: Optional[float] = None
     ollama_keep_alive: str = "2m"
 
 
@@ -945,6 +955,8 @@ def triage_function(
                             cfg.peer_role,
                             installed_ol,
                             exclude_vendor="Alibaba",
+                            max_active_b=cfg.peer_max_active_b,
+                            max_total_b=cfg.peer_max_total_b,
                             default_tag=cfg.ollama_model,
                         )
                 except Exception:

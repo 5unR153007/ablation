@@ -503,6 +503,7 @@ def select_model_for_role(
     preferred_vendor: Optional[str] = None,
     exclude_vendor: Optional[str] = None,
     max_active_b: Optional[float] = None,
+    max_total_b: Optional[float] = None,
     default_tag: str = "gemma4:e4b",
 ) -> str:
     """Deterministically select the highest-priority installed Ollama model for a given role."""
@@ -522,6 +523,8 @@ def select_model_for_role(
         if exclude_vendor and spec.vendor.lower() == exclude_vendor.lower():
             continue
         if max_active_b is not None and spec.params_active_b > max_active_b:
+            continue
+        if max_total_b is not None and spec.params_total_b > max_total_b:
             continue
         live_tag = _match_installed_tag(spec.tag, installed_norm)
         if live_tag is None:

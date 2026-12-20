@@ -313,6 +313,7 @@ class BinaryContext:
         self._callees_idx: Dict[int, List[Tuple[int, str]]] = {}
         self._str_xref_idx: Dict[int, List[int]] = {}
         self._func_str_idx: Dict[int, List[int]] = {}
+        self._stub_aliases: Dict[int, int] = {}
 
     # ── public factory ────────────────────────────────────────────────────────
 
@@ -443,8 +444,19 @@ class BinaryContext:
         discovered name if one has been registered), while preserving
         format-resolved call edge labels (such as Tru64 Alpha ECOFF .got
         symbols) when self.name(target_va) falls back to a raw hex address.
+        Follows 1-hop format stub aliases (such as 24-byte HP-UX SOM export
+        stubs targeting an $UNWIND$ body VA) transparently.
         """
         raw = self._callees_idx.get(func_va, [])
+        stub_aliases = getattr(self, "_stub_aliases", None)
+        if stub_aliases and func_va in stub_aliases:
+            body_va = stub_aliases[func_va]
+            if body_va != func_va and (
+                not raw or (len(raw) == 1 and raw[0][0] == body_va)
+            ):
+                body_raw = self._callees_idx.get(body_va, [])
+                if body_raw:
+                    raw = body_raw
         out: List[Tuple[int, str]] = []
         for tva, edge_lbl in raw:
             resolved = self.name(tva)
@@ -3238,13 +3250,16 @@ class BinaryContext:
     def _build_xcoff(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
         """Build BinaryContext from an XCOFF32 or XCOFF64 binary (IBM AIX PowerPC).
 
-        Uses xcoff_parser to extract sections and loader-section symbols, then
-        runs a BL scan on .text to discover function starts and call edges.
-        XCOFF imports have no resolved VA (link-time patching), so ctx.plt is
-        intentionally left empty; import names appear only in ctx.summary().
+        Uses xcoff_parser to extract sections, loader-section symbols, and
+        glink-stub PLT entries (mapped via .loader LDREL -> TOC slots -> .text
+        glink stubs), then runs a BL scan on .text to discover function starts
+        and labeled call edges.
         """
         import bisect
-        from ablation.core.xcoff_parser import parse as xcoff_parse
+        from ablation.core.xcoff_parser import (
+            parse as xcoff_parse,
+            resolve_glink_plt,
+        )
 
         ctx = cls()
         ctx.path = path
@@ -3260,7 +3275,7 @@ class BinaryContext:
         # Exports: code_va (descriptor-resolved) preferred; fall back to descriptor VA.
         # Kernel extension exports that are zero-filled (patched by kload at runtime)
         # end up with code_va=0 and va>0; we use the descriptor VA as the best proxy.
-        # Symbol-table exports (.o files) use va=code_va=0 for the first function — accept
+        # Symbol-table exports (.o files) use va=code_va=0 for the first function - accept
         # va=0 for non-imports (imports have lib set; exports have lib='').
         for sym in xb.exports:
             if not sym.name:
@@ -3269,6 +3284,10 @@ class BinaryContext:
             # Accept VA=0 only for non-imports (symbol-table exports in .o files)
             if va or not sym.lib:
                 ctx.exports[sym.name] = va
+
+        # Resolve AIX glink stubs in .text via .loader LDREL -> TOC -> import symbol
+        for glink_va, imp_name in resolve_glink_plt(xb).items():
+            ctx.plt[glink_va] = imp_name
 
         # Strings from .data, .rodata/.rdata, and embedded XCOFF .text pools
         # (IBM AIX/XLC places constant string literals and PowerPC traceback names in .text).
@@ -3281,8 +3300,8 @@ class BinaryContext:
             elif sname == ".text":
                 _extract_embedded_text_strings_into(sec.data, sec.vaddr, ctx.strings, min_len=6)
 
-        # func_starts: export VAs + BL-target scan on .text
-        starts: Set[int] = set(ctx.exports.values())
+        # func_starts: export VAs + glink stubs + BL-target scan on .text
+        starts: Set[int] = set(ctx.exports.values()) | set(ctx.plt.keys())
         tsec = xb.text
         if tsec is not None and tsec.data:
             text_data = tsec.data
@@ -3321,7 +3340,7 @@ class BinaryContext:
                 if disp26 & 0x2000000:
                     disp26 -= 0x4000000
                 target = pc + disp26
-                label  = va_to_export.get(target, "")
+                label  = va_to_export.get(target, "") or ctx.plt.get(target, "")
                 owner  = pc
                 if func_arr:
                     idx = bisect.bisect_right(func_arr, pc) - 1
@@ -3352,14 +3371,44 @@ class BinaryContext:
         for item in image.exports:
             if item.name and item.type == 3:
                 ctx.exports.setdefault(item.name, item.value)
+        export_names: Set[str] = {e.name for e in image.exports if e.name}
+        # Propagate SOM symbol-table code entries (CODE/ENTRY/PRI_PROG/SEC_PROG)
+        # so PA-RISC 1.0/1.1 executables retain their full named procedure table.
+        sym_code_starts: Set[int] = set()
+        for sym in image.symbols:
+            if (
+                sym.name
+                and sym.va
+                and not sym.name.startswith('$')
+                and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG')
+            ):
+                ctx.exports.setdefault(sym.name, sym.va)
+                sym_code_starts.add(sym.va)
+        # Primary PLT pass: standard HP-UX SOM external shlib imports (reserved2 != 0xFFFF).
         for item in image.plt:
             symbol = image.import_for_plt(item)
-            if item.proc_addr and symbol.type == 3 and symbol.external and symbol.name:
+            if item.proc_addr and symbol is not None and symbol.type == 3 and symbol.external and symbol.name:
                 ctx.plt[item.proc_addr] = symbol.name
+        # Fallback for unpinned-shlib HP-UX PA-RISC 1.1 executables (e.g. ld -B / archive_shared)
+        # where all external shlib imports carry reserved2 == 0xFFFF (external == False):
+        # type==3 entries not present in the binary's own export list are genuine external imports.
+        unpinned_mode = not ctx.plt
+        for item in image.plt:
+            symbol = image.import_for_plt(item)
+            if not (item.proc_addr and symbol is not None and symbol.name):
+                continue
+            if item.proc_addr in ctx.plt:
+                continue
+            if unpinned_mode and symbol.type == 3 and symbol.name not in export_names:
+                ctx.plt[item.proc_addr] = symbol.name
+            elif symbol.type in (0, 3, 10, 12, 13):
+                # Internal function PLABEL (address-taken internal/exported procedure)
+                ctx.exports.setdefault(symbol.name, item.proc_addr)
         for section in image.subspaces:
             if section.name in ('$LIT$', '$DATA$', '$STATICDATA$', '$SHORTDATA$', '$SHORTSTATICDATA$') and section.initialized_size:
                 _extract_strings_into(data[section.file_offset:section.file_offset + section.initialized_size], section.va, ctx.strings)
-        ctx.func_starts = sorted({item.start for item in image.unwind} | {image.entry})
+        unwind_starts = {item.start for item in image.unwind}
+        ctx.func_starts = sorted(unwind_starts | {image.entry} | sym_code_starts)
         edges: List[Tuple[int, int, str]] = []
         for section in image.subspaces:
             if section.name != '$CODE$' or not section.initialized_size:
@@ -3368,8 +3417,16 @@ class BinaryContext:
                 target = call['target_va']
                 if target is None:
                     continue
-                owner = call['owner_start'] if call['owner_start'] is not None else section.va
-                label = call['name'] or f'sub_{target:08x}'
+                owner = call['owner_start']
+                if owner is None:
+                    call_va = call.get('call_va')
+                    if call_va is not None and call.get('is_true_call') and target in unwind_starts:
+                        # 24-byte HP-UX SOM export stub (b,l <body_va>,rp) outside $UNWIND$
+                        ctx._stub_aliases[call_va] = target
+                        owner = call_va
+                    else:
+                        owner = section.va
+                label = call['name'] or ctx.plt.get(target, '') or f'sub_{target:08x}'
                 edges.append((owner, target, label))
         ctx.call_edges = edges
         ctx._build_indices()
@@ -3487,6 +3544,54 @@ class BinaryContext:
 
         ctx.call_edges = edges
         ctx._build_indices()
+
+        # Build DEC Alpha PE32/PE32+ string cross-references via ldah + lda
+        # register tracking over executable sections.
+        if ctx.strings:
+            addr_mask = 0xFFFFFFFFFFFFFFFF if image.is_pe32plus else 0xFFFFFFFF
+            str_set = set(ctx.strings.keys())
+            str_xref: Dict[int, List[int]] = {}
+            func_str: Dict[int, List[int]] = {}
+            _NON_CLOBBER = frozenset({
+                "stq", "stl", "stw", "stb", "stq_u",
+                "beq", "bne", "blt", "ble", "bgt", "bge", "blbc", "blbs",
+                "fbeq", "fbne", "fblt", "fble", "fbgt", "fbge",
+            })
+            for sec in image.executable_sections():
+                regs: Dict[int, int] = {}
+                sec_end = sec.vaddr + min(sec.virtual_size or sec.raw_size, sec.raw_size)
+                for ins in image.instructions(sec.vaddr, sec_end):
+                    mnem = ins.mnemonic
+                    if mnem == "ldah":
+                        base = 0 if ins.rb == 31 else regs.get(ins.rb)
+                        if base is not None and ins.ra is not None and ins.imm is not None:
+                            regs[ins.ra] = (base + (ins.imm << 16)) & addr_mask
+                    elif mnem == "lda":
+                        base = 0 if ins.rb == 31 else regs.get(ins.rb)
+                        if base is not None and ins.ra is not None and ins.imm is not None:
+                            val = (base + ins.imm) & addr_mask
+                            regs[ins.ra] = val
+                            if val in str_set:
+                                str_xref.setdefault(val, []).append(ins.va)
+                                fva = ctx.func_containing(ins.va)
+                                if fva is not None:
+                                    flist = func_str.setdefault(fva, [])
+                                    if val not in flist:
+                                        flist.append(val)
+                    elif mnem in ("bis", "mov") and ins.rc is not None:
+                        if ins.rb == 31 and ins.ra in regs:
+                            regs[ins.rc] = regs[ins.ra]
+                        elif ins.ra == 31 and ins.rb in regs:
+                            regs[ins.rc] = regs[ins.rb]
+                        else:
+                            regs.pop(ins.rc, None)
+                    elif ins.ra is not None and mnem not in _NON_CLOBBER:
+                        regs.pop(ins.ra, None)
+                    if mnem in ("ret", "jsr", "bsr"):
+                        regs.clear()
+            ctx._str_xref_idx = str_xref
+            ctx._func_str_idx = func_str
+
         return ctx
 
     # ── OpenVMS Alpha EIHD & VAX IHD support ──────────────────────────────────

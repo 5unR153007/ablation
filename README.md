@@ -30,15 +30,15 @@
 
 | ISA | Variants |
 |---|---|
-| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · [ECOFF & NT PE32](docs/reference-modules/alpha-ecoff.md) · [OpenVMS EIHD](docs/reference-modules/openvms.md) · ELF |
+| [**Alpha AXP**](docs/reference-modules/taint-tracker-alpha.md) | Alpha 21064 · 21164 · 21264 · [ECOFF & NT PE32](docs/reference-modules/alpha-ecoff.md) (`ldah`+`lda` string xrefs) · [OpenVMS EIHD](docs/reference-modules/openvms.md) · ELF |
 | [**ARC**](docs/reference-modules/binary-lifter.md) | ARC EM · ARC HS |
 | [**ARM**](docs/reference-modules/binary-lifter.md) | ARM-32 · ARM-64 · Thumb |
-| [**DEC VAX**](docs/reference-modules/openvms.md) | VAX CISC · OpenVMS VAX IHD · VMS BACKUP · PCSI |
+| [**DEC VAX**](docs/reference-modules/openvms.md) | VAX CISC · OpenVMS VAX IHD (`$FIXUP$` `0x0C` & shareable code promotion) · VAX CFG mnemonics · VMS BACKUP · PCSI |
 | [**Intel MCS**](docs/reference-modules/isa-8051.md) | 8051 / MCS-51 · CC254x |
 | [**LoongArch**](docs/reference-modules/loongarch.md) | LoongArch64 · [KASAN/KCOV V2](docs/reference-modules/loongarch64-v2.md) |
 | [**MIPS**](docs/reference-modules/mips.md) | MIPS-32 (ELF & WinCE PE `0x0166`) · SGI IRIX MIPS-IV N32 (`EF_MIPS_ABI2` / `CS_MODE_MIPS64`) · [nanoMIPS](docs/reference-modules/nanomips.md) · MIPS-64 |
-| [**PowerPC**](docs/reference-modules/ppc32-taint-tracker.md) | PPC-32 · PPC-64 · [VLE](docs/reference-modules/ecu-vle-decoder.md) · [PPC476 Book E](docs/reference-modules/ppc476-lifter.md) · [XCOFF32 / AIX](docs/reference-modules/xcoff32-decompiler.md) |
-| [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM · `$DEBUG$` (`PXDB`/`DNTT`/`SLT`/`VT`) · DLT/PLT · Unwind · `b,l`/`cmpb` CFG traversal |
+| [**PowerPC**](docs/reference-modules/ppc32-taint-tracker.md) | PPC-32 · PPC-64 · [VLE](docs/reference-modules/ecu-vle-decoder.md) · [PPC476 Book E](docs/reference-modules/ppc476-lifter.md) · [XCOFF32 / AIX](docs/reference-modules/xcoff32-decompiler.md) (`.loader` glink PLT & AIX 3.x guard) |
+| [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM (unpinned shlib imports, 24B stub aliases, `$DEBUG$` `PXDB`/`DNTT`/`SLT`/`VT`) · DLT/PLT · Unwind · `b,l`/`cmpb` CFG traversal |
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Compiled REXX 4.0 · Pseudo-C |
 | [**SPARC**](docs/reference-modules/session102-zoe-re-sunos4-wince-storage-prc-rexx.md) | SPARC v7/v8/v9 · ELF · SunOS 4 static & dynamic ZMAGIC `a.out` (`0x01030107`/`0x8103010b`) |
@@ -108,7 +108,7 @@
 | [**Hypothesis Tracking**](docs/reference-modules/hypothesis-engine-2.md) | [1](ablation/analyzers/hypothesis_engine.py) | Ranks and preserves vulnerability hypotheses |
 | [**Pattern Mining**](docs/reference-modules/corpus-mining-cve-patterns.md) | [1](sweeps/corpus_miner.py)&nbsp;[2](modules/cve_byte_patterns.py) | Mines CWE patterns and scans binaries |
 | [**Semantic Search**](docs/reference-modules/semantic-code-search.md) | [1](ablation/analyzers/semantic_search.py) | Ranks functions via binary-scoped `SemanticSearcher.from_context(ctx)` (`ablation sweep`; `--all-db` for full corpus) |
-| [**Zoe + Ablation RE Pipeline**](docs/reference-modules/session106-tool-gap-closures.md) | [1](ablation/zoe_stem/re_pipeline.py)&nbsp;[2](ablation/zoe_stem/model_constellation.py)&nbsp;[3](ablation/zoe_stem/whitebox_control.py) | Unified multi-ISA comprehension (`ablation zoe-re --auto-peer`): 7/7 deterministic inverse-spine (Books #1-#6 incl. Nielson 1999 `rPostorder` & 3-Queue SCC), Alpha ECOFF `.got` symbol resolution (`+49,397` names), XCOFF32 `.text`/`.data` string extraction (`1 -> 3,362`), `x86_16` ROM trampoline & inline `cs:` jump-table CFGs, PA-RISC `b,l`/`cmpb` & `m88k` CFG extraction, SOM `$DEBUG$` & OS/2 NE/LX enrichment, sparse-evidence & label-permutation guards, 27-model / 10-vendor local constellation, Eq. 16/17 White-Box Control Gate, Theorem 15 consensus, and SHA-384 Merkle receipts |
+| [**Zoe + Ablation RE Pipeline**](docs/reference-modules/session108-tool-gap-closures.md) | [1](ablation/zoe_stem/re_pipeline.py)&nbsp;[2](ablation/zoe_stem/model_constellation.py)&nbsp;[3](ablation/zoe_stem/whitebox_control.py) | Unified multi-ISA comprehension (`ablation zoe-re --auto-peer --peer-max-total-b`): 7/7 deterministic inverse-spine (Books #1-#6 incl. Nielson 1999 `rPostorder` & 3-Queue SCC), HP-UX SOM unpinned PLT & 24B stub aliases (`116 -> 603` PLT, `547 -> 4,201` exports), AIX XCOFF32 glink PLT (`0 -> 371`, `32,192` named edges) & `.text`/`.data` strings, OpenVMS VAX `$FIXUP$` `0x0C` & shareable promotion (`0 -> 5,172` edges) + VAX CFG mnemonics, Alpha ECOFF `.got` (`+49,397` names) & Alpha NT PE32 `ldah`+`lda` string xrefs (`0 -> 84`), `x86_16` ROM trampoline & `cs:` jump-table CFGs, sparse-evidence & permutation guards, 27-model / 10-vendor CPU-budgeted constellation, Eq. 16/17 White-Box Control Gate, Theorem 15 consensus, and SHA-384 Merkle receipts |
 
 </details>
 

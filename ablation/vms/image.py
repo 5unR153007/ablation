@@ -1257,7 +1257,11 @@ def _parse_vax_ihf(
     if len(raw) < 0x20:
         return []
 
-    gfixoff, _, dotadroff, wfixoff, shlstoff, shrimgcnt = struct.unpack_from("<6I", raw, 0x08)
+    iaf_size_ver, gfixoff_0c, dotadroff, wfixoff, shlstoff, shrimgcnt = struct.unpack_from("<6I", raw, 0x08)
+    # In VAX IAFDEF (<iafdef.h>), offset 0x08 holds (IAF$W_SIZE | IAF$W_VERSION<<16)
+    # and offset 0x0C holds IAF$L_GFIXOFF. When version == 0 both words equal 0x40;
+    # when .address fixups are present 0x08 is 0x00010040 while 0x0C holds 0x40.
+    gfixoff = gfixoff_0c if (0x20 <= gfixoff_0c < len(raw)) else (iaf_size_ver & 0xFFFF)
 
     shl_names: list[str] = []
     if shlstoff and shrimgcnt and shlstoff + shrimgcnt * 64 <= len(raw):
@@ -1429,6 +1433,69 @@ def _parse_vax_ihd(data: bytes, path: str) -> OpenVmsImage:
     ihf_sec = next((s for s in sec_tuple if s.is_fixup and s.has_file_data), None)
     imports = _parse_vax_ihf(data, ihf_sec, tuple(libs))
 
+    # Promote VAX shareable-image code sections (imgtype == 2) that carry ISD_M_WRT
+    # alongside section_type == 3 when transfer vectors in $CODE$ JMP directly into them.
+    vdec_probe = VaxDecoder()
+    tvec_targets: list[tuple[int, int, str]] = []  # (tvec_va, target_va, name)
+    if imgtype == 2:
+        gst_by_va: dict[int, str] = {}
+        for s in gst_syms:
+            if s.code_va is not None and s.name:
+                gst_by_va.setdefault(s.code_va, s.name)
+        promoted_idx: set[int] = set()
+        for csec in sec_tuple:
+            if not (csec.is_code and csec.has_file_data):
+                continue
+            cbuf = data[csec.file_offset : csec.file_offset + csec.file_size]
+            for off in range(0, max(0, len(cbuf) - 7), 8):
+                # Standard VAX shareable transfer vector: 2-byte entry mask + 0x17 0xEF disp32 (JMP L^target)
+                if cbuf[off + 2] == 0x17 and cbuf[off + 3] == 0xEF:
+                    emask_tv = struct.unpack_from("<H", cbuf, off)[0]
+                    if (emask_tv & 0x3003) != 0:
+                        continue
+                    disp32 = struct.unpack_from("<i", cbuf, off + 4)[0]
+                    tvec_va = csec.vaddr + off
+                    target_va = (tvec_va + 8 + disp32) & 0xFFFFFFFF
+                    for idx_s, cand_s in enumerate(sections):
+                        if (
+                            cand_s.has_file_data
+                            and not cand_s.is_fixup
+                            and not cand_s.is_shareable_ref
+                            and cand_s.section_type == 3
+                            and cand_s.vaddr <= target_va < cand_s.vaddr + cand_s.file_size
+                        ):
+                            promoted_idx.add(idx_s)
+                            tvec_targets.append((tvec_va, target_va, gst_by_va.get(tvec_va, "")))
+                            break
+        if promoted_idx:
+            new_secs: list[VmsSection] = []
+            for idx_s, s in enumerate(sections):
+                if idx_s in promoted_idx and not s.is_code:
+                    new_secs.append(
+                        VmsSection(
+                            index=s.index,
+                            name=f"$CODE_SHR_{s.index}$",
+                            vaddr=s.vaddr,
+                            size=s.size,
+                            file_offset=s.file_offset,
+                            file_size=s.file_size,
+                            vbn=s.vbn,
+                            flags=s.flags,
+                            section_type=s.section_type,
+                            is_code=True,
+                            is_writable=s.is_writable,
+                            is_demand_zero=s.is_demand_zero,
+                            is_fixup=s.is_fixup,
+                            is_vector=s.is_vector,
+                            is_shareable_ref=s.is_shareable_ref,
+                            shareable_name=s.shareable_name,
+                        )
+                    )
+                else:
+                    new_secs.append(s)
+            sections = new_secs
+            sec_tuple = tuple(sections)
+
     def read_mask_at(va: int) -> Optional[int]:
         for s in sec_tuple:
             if s.is_code and s.has_file_data and s.vaddr <= va <= s.vaddr + s.file_size - 2:
@@ -1447,13 +1514,19 @@ def _parse_vax_ihd(data: bytes, path: str) -> OpenVmsImage:
             emask = sym.entry_mask if sym.entry_mask is not None else read_mask_at(sym.code_va)
             if emask is not None:
                 proc_map[sym.code_va] = (sym.name, emask, sym.size, "gst")
+    for _tvec_va, target_va, tv_name in tvec_targets:
+        if target_va not in proc_map:
+            # Transfer-vector target body starts immediately at the first instruction
+            # (the 2-byte VAX entry mask lives at _tvec_va, not at target_va).
+            body_name = f"{tv_name}__body" if tv_name else f"sub_{target_va:08x}"
+            proc_map[target_va] = (body_name, None, 0, "transfer_vector_target")
     if entry_code_va is not None and entry_code_va not in proc_map:
         emask = read_mask_at(entry_code_va)
         if emask is not None:
             proc_map[entry_code_va] = ("_start", emask, 0, "entry")
 
     # Iteratively discover direct CALLS/CALLG targets and sequential post-return VAX procedures
-    vdec = VaxDecoder()
+    vdec = vdec_probe
 
     def looks_like_vax_proc(csec: VmsSection, cbuf: bytes, cand_off: int) -> Optional[int]:
         if cand_off < 0 or cand_off + 3 > len(cbuf):
@@ -1474,7 +1547,7 @@ def _parse_vax_ihd(data: bytes, path: str) -> OpenVmsImage:
             p_off += ins.size + ins.inline_table_bytes
         return m
 
-    work_queue = [va for va, (_, m, _, _) in proc_map.items() if m is not None]
+    work_queue = [va for va, (_, m, _, src) in proc_map.items() if m is not None or src == "transfer_vector_target"]
     visited_seeds: set[int] = set()
     while work_queue:
         seed_va = work_queue.pop()
@@ -1488,8 +1561,10 @@ def _parse_vax_ihd(data: bytes, path: str) -> OpenVmsImage:
         if csec is None:
             continue
         cbuf = data[csec.file_offset : csec.file_offset + csec.file_size]
-        pos_off = (seed_va - csec.vaddr) + 2  # skip 2-byte entry mask
-        max_reach_va = seed_va + 2
+        seed_has_mask = proc_map[seed_va][1] is not None
+        skip_bytes = 2 if seed_has_mask else 0
+        pos_off = (seed_va - csec.vaddr) + skip_bytes
+        max_reach_va = seed_va + skip_bytes
         steps = 0
         while pos_off < len(cbuf) and steps < 16384:
             cur_va = csec.vaddr + pos_off
