@@ -28,6 +28,11 @@
       "reason": "Defensive annotation string documenting shellcode classification boundaries (offensive generators excluded)."
     },
     {
+      "path": "ablation/ibm_zos/smpe.py",
+      "category": "malware",
+      "reason": "16-byte EBCDIC GIMDTS_MAGIC header signature constant ('$$\\x00GIMDTS  FORMA') for read-only IBM z/OS SMP/E archive format detection (no shellcode)."
+    },
+    {
       "path": "modules/api_re.py",
       "category": "credentials",
       "reason": "Synthetic unsigned alg=none JWT unit-test fixture string."

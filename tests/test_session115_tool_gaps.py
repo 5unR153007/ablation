@@ -100,8 +100,9 @@ def _build_synthetic_gimdts(records: list[bytes], *, recfm: str = "V") -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def test_version_is_3_3_0():
-    assert __version__ == "3.3.0"
+def test_version_is_at_least_3_3_0():
+    parts = tuple(int(x) for x in __version__.split(".")[:3])
+    assert parts >= (3, 3, 0)
 
 
 def test_terse_header_validation_and_fail_closed():

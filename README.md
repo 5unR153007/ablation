@@ -42,8 +42,8 @@
 | [**PA-RISC**](docs/reference-modules/hpux-som.md) | PA-RISC 1.0 · 1.1 · HP-UX SOM (dynamic & static `$SHLIB_INFO$` executables, unpinned shlib imports, 24B stub aliases, `$DEBUG$` `PXDB`/`DNTT`/`SLT`/`VT`) · DLT/PLT · Unwind · `b,l`/`cmpb` CFG traversal |
 | [**RISC-V**](docs/reference-modules/risc-v.md) | RV32 · RV64 · [HiSilicon ext](docs/reference-modules/hisi-rv32-ext.md) |
 | [**S/390**](docs/reference-modules/s390.md) | Big-endian S/390 · z/Arch subset · LE/C++ PPA · XPLINK · BFP · Compiled REXX 4.0 · `AMATERSE`/`TRSMAIN` `.TRS` (`PACK`/`SPACK`/`NATIVE`) · SMP/E `GIMDTS` F80 payloads · Pseudo-C |
-| [**SPARC**](docs/reference-modules/session102-zoe-re-sunos4-wince-storage-prc-rexx.md) | SPARC v7/v8/v9 · ELF (incl. `.rodata1`/`.data1`/`.data` full string parity) · SunOS 4 static & dynamic ZMAGIC `a.out` (`0x01030107`/`0x8103010b`) |
-| [**x86**](docs/reference-modules/x86.md) | x86-16 (FlexOS .286) · x86-32 (ELF `ET_EXEC`/`ET_DYN` PIC `ff a3` PLT & `ET_REL` `.rel.text` kernel-module call graphs, PE32, SVR3 COFF 0x0154) · x86-64 |
+| [**SPARC**](docs/reference-modules/session102-zoe-re-sunos4-wince-storage-prc-rexx.md) | SPARC v7/v8/v9 · ELF (incl. `.rodata1`/`.data1`/`.data` full string parity & `ET_REL` `.rela.text` `R_SPARC_WPLT30`/`WDISP30` call graphs) · SunOS 4 static & dynamic ZMAGIC `a.out` (`0x01030107`/`0x8103010b`) |
+| [**x86**](docs/reference-modules/x86.md) | x86-16 (FlexOS `.286`, Win16/OS/2 `NE` relocation PLTs & far-call graphs) · x86-32 (ELF `ET_EXEC`/`ET_DYN` PIC `ff a3` PLT & `ET_REL` `.rel.text` kernel-module call graphs, PE32 incl. MSVC `-Oy` FPO call-target discovery & `FF 15`/`FF 25` IAT calls, OS/2 `LX` fixup call graphs & `BC==WA` PLT, SVR3 COFF `0x0154`) · x86-64 |
 | [**Xilinx**](docs/reference-modules/microblaze-decoder.md) | MicroBlaze · [Versal PDI/CDO](docs/reference-modules/versal-pdi.md) · [ZynqMP BOOT.BIN](docs/reference-modules/zynqmp-boot-image.md) · [Bitstreams](docs/reference-modules/xilinx-bitfile.md) · [AXI / DTBO UIO](docs/reference-modules/xilinx-axi-bd.md) |
 
 **Automotive ECUs**

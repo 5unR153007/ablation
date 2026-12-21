@@ -4468,7 +4468,7 @@ class BinaryContext:
                 pass
 
     def _build_call_graph_sparc(self, data: bytes, binary) -> None:
-        """SPARC/SPARC64 direct CALL scan (op == 1, disp30 << 2, big-endian)."""
+        """SPARC/SPARC64 direct CALL scan (op == 1, disp30 << 2, big-endian) + ET_REL .rela.text."""
         import bisect
 
         text_sec = binary.get_section(".text")
@@ -4479,33 +4479,96 @@ class BinaryContext:
         n_words = len(sec_data) // 4
         if n_words == 0:
             return
+
+        # S116-GAP-1: Unlinked SPARC/SPARC64 ELF ET_REL objects use placeholder `call 0`
+        # words relocated by .rela.text R_SPARC_WPLT30 (18) / R_SPARC_WDISP30 (7).
+        try:
+            ft_str = str(getattr(binary.header, "file_type", ""))
+        except Exception:
+            ft_str = ""
+        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+
         starts: Set[int] = set(self.func_starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        reloc_sites: Set[int] = set()
+
+        if is_et_rel:
+            ext_base = 0xFFFFFFFE00000000 if self.arch == "sparc64" else 0xFE000000
+            ext_va_by_name: Dict[str, int] = {}
+            try:
+                rels = list(binary.relocations)
+            except Exception:
+                rels = []
+            for rel in rels:
+                rsec = getattr(rel, "section", None)
+                if rsec is None or getattr(rsec, "name", "") != ".text":
+                    continue
+                rtype = str(getattr(rel, "type", ""))
+                if "WPLT30" not in rtype and "WDISP30" not in rtype:
+                    continue
+                rel_off = int(rel.address) - sec_va
+                if rel_off < 0 or rel_off + 4 > len(sec_data) or (rel_off & 3) != 0:
+                    continue
+                word = struct.unpack_from(">I", sec_data, rel_off)[0]
+                if (word >> 30) != 1:
+                    continue
+                sym = getattr(rel, "symbol", None)
+                if sym is None:
+                    continue
+                sym_name = getattr(sym, "name", "") or ""
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    starts.add(target_va)
+                    label = sym_name or va_to_export.get(target_va, "")
+                elif sym_name:
+                    target_va = ext_va_by_name.get(sym_name)
+                    if target_va is None:
+                        target_va = ext_base + len(ext_va_by_name) * 4
+                        ext_va_by_name[sym_name] = target_va
+                        self.plt[target_va] = sym_name
+                    label = sym_name
+                else:
+                    continue
+                site_va = sec_va + rel_off
+                reloc_sites.add(site_va)
+                edges.append((site_va, int(target_va), label))
+
         raw_calls: List[Tuple[int, int]] = []
         sec_end = sec_va + len(sec_data)
         for wi in range(n_words):
+            va = sec_va + wi * 4
+            if va in reloc_sites:
+                continue
             word = struct.unpack_from(">I", sec_data, wi * 4)[0]
             if (word >> 30) != 1:
                 continue
             disp30 = word & 0x3FFFFFFF
             if disp30 & 0x20000000:
                 disp30 -= 0x40000000
-            va = sec_va + wi * 4
             target = (va + (disp30 << 2)) & 0xFFFFFFFFFFFFFFFF
             if target == va + 8:
                 continue  # PIC get-PC idiom: call .+8
+            if is_et_rel and target == va:
+                continue  # Unrelocated placeholder `call .+0`
             if target in self.plt or (sec_va <= target < sec_end):
                 if sec_va <= target < sec_end:
                     starts.add(target)
                 raw_calls.append((va, target))
         self.func_starts = sorted(starts)
-        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
-        edges: List[Tuple[int, int, str]] = []
+
+        final_edges: List[Tuple[int, int, str]] = []
+        for site_va, target_va, label in edges:
+            idx = bisect.bisect_right(self.func_starts, site_va) - 1
+            owner = self.func_starts[idx] if idx >= 0 else site_va
+            final_edges.append((owner, target_va, label))
         for call_va, target in raw_calls:
             idx = bisect.bisect_right(self.func_starts, call_va) - 1
             owner = self.func_starts[idx] if idx >= 0 else call_va
             label = self.plt.get(target, "") or va_to_export.get(target, "")
-            edges.append((owner, target, label))
-        self.call_edges = edges
+            final_edges.append((owner, target, label))
+        self.call_edges = final_edges
 
     # -- PA-RISC ELF32/64 (HP-UX) and Linux s390/s390x ELF support -----------
 
@@ -4881,13 +4944,28 @@ class BinaryContext:
                     owner = ctx.func_starts[idx] if idx >= 0 else call_va
                     edges.append((owner, target, va_to_export.get(target, "")))
 
-        # Attribute NE import relocations to synthetic PLT addresses (0x7F000000+)
+        # Attribute NE import relocations (S116-GAP-4: target_type is int 1=IMPORTORDINAL, 2=IMPORTNAME)
+        # to deterministic synthetic PLT slots (0x7F000000+) and resolve OS/2 1.x system ordinals.
+        ord_idx = None
+        if ne.header.get("target_os_name") == "OS2_1X":
+            try:
+                from ablation.os2.ordinals import Os2ExportIndex
+                ord_idx = Os2ExportIndex(include_system_tables=True)
+            except Exception:
+                ord_idx = None
+        code_seg_ids = {s.index for s in ne.segments if "CODE" in s.flag_names}
         imp_slot: Dict[str, int] = {}
         next_plt = 0x7F000000
         for rel in ne.relocations:
-            if rel.target_type in ("IMPORT_ORDINAL", "IMPORT_NAME"):
-                mod = rel.module_name or f"mod{rel.module_index}"
-                sym = rel.import_name or f"@{rel.import_ordinal}"
+            if rel.target_type in (1, 2) or rel.target_type_name in ("IMPORTORDINAL", "IMPORTNAME"):
+                mod = rel.module_name or f"mod{rel.target_word1}"
+                resolved_sym = None
+                if rel.import_name:
+                    resolved_sym = rel.import_name
+                elif ord_idx is not None and rel.import_ordinal is not None:
+                    res = ord_idx.resolve(mod, rel.import_ordinal)
+                    resolved_sym = res.name
+                sym = resolved_sym or (f"@{rel.import_ordinal}" if rel.import_ordinal is not None else f"@{rel.target_word2}")
                 label = f"{mod}.{sym}"
                 slot = imp_slot.get(label)
                 if slot is None:
@@ -4895,10 +4973,25 @@ class BinaryContext:
                     next_plt += 4
                     imp_slot[label] = slot
                     ctx.plt[slot] = label
-                site_va = (rel.segment_index << 16) | (rel.source_offset & 0xFFFF)
+                if rel.segment in code_seg_ids:
+                    site_va = (rel.segment << 16) | (rel.source_offset & 0xFFFF)
+                    idx = bisect.bisect_right(ctx.func_starts, site_va) - 1
+                    owner = ctx.func_starts[idx] if idx >= 0 else site_va
+                    edges.append((owner, slot, label))
+            elif (
+                rel.target_type == 0
+                and rel.source_type_name == "FAR_ADDR32"
+                and rel.segment in code_seg_ids
+                and rel.internal_segment
+                and rel.internal_segment in code_seg_ids
+                and rel.internal_offset is not None
+            ):
+                target = (rel.internal_segment << 16) | (rel.internal_offset & 0xFFFF)
+                starts.add(target)
+                site_va = (rel.segment << 16) | (rel.source_offset & 0xFFFF)
                 idx = bisect.bisect_right(ctx.func_starts, site_va) - 1
                 owner = ctx.func_starts[idx] if idx >= 0 else site_va
-                edges.append((owner, slot, label))
+                edges.append((owner, target, va_to_export.get(target, "")))
 
         ctx.func_starts = sorted(starts)
         ctx.call_edges = edges
@@ -4989,18 +5082,70 @@ class BinaryContext:
                     owner = ctx.func_starts[idx] if idx >= 0 else call_va
                     edges.append((owner, target, va_to_export.get(target, "")))
 
+        # S116-GAP-3: Resolve OS/2 LX import PLT slots deterministically (matching
+        # WindowAnalyzer._load_os2_lx) AND attribute every executable-page import fixup
+        # site to its owning function in call_edges.
+        page_to_va: Dict[int, Tuple[int, bool]] = {}
+        for obj in lx.objects:
+            if obj.page_table_entries <= 0:
+                continue
+            is_exec = "EXECUTABLE" in obj.flag_names
+            for local_pi in range(obj.page_table_entries):
+                page_to_va[obj.page_table_index + local_pi] = (
+                    obj.reloc_base_addr + local_pi * page_size,
+                    is_exec,
+                )
+
         try:
             ord_idx = Os2ExportIndex(include_system_tables=True)
             resolved = resolve_lx_imports(lx, ord_idx)
+            imp_slot: Dict[str, int] = {}
             next_plt = 0x7F000000
             for item in resolved.get("imports", []):
                 mod = item.get("module", "")
-                sym = item.get("resolved_name") or (
-                    f"@{item.get('ordinal')}" if item.get("ordinal") is not None else item.get("import_name", "")
+                sym = (
+                    item.get("resolved_name")
+                    or item.get("name")
+                    or (f"@{item.get('ordinal')}" if item.get("ordinal") is not None else "")
                 )
                 if mod and sym:
-                    ctx.plt[next_plt] = f"{mod}.{sym}"
+                    label = f"{mod}.{sym}"
+                    if label not in imp_slot:
+                        imp_slot[label] = next_plt
+                        ctx.plt[next_plt] = label
+                        next_plt += 4
+
+            sorted_starts = sorted(starts)
+            for fix in lx.fixups:
+                if fix.target_type not in (1, 2):
+                    continue
+                mod = fix.module_name or f"mod{fix.object_or_module_index}"
+                if fix.target_type == 2 and fix.import_name:
+                    sym = fix.import_name
+                else:
+                    ord_num = fix.target_offset_or_ordinal
+                    res_name = ord_idx.resolve(mod, ord_num).name if ord_num is not None else None
+                    sym = res_name or (f"@{ord_num}" if ord_num is not None else "")
+                if not sym:
+                    continue
+                label = f"{mod}.{sym}"
+                slot = imp_slot.get(label)
+                if slot is None:
+                    slot = next_plt
                     next_plt += 4
+                    imp_slot[label] = slot
+                    ctx.plt[slot] = label
+                pinfo = page_to_va.get(fix.page)
+                if pinfo is None or not pinfo[1]:
+                    continue
+                page_va = pinfo[0]
+                for src_off in fix.source_offsets:
+                    if src_off < 0:
+                        continue
+                    site_va = page_va + src_off
+                    idx = bisect.bisect_right(sorted_starts, site_va) - 1
+                    owner = sorted_starts[idx] if idx >= 0 else site_va
+                    edges.append((owner, slot, label))
         except Exception:
             pass
 
@@ -5661,6 +5806,73 @@ class BinaryContext:
                 except Exception:
                     pass
 
+        # S116-GAP-2: Validated 0xE8 rel32 direct call-target discovery for stripped
+        # MSVC -Oy (frame-pointer omitted) x86_32 / x86_64 PE binaries that omit
+        # classic `55 8b ec` prologues.
+        if self.arch in ('x86_32', 'x86_64'):
+            _VALID_X86_ENTRY = frozenset((
+                0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57,  # push eax..edi / ebp
+                0x64, 0x68, 0x6A,                          # fs: SEH / push imm32 / push imm8
+                0x81, 0x83, 0x89, 0x8B, 0x8D,              # sub esp,imm / mov / lea
+                0xA1, 0xB8, 0x31, 0x33,                    # mov eax,[m] / mov eax,imm / xor
+                0x40, 0x41, 0x48, 0x4C,                    # x64 REX prefixes
+                0xE9, 0xFF,                                # thunk jmp / indirect jmp/push
+            ))
+            _BOUNDARY_PREV = frozenset((0xCC, 0x90, 0xC3, 0x00))
+            try:
+                exec_secs: List[Tuple[int, int, bytes]] = []
+                for sec in binary.sections:
+                    if not (sec.characteristics & 0x20000000):
+                        continue
+                    sdata = bytes(sec.content)
+                    if len(sdata) >= 5:
+                        sva = base + int(sec.virtual_address)
+                        exec_secs.append((sva, sva + len(sdata), sdata))
+
+                target_counts: Dict[int, int] = {}
+                for sva, send, sdata in exec_secs:
+                    if _NUMPY_OK:
+                        buf = np.frombuffer(sdata, dtype=np.uint8)
+                        cpos = np.where(buf[:-4] == 0xE8)[0]
+                        if len(cpos):
+                            idx = cpos[:, None] + np.array([1, 2, 3, 4], dtype=np.intp)
+                            db = buf[idx]
+                            du = (
+                                db[:, 0].astype(np.uint32)
+                                | (db[:, 1].astype(np.uint32) << 8)
+                                | (db[:, 2].astype(np.uint32) << 16)
+                                | (db[:, 3].astype(np.uint32) << 24)
+                            )
+                            di = du.view(np.int32)
+                            tvas = np.int64(sva) + cpos.astype(np.int64) + np.int64(5) + di.astype(np.int64)
+                            for tva_i in tvas.tolist():
+                                if sva <= tva_i < send:
+                                    target_counts[tva_i] = target_counts.get(tva_i, 0) + 1
+                    else:
+                        n_s = len(sdata)
+                        for p_i in range(n_s - 4):
+                            if sdata[p_i] == 0xE8:
+                                rel32 = struct.unpack_from("<i", sdata, p_i + 1)[0]
+                                tva_i = sva + p_i + 5 + rel32
+                                if sva <= tva_i < send:
+                                    target_counts[tva_i] = target_counts.get(tva_i, 0) + 1
+
+                for sva, send, sdata in exec_secs:
+                    for tva_i, cnt in target_counts.items():
+                        if not (sva <= tva_i < send):
+                            continue
+                        off = tva_i - sva
+                        if sdata[off] not in _VALID_X86_ENTRY:
+                            continue
+                        if cnt >= 2:
+                            starts.add(tva_i)
+                        elif off == 0 or (tva_i & 0xF) == 0 or sdata[off - 1] in _BOUNDARY_PREV:
+                            starts.add(tva_i)
+                        elif off >= 3 and sdata[off - 3] == 0xC2:
+                            starts.add(tva_i)
+            except Exception:
+                pass
+
         self.func_starts = sorted(starts)
 
     def _build_call_graph_pe(self, data: bytes, binary) -> None:
@@ -5703,43 +5915,73 @@ class BinaryContext:
 
             buf = np.frombuffer(sec_data, dtype=np.uint8)
             cand_pos = np.where(buf[:-4] == 0xe8)[0]
-            if len(cand_pos) == 0:
-                continue
+            if len(cand_pos):
+                idx = cand_pos[:, None] + np.array([1, 2, 3, 4], dtype=np.intp)
+                disp_bytes = buf[idx]
+                disp_u32 = (disp_bytes[:, 0].astype(np.uint32)
+                            | (disp_bytes[:, 1].astype(np.uint32) << 8)
+                            | (disp_bytes[:, 2].astype(np.uint32) << 16)
+                            | (disp_bytes[:, 3].astype(np.uint32) << 24))
+                disp_i32 = disp_u32.view(np.int32)
 
-            idx = cand_pos[:, None] + np.array([1, 2, 3, 4], dtype=np.intp)
-            disp_bytes = buf[idx]
-            disp_u32 = (disp_bytes[:, 0].astype(np.uint32)
-                        | (disp_bytes[:, 1].astype(np.uint32) << 8)
-                        | (disp_bytes[:, 2].astype(np.uint32) << 16)
-                        | (disp_bytes[:, 3].astype(np.uint32) << 24))
-            disp_i32 = disp_u32.view(np.int32)
+                site_vas   = _va_to_i64(sec_va) + cand_pos.astype(np.int64)
+                target_vas = site_vas + np.int64(5) + disp_i32.astype(np.int64)
 
-            site_vas   = _va_to_i64(sec_va) + cand_pos.astype(np.int64)
-            target_vas = site_vas + np.int64(5) + disp_i32.astype(np.int64)
+                valid = np.zeros(len(target_vas), dtype=bool)
+                if len(plt_arr):
+                    hi = np.searchsorted(plt_arr, target_vas)
+                    hi = np.minimum(hi, len(plt_arr) - 1)
+                    valid |= plt_arr[hi] == target_vas
+                if len(func_arr):
+                    hi = np.searchsorted(func_arr, target_vas)
+                    hi = np.minimum(hi, len(func_arr) - 1)
+                    valid |= func_arr[hi] == target_vas
 
-            valid = np.zeros(len(target_vas), dtype=bool)
-            if len(plt_arr):
-                hi = np.searchsorted(plt_arr, target_vas)
-                hi = np.minimum(hi, len(plt_arr) - 1)
-                valid |= plt_arr[hi] == target_vas
-            if len(func_arr):
-                hi = np.searchsorted(func_arr, target_vas)
-                hi = np.minimum(hi, len(func_arr) - 1)
-                valid |= func_arr[hi] == target_vas
+                site_vas   = site_vas[valid]
+                target_vas = target_vas[valid]
 
-            site_vas   = site_vas[valid]
-            target_vas = target_vas[valid]
+                if len(func_arr) and len(site_vas):
+                    owner_idx = np.searchsorted(func_arr, site_vas, side='right') - 1
+                    owner_idx = np.maximum(owner_idx, 0)
+                    owner_vas = func_arr[owner_idx]
+                else:
+                    owner_vas = site_vas
 
-            if len(func_arr) and len(site_vas):
-                owner_idx = np.searchsorted(func_arr, site_vas, side='right') - 1
-                owner_idx = np.maximum(owner_idx, 0)
-                owner_vas = func_arr[owner_idx]
-            else:
-                owner_vas = site_vas
+                for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
+                    label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
+                    edges.append((int(owner_va), int(target_va), label))
 
-            for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
-                label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
-                edges.append((int(owner_va), int(target_va), label))
+            # S116-GAP-2: Indirect IAT calls (`FF 15 <imm32>`) and import thunks/tail-calls
+            # (`FF 25 <imm32>`) targeting `self.plt` (abs32 on x86_32, RIP-relative on x86_64).
+            if len(plt_arr) and N >= 6:
+                ff_pos = np.where((buf[:-5] == 0xFF) & ((buf[1:-4] == 0x15) | (buf[1:-4] == 0x25)))[0]
+                if len(ff_pos):
+                    idx_ff = ff_pos[:, None] + np.array([2, 3, 4, 5], dtype=np.intp)
+                    fb = buf[idx_ff]
+                    fu32 = (
+                        fb[:, 0].astype(np.uint32)
+                        | (fb[:, 1].astype(np.uint32) << 8)
+                        | (fb[:, 2].astype(np.uint32) << 16)
+                        | (fb[:, 3].astype(np.uint32) << 24)
+                    )
+                    ff_sites = _va_to_i64(sec_va) + ff_pos.astype(np.int64)
+                    if self.arch == 'x86_64':
+                        ff_targets = ff_sites + np.int64(6) + fu32.view(np.int32).astype(np.int64)
+                    else:
+                        ff_targets = fu32.astype(np.int64)
+                    hi_ff = np.minimum(np.searchsorted(plt_arr, ff_targets), len(plt_arr) - 1)
+                    valid_ff = plt_arr[hi_ff] == ff_targets
+                    ff_sites = ff_sites[valid_ff]
+                    ff_targets = ff_targets[valid_ff]
+                    if len(func_arr) and len(ff_sites):
+                        owner_idx_ff = np.maximum(np.searchsorted(func_arr, ff_sites, side='right') - 1, 0)
+                        owner_vas_ff = func_arr[owner_idx_ff]
+                    else:
+                        owner_vas_ff = ff_sites
+                    for owner_va, target_va in zip(owner_vas_ff.tolist(), ff_targets.tolist()):
+                        label = self.plt.get(target_va, "")
+                        if label:
+                            edges.append((int(owner_va), int(target_va), label))
 
         self.call_edges = edges
 

@@ -1285,6 +1285,34 @@ class WindowAnalyzer:
                 first_code = (seg_va, seg_va + seg_len)
         if first_code is not None:
             self._text_start, self._text_end = first_code
+
+        # S116-GAP-4: Mirror BinaryContext._build_os2_ne deterministic import PLT slots (0x7F000000+)
+        ord_idx = None
+        if ne.header.get('target_os_name') == 'OS2_1X':
+            try:
+                from ablation.os2.ordinals import Os2ExportIndex
+                ord_idx = Os2ExportIndex(include_system_tables=True)
+            except Exception:
+                ord_idx = None
+        imp_slot: Dict[str, int] = {}
+        next_plt = 0x7F000000
+        for rel in ne.relocations:
+            if rel.target_type in (1, 2) or rel.target_type_name in ('IMPORTORDINAL', 'IMPORTNAME'):
+                mod = rel.module_name or f'mod{rel.target_word1}'
+                resolved_sym = None
+                if rel.import_name:
+                    resolved_sym = rel.import_name
+                elif ord_idx is not None and rel.import_ordinal is not None:
+                    resolved_sym = ord_idx.resolve(mod, rel.import_ordinal).name
+                sym = resolved_sym or (
+                    f'@{rel.import_ordinal}' if rel.import_ordinal is not None else f'@{rel.target_word2}'
+                )
+                label = f'{mod}.{sym}'
+                if label not in imp_slot:
+                    imp_slot[label] = next_plt
+                    self.plt[next_plt] = label
+                    next_plt += 4
+
         self._func_starts = starts
 
     def _load_os2_lx(self) -> None:
@@ -1337,6 +1365,47 @@ class WindowAnalyzer:
             self.data = bytes(flat)
         if first_code is not None:
             self._text_start, self._text_end = first_code
+
+        # S116-GAP-3: Mirror BinaryContext._build_os2_lx deterministic import PLT slots (0x7F000000+)
+        try:
+            from ablation.os2.ordinals import Os2ExportIndex, resolve_lx_imports
+
+            ord_idx = Os2ExportIndex(include_system_tables=True)
+            resolved = resolve_lx_imports(lx, ord_idx)
+            imp_slot: Dict[str, int] = {}
+            next_plt = 0x7F000000
+            for item in resolved.get('imports', []):
+                mod = item.get('module', '')
+                sym = (
+                    item.get('resolved_name')
+                    or item.get('name')
+                    or (f"@{item.get('ordinal')}" if item.get('ordinal') is not None else '')
+                )
+                if mod and sym:
+                    label = f'{mod}.{sym}'
+                    if label not in imp_slot:
+                        imp_slot[label] = next_plt
+                        self.plt[next_plt] = label
+                        next_plt += 4
+            for fix in lx.fixups:
+                if fix.target_type not in (1, 2):
+                    continue
+                mod = fix.module_name or f'mod{fix.object_or_module_index}'
+                if fix.target_type == 2 and fix.import_name:
+                    sym = fix.import_name
+                else:
+                    ord_num = fix.target_offset_or_ordinal
+                    res_name = ord_idx.resolve(mod, ord_num).name if ord_num is not None else None
+                    sym = res_name or (f'@{ord_num}' if ord_num is not None else '')
+                if sym:
+                    label = f'{mod}.{sym}'
+                    if label not in imp_slot:
+                        imp_slot[label] = next_plt
+                        self.plt[next_plt] = label
+                        next_plt += 4
+        except Exception:
+            pass
+
         self._func_starts = starts
 
     def _load_dos_mz(self) -> None:
