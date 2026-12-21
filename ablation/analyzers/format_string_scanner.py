@@ -204,7 +204,7 @@ class FormatStringScanner:
     def _init(self):
         if self._ctx is not None:
             self._plt = self._ctx.plt.copy()
-            self._func_starts = list(self._ctx.func_starts)
+            self._func_starts = sorted(set(self._ctx.func_starts))
         elif self._lief_binary is not None:
             self._plt = {}
             for sym in self._lief_binary.symbols:
@@ -253,7 +253,14 @@ class FormatStringScanner:
         return findings
 
     def _scan_function(self, func_va: int) -> List[FmtStringFinding]:
-        raw = self._va_to_bytes(func_va, _MAX_FUNC_BYTES)
+        import bisect as _bisect
+        size = _MAX_FUNC_BYTES
+        idx = _bisect.bisect_right(self._func_starts, func_va)
+        if idx < len(self._func_starts):
+            gap = self._func_starts[idx] - func_va
+            if 0 < gap < size:
+                size = gap
+        raw = self._va_to_bytes(func_va, size)
         if not raw:
             return []
         insns = list(self._md.disasm(raw, func_va))

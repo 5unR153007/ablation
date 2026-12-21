@@ -170,7 +170,7 @@ class HeapVulnScanner:
     def _init_from_ctx_or_lief(self):
         if self._ctx is not None:
             self._plt = self._ctx.plt.copy()
-            self._func_starts = list(self._ctx.func_starts)
+            self._func_starts = sorted(set(self._ctx.func_starts))
         elif self._lief_binary is not None:
             self._plt = {}
             for sym in self._lief_binary.symbols:
@@ -208,7 +208,14 @@ class HeapVulnScanner:
     def _get_func_insns(self, func_va: int) -> list:
         if self._md is None:
             return []
-        raw = self._va_to_bytes(func_va, _MAX_FUNC_BYTES)
+        import bisect as _bisect
+        size = _MAX_FUNC_BYTES
+        idx = _bisect.bisect_right(self._func_starts, func_va)
+        if idx < len(self._func_starts):
+            gap = self._func_starts[idx] - func_va
+            if 0 < gap < size:
+                size = gap
+        raw = self._va_to_bytes(func_va, size)
         if not raw:
             return []
         return list(self._md.disasm(raw, func_va))
@@ -260,20 +267,47 @@ class HeapVulnScanner:
         findings: List[HeapFinding] = []
         # mul_result[reg_id] = (mnemonic, va_of_mul)
         mul_result: Dict[int, Tuple[str, int]] = {}
+        # S125 (S124-GAP-7): Track 64-bit registers widened from 32-bit ints via movsxd/movzx
+        # and recent bounds comparisons so small-constant shifts on widened 32-bit values
+        # (e.g. `movsxd rcx, eax; cmp eax, 0x3f; lea rbx, [rcx+rcx*2]; shl rbx, 6`) are not
+        # falsely flagged as 64-bit integer overflows.
+        widened_32to64: Set[int] = set()
+        last_cmp_idx: int = -100
 
         for i, insn in enumerate(insns):
             mnem = insn.mnemonic.lower()
+
+            if mnem in ('cmp', 'test'):
+                last_cmp_idx = i
+
+            if mnem in ('movsxd', 'movzx', 'cdqe') and insn.operands:
+                dst_op = insn.operands[0]
+                if dst_op.type == X86_OP_REG:
+                    widened_32to64.add(dst_op.reg)
+                    mul_result.pop(dst_op.reg, None)
+                    continue
 
             # IMUL (two/three-operand), MUL (one-operand), SHL/SAL
             if mnem in ('imul', 'mul', 'shl', 'sal', 'shlx') and insn.operands:
                 dst_op = insn.operands[0]
                 if dst_op.type == X86_OP_REG:
-                    mul_result[dst_op.reg] = (mnem, insn.address)
+                    is_safe_widened_shift = (
+                        mnem in ('shl', 'sal')
+                        and len(insn.operands) >= 2
+                        and insn.operands[1].type == X86_OP_IMM
+                        and 0 <= insn.operands[1].imm <= 12
+                        and dst_op.reg in widened_32to64
+                        and (i - last_cmp_idx) <= 16
+                    )
+                    if not is_safe_widened_shift:
+                        mul_result[dst_op.reg] = (mnem, insn.address)
 
             # MOV size_arg_reg, mul_reg
             if mnem == 'mov' and len(insn.operands) == 2:
                 dst = insn.operands[0]
                 src = insn.operands[1]
+                if dst.type == X86_OP_REG and src.type == X86_OP_REG and src.reg in widened_32to64:
+                    widened_32to64.add(dst.reg)
                 if (dst.type == X86_OP_REG and dst.reg in _SIZE_REGS and
                         src.type == X86_OP_REG and src.reg in mul_result):
                     mul_mnem, mul_va = mul_result[src.reg]
@@ -306,19 +340,31 @@ class HeapVulnScanner:
                 if dst.type == X86_OP_REG and src.type == X86_OP_MEM:
                     # lea [reg*scale + base] is a multiply by scale (2/4/8)
                     if src.mem.scale > 1 and src.mem.index:
-                        mul_result[dst.reg] = ('lea_scale', insn.address)
+                        base_w = (src.mem.base == 0) or (src.mem.base in widened_32to64)
+                        idx_w = src.mem.index in widened_32to64
+                        if base_w and idx_w:
+                            widened_32to64.add(dst.reg)
+                        else:
+                            mul_result[dst.reg] = ('lea_scale', insn.address)
 
             # Any CALL clobbers caller-saved regs (SysV)
             if insn.group(CS_GRP_CALL):
                 for r in list(mul_result.keys()):
                     if r in _CALLER_SAVED:
                         del mul_result[r]
+                widened_32to64.difference_update(_CALLER_SAVED)
 
             # Writes to a register clear its mul-tracking
             if mnem in ('xor', 'mov', 'movzx', 'movsx', 'lea') and insn.operands:
                 dst = insn.operands[0]
                 if dst.type == X86_OP_REG:
                     mul_result.pop(dst.reg, None)
+                    if mnem in ('xor', 'mov', 'movsx') and not (
+                        mnem == 'mov' and len(insn.operands) == 2
+                        and insn.operands[1].type == X86_OP_REG
+                        and insn.operands[1].reg in widened_32to64
+                    ):
+                        widened_32to64.discard(dst.reg)
 
         return findings
 

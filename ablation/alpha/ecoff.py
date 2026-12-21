@@ -398,6 +398,11 @@ class AlphaEcoffImage:
         self.procedures = named_procs
         self._proc_starts = [p.begin_va for p in self.procedures]
         self._proc_by_start = {p.begin_va: p for p in self.procedures}
+        # S125 (S124-GAP-5): Also index named ECOFF procedures into _sym_by_va so static
+        # executables with local PDR names (e.g. DataExplorer OSF/1 Alpha) resolve BSR/JSR targets.
+        for proc in self.procedures:
+            if proc.name and proc.begin_va:
+                self._sym_by_va.setdefault(proc.begin_va, proc.name)
 
     @property
     def sha256(self) -> str:
@@ -435,7 +440,27 @@ class AlphaEcoffImage:
         return None
 
     def symbol_at_va(self, va: int) -> Optional[str]:
-        return self._sym_by_va.get(va)
+        nm = self._sym_by_va.get(va)
+        if nm:
+            return nm
+        proc = self._proc_by_start.get(va)
+        return proc.name if proc and proc.name else None
+
+    def resolve_target_va(self, va: int) -> tuple[int, Optional[str]]:
+        """Resolve an Alpha call target VA, handling the +8 local-entry GP-prologue skip."""
+        nm = self.symbol_at_va(va)
+        if nm:
+            return va, nm
+        # Alpha ABI: intra-GP calls frequently skip the 2-instruction `ldah gp, hi(pv); lda gp, lo(gp)`
+        # prologue by branching directly to `func_start + 8`.
+        if va >= 8:
+            nm_m8 = self.symbol_at_va(va - 8)
+            if nm_m8:
+                return va - 8, nm_m8
+            if (va - 8) in self._proc_by_start:
+                proc = self._proc_by_start[va - 8]
+                return proc.begin_va, proc.name
+        return va, None
 
     def procedure_for_va(self, va: int) -> Optional[ProcedureRange]:
         if not self._proc_starts:
@@ -472,14 +497,14 @@ class AlphaEcoffImage:
                 "is_external": sym.is_undefined,
                 "resolution": "got_dynsym",
             }
-        local_name = self._sym_by_va.get(gval) if gval else None
+        local_target, local_name = self.resolve_target_va(gval) if gval else (None, None)
         return {
             "got_index": gidx,
             "got_va": slot_va,
             "got_value": gval,
             "dynsym_index": None,
             "name": local_name,
-            "target_va": gval if gval else None,
+            "target_va": local_target if local_target else None,
             "is_external": False,
             "resolution": "got_local",
         }
@@ -586,11 +611,11 @@ class AlphaEcoffImage:
                     disp21 -= 0x200000
                 target = (va + 4) + (disp21 << 2)
                 proc = self.procedure_for_va(va)
-                target_name = self.symbol_at_va(target)
+                resolved_target, target_name = self.resolve_target_va(target)
                 results.append({
                     "va": va,
                     "kind": "bsr" if op == 0x34 else "br_link",
-                    "target_va": target,
+                    "target_va": resolved_target,
                     "name": target_name,
                     "resolution": "symbol" if target_name else "direct",
                     "got_va": None,
@@ -880,13 +905,13 @@ def parse_alpha_ecoff(data: bytes, source: str = "<bytes>") -> AlphaEcoffImage:
                 LibListEntry(index=j, name=nm, time_stamp=ts, checksum=csum, interface_version=iv, flags=lflags)
             )
 
-    # 4. Parse .got (8-byte entries) and multi-GOT mapping
+    # 4. Parse .got (8-byte entries) or static ECOFF .lita GP literal table
     got_values: list[int] = []
     got_va = 0
-    got_sec = sec_by_name.get(".got")
+    got_sec = sec_by_name.get(".got") or sec_by_name.get(".lita")
     if got_sec and got_sec.has_file_data:
         got_va = got_sec.vaddr
-        got_raw = _bounded(data, got_sec.file_offset, got_sec.size, ".got")
+        got_raw = _bounded(data, got_sec.file_offset, got_sec.size, got_sec.name)
         n_got = min(len(got_raw) // 8, MAX_TABLE_ENTRIES)
         got_values = list(struct.unpack_from(f"<{n_got}Q", got_raw, 0))
 

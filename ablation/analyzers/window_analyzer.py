@@ -439,6 +439,12 @@ def _elf_arch(data: bytes) -> str:
         return 'sparc'
     if len(data) >= 32 and data[:4] != b'\x7fELF' and data[:2] != b'MZ':
         try:
+            from ablation.parsers.palmos_prc import is_palmos_prc
+            if is_palmos_prc(data):
+                return 'm68k'
+        except Exception:
+            pass
+        try:
             from ablation.analyzers.rtos_objects import is_bsd_m68k_aout, is_coff_obj, _COFF_OBJ_MACHINES
             if is_bsd_m68k_aout(data):
                 return 'm68k'
@@ -794,6 +800,8 @@ class WindowAnalyzer:
             self._load_dos_mz()
         elif data and _is_sunos_aout_header(data):
             self._load_sunos_aout()
+        elif self.arch == 'm68k' and data and self._is_palmos_prc_data(data):
+            self._load_palmos_prc()
         elif self.arch == 'm68k' and data:
             self._load_bsd_m68k_aout()
         elif data and len(data) >= 60 and data[:4] != b'\x7fELF' and data[:2] != b'MZ' and self._is_coff_obj_data(data):
@@ -902,6 +910,11 @@ class WindowAnalyzer:
         if entry:
             self._func_starts.add(entry)
             self._sym_names[entry] = '_m88k_entry'
+        for nm, eva in (getattr(binary, 'exports', None) or {}).items():
+            if eva and nm:
+                self._sym_names[eva] = nm
+                if text is not None and text.contains_va(eva) and (eva & 3) == 0:
+                    self._func_starts.add(eva)
 
     def _load_amdgpu(self) -> None:
         from ablation.analyzers.amdgpu_elf import parse_amdgpu_elf
@@ -1016,6 +1029,9 @@ class WindowAnalyzer:
         for ext in self._alpha.hdrr_externals:
             if ext.name and ext.value and ext.st in (6, 14):
                 self.plt.setdefault(ext.value, ext.name)
+        for proc in self._alpha.procedures:
+            if proc.name and proc.begin_va:
+                self._sym_names.setdefault(proc.begin_va, proc.name)
         for sym in self._alpha.dynsym:
             if not sym.name:
                 continue
@@ -1615,20 +1631,14 @@ class WindowAnalyzer:
                             self.plt.setdefault(exp.text_va, exp.name)
                     if exp.entry_vec_va and exp.name:
                         self.plt.setdefault(exp.entry_vec_va, exp.name)
+        from ablation.analyzers.binary_context import _extract_strings_into
         for sec_name in ('.rodata', '.rodata1', '.rdata', '.data.rel.ro', '.data1', '.data'):
             rodata = elf.get_section_by_name(sec_name)
             if rodata is None:
                 continue
             contents = rodata.data()
-            start = 0
-            while start < len(contents):
-                end = contents.find(b'\x00', start)
-                if end < 0:
-                    break
-                value = contents[start:end]
-                if len(value) >= 4 and all(0x20 <= byte < 0x7f for byte in value):
-                    self.strings.setdefault(rodata.header.sh_addr + start, value.decode('ascii'))
-                start = end + 1
+            if contents:
+                _extract_strings_into(contents, rodata.header.sh_addr, self.strings)
 
     @staticmethod
     def _is_macho_data(data: bytes) -> bool:
@@ -1840,7 +1850,7 @@ class WindowAnalyzer:
 
     def _load_pe(self, binary) -> None:
         """Populate WindowAnalyzer sections, IAT/thunks, exports, and strings from a PE binary."""
-        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.analyzers.binary_context import _alias_pe_iat_thunks, _extract_strings_into
 
         base = int(binary.optional_header.imagebase)
         self.base_va = base
@@ -1866,6 +1876,7 @@ class WindowAnalyzer:
                         self.plt[base + entry.iat_address] = nm
         except Exception:
             pass
+        _alias_pe_iat_thunks(self.arch, base, binary, self.plt)
         try:
             exp = binary.get_export()
             if exp is not None:
@@ -1959,6 +1970,38 @@ class WindowAnalyzer:
                         self._func_starts.add(int(sym.value))
             except Exception:
                 pass
+
+    @staticmethod
+    def _is_palmos_prc_data(data: bytes) -> bool:
+        try:
+            from ablation.parsers.palmos_prc import is_palmos_prc
+            return is_palmos_prc(data)
+        except Exception:
+            return False
+
+    def _load_palmos_prc(self) -> None:
+        from ablation.analyzers.binary_context import _extract_strings_into
+        from ablation.parsers.palmos_prc import parse_palmos_prc
+
+        prc = parse_palmos_prc(self.data, source=self.path or '<memory>')
+        self.arch = 'm68k'
+        self.base_va = 0
+        self._is_pie = False
+        self._sections = []
+        first_code = True
+        for res in prc.resources:
+            if res.size <= 0 or res.offset + res.size > len(self.data):
+                continue
+            self._sections.append((res.offset, res.offset, res.size))
+            if res.res_type == 'code' and res.res_id >= 1:
+                self._func_starts.add(res.offset)
+                self._sym_names[res.offset] = f'code_{res.res_id}'
+                if first_code:
+                    self._text_start = res.offset
+                    self._text_end = res.offset + res.size
+                    first_code = False
+            elif res.res_type in ('tSTR', 'tSTL', 'tAIN', 'tver', 'tFRM', 'Talt', 'data'):
+                _extract_strings_into(self.data[res.offset:res.offset + res.size], res.offset, self.strings)
 
     @staticmethod
     def _is_coff_obj_data(data: bytes) -> bool:
@@ -2163,40 +2206,8 @@ class WindowAnalyzer:
                     pass
 
     def _build_plt_arm32(self, binary) -> None:
-        names = []
-        try:
-            rel_plt = binary.get_section('.rel.plt')
-            if rel_plt:
-                content = bytes(rel_plt.content)
-                for off in range(0, len(content) - 7, 8):
-                    _, r_info = struct.unpack_from('<II', content, off)
-                    try:
-                        names.append(binary.dynamic_symbols[r_info >> 8].name)
-                    except Exception:
-                        names.append('')
-        except Exception:
-            pass
-
-        if names:
-            try:
-                plt_sec = binary.get_section('.plt')
-            except Exception:
-                plt_sec = None
-            if plt_sec:
-                plt_va = int(plt_sec.virtual_address)
-                for index, name in enumerate(names):
-                    if name:
-                        self.plt[plt_va + 20 + index * 12] = name
-                return
-
-        try:
-            for relocation in binary.relocations:
-                if not relocation.has_symbol:
-                    continue
-                if 'JUMP_SLOT' in str(relocation.type) and relocation.symbol.name:
-                    self.plt[relocation.address] = relocation.symbol.name
-        except Exception:
-            pass
+        from ablation.analyzers.binary_context import extract_arm32_plt
+        self.plt.update(extract_arm32_plt(binary))
 
     def _build_plt_x86_32(self, binary, got_to_sym: Dict[int, str]) -> None:
         # i386 PLT: 16-byte stubs supporting both non-PIC (`ff 25 <abs32>`) and

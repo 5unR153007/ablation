@@ -87,6 +87,7 @@ class M88kCoffBinary:
     _sec_map:     Dict[str, Section] = field(default_factory=dict, repr=False)
     plt:          Dict[int, str] = field(default_factory=dict)
     needed:       List[str] = field(default_factory=list)
+    exports:      Dict[str, int] = field(default_factory=dict)
 
     def section(self, name: str) -> Optional[Section]:
         return self._sec_map.get(name)

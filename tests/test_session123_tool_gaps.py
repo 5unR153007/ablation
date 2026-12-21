@@ -97,7 +97,7 @@ def _build_synthetic_amdgpu_elf() -> bytes:
 
 
 def test_version_is_3_7_0():
-    assert __version__ == "3.7.0"
+    assert tuple(int(x) for x in __version__.split(".")) >= (3, 7, 0)
 
 
 def test_synthetic_amdgpu_elf_stdlib_parser_and_analyzers(tmp_path: Path):

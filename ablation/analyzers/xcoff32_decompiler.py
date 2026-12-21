@@ -153,15 +153,10 @@ class Xcoff32Decompiler:
 
         data = Path(path).read_bytes()
         magic = _struct.unpack_from('>H', data, 0)[0]
-        if magic not in (0x01df, 0x01f7):
+        if magic not in (0x01df, 0x01f7, 0x01ef):
             raise ValueError(
-                f"Not an XCOFF binary (magic=0x{magic:04x}); expected 0x01df or 0x01f7"
+                f"Not an XCOFF binary (magic=0x{magic:04x}); expected 0x01df, 0x01f7, or 0x01ef"
             )
-
-        _magic, _nscns = _struct.unpack_from('>HH', data, 0)
-        _timdat, _symptr, _nsyms = _struct.unpack_from('>III', data, 4)
-        _opthdr, _flags = _struct.unpack_from('>HH', data, 16)
-        hdr_sz = 20 + _opthdr
 
         text_data = b''
         text_va = 0
@@ -171,25 +166,54 @@ class Xcoff32Decompiler:
         _STYP_TEXT = 0x0020
         _STYP_DATA = 0x0040
 
-        for sn in range(_nscns):
-            off = hdr_sz + sn * 40
-            if off + 40 > len(data):
-                break
-            s_vaddr = _struct.unpack_from('>I', data, off + 12)[0]
-            s_size  = _struct.unpack_from('>I', data, off + 16)[0]
-            s_scnptr = _struct.unpack_from('>I', data, off + 20)[0]
-            s_flags = _struct.unpack_from('>H', data, off + 36)[0]
-            if s_flags & _STYP_TEXT and not text_data:
-                text_data = data[s_scnptr: s_scnptr + s_size]
-                text_va = s_vaddr
-            elif s_flags & _STYP_DATA and not toc_data:
-                toc_data = data[s_scnptr: s_scnptr + s_size]
-                data_va = s_vaddr
+        if magic == 0x01df:
+            _magic, _nscns = _struct.unpack_from('>HH', data, 0)
+            _opthdr, _flags = _struct.unpack_from('>HH', data, 16)
+            hdr_sz = 20 + _opthdr
+            for sn in range(_nscns):
+                off = hdr_sz + sn * 40
+                if off + 40 > len(data):
+                    break
+                s_vaddr = _struct.unpack_from('>I', data, off + 12)[0]
+                s_size  = _struct.unpack_from('>I', data, off + 16)[0]
+                s_scnptr = _struct.unpack_from('>I', data, off + 20)[0]
+                s_flags = _struct.unpack_from('>I', data, off + 36)[0]
+                if (s_flags & _STYP_TEXT) and not text_data and s_scnptr and s_size:
+                    text_data = data[s_scnptr: s_scnptr + s_size]
+                    text_va = s_vaddr
+                elif (s_flags & _STYP_DATA) and not toc_data and s_scnptr and s_size:
+                    toc_data = data[s_scnptr: s_scnptr + s_size]
+                    data_va = s_vaddr
+        else:
+            # XCOFF64 (0x01f7 / legacy 0x01ef): 24-byte file header, 72-byte section headers
+            _magic, _nscns = _struct.unpack_from('>HH', data, 0)
+            _opthdr = _struct.unpack_from('>H', data, 16)[0]
+            hdr_sz = 24 + _opthdr
+            for sn in range(_nscns):
+                off = hdr_sz + sn * 72
+                if off + 72 > len(data):
+                    break
+                s_vaddr = _struct.unpack_from('>Q', data, off + 16)[0]
+                s_size  = _struct.unpack_from('>Q', data, off + 24)[0]
+                s_scnptr = _struct.unpack_from('>Q', data, off + 32)[0]
+                s_flags = _struct.unpack_from('>I', data, off + 64)[0]
+                if (s_flags & _STYP_TEXT) and not text_data and s_scnptr and s_size:
+                    text_data = data[s_scnptr: s_scnptr + s_size]
+                    text_va = s_vaddr
+                elif (s_flags & _STYP_DATA) and not toc_data and s_scnptr and s_size:
+                    toc_data = data[s_scnptr: s_scnptr + s_size]
+                    data_va = s_vaddr
 
         exports: Dict[int, str] = {}
         descriptors: Dict[int, int] = {}
 
         xcoff_bin = getattr(ctx, '_xcoff_binary', None)
+        if xcoff_bin is None:
+            try:
+                from ablation.core.xcoff_parser import parse as _xcoff_parse
+                xcoff_bin = _xcoff_parse(str(path), data)
+            except Exception:
+                xcoff_bin = None
         if xcoff_bin is not None:
             for sym in getattr(xcoff_bin, 'exports', []):
                 code = getattr(sym, 'code_va', 0) or sym.va
@@ -200,6 +224,13 @@ class Xcoff32Decompiler:
             for sym in getattr(xcoff_bin, 'imports', []):
                 if sym.va:
                     exports[sym.va] = sym.name
+        # Also include BinaryContext exports and glink PLT names
+        for nm, eva in (getattr(ctx, 'exports', None) or {}).items():
+            if eva and nm:
+                exports.setdefault(eva, nm)
+        for pva, nm in (getattr(ctx, 'plt', None) or {}).items():
+            if pva and nm:
+                exports.setdefault(pva, nm)
 
         name_map: Dict[int, str] = {}
         names_cache = getattr(ctx, '_names', None)
@@ -212,10 +243,12 @@ class Xcoff32Decompiler:
         toc_va = 0
         if toc_data and data_va:
             # TOC base: use first export descriptor's toc_va field (descriptor[1]).
+            step_sz = 4 if magic == 0x01df else 8
+            fmt_u = '>I' if magic == 0x01df else '>Q'
             for sym_va, code_va in descriptors.items():
                 off = sym_va - data_va
-                if 0 <= off + 8 <= len(toc_data):
-                    toc_va = _struct.unpack_from('>I', toc_data, off + 4)[0]
+                if 0 <= off + step_sz * 2 <= len(toc_data):
+                    toc_va = _struct.unpack_from(fmt_u, toc_data, off + step_sz)[0]
                     if toc_va:
                         break
 

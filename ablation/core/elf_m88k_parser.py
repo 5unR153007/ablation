@@ -96,6 +96,44 @@ def parse(path: str | Path) -> M88kCoffBinary:
             if plt_section is not None and plt_section.contains_va(stub):
                 plt[stub] = _cstring(dynstr, st_name)
 
+    # S125 (S124-GAP-5): Extract static SHT_SYMTAB + SHT_DYNSYM symbols (e.g. AViiON DG/UX)
+    exports: Dict[str, int] = {}
+    va_priority: Dict[int, int] = {}
+    _STT_FUNC = 2
+    _STT_NOTYPE = 0
+    _STT_OBJECT = 1
+    for header in headers:
+        _nm_idx, sec_type, _fl, _addr, foff, sz, link_idx, _info, _al, entsz = header
+        if sec_type not in (2, 11):  # SHT_SYMTAB=2, SHT_DYNSYM=11
+            continue
+        if link_idx >= len(headers):
+            continue
+        str_hdr = headers[link_idx]
+        if str_hdr[4] + str_hdr[5] > len(raw) or foff + sz > len(raw):
+            continue
+        strtab = raw[str_hdr[4]:str_hdr[4] + str_hdr[5]]
+        step = entsz if entsz >= 16 else 16
+        sym_raw = raw[foff:foff + sz]
+        for off in range(0, len(sym_raw) - step + 1, step):
+            st_name, st_value, _st_size, st_info, _st_other, st_shndx = struct.unpack_from(">IIIBBH", sym_raw, off)
+            if not st_name or not st_value or st_shndx == 0:
+                continue
+            st_type = st_info & 0xF
+            if st_type not in (_STT_FUNC, _STT_NOTYPE, _STT_OBJECT):
+                continue
+            try:
+                sname = _cstring(strtab, st_name)
+            except ValueError:
+                continue
+            if not sname or sname.startswith((".", "$", "@")):
+                continue
+            prio = 3 if st_type == _STT_FUNC else (2 if st_type == _STT_NOTYPE else 1)
+            prev = va_priority.get(st_value, 0)
+            if prio >= prev:
+                if sname not in exports or prio > prev:
+                    exports[sname] = st_value
+                    va_priority[st_value] = prio
+
     text = sec_map.get(".text")
     data = sec_map.get(".data")
     return M88kCoffBinary(
@@ -103,4 +141,5 @@ def parse(path: str | Path) -> M88kCoffBinary:
         text_start=text.vaddr if text else 0,
         data_start=data.vaddr if data else 0,
         sections=sections, _sec_map=sec_map, plt=plt, needed=needed,
+        exports=exports,
     )

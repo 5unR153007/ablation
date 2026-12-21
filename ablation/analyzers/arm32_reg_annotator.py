@@ -54,6 +54,7 @@ class ARM32RegAnnotator:
         self._base = base
         self._strings = strings
         self._plt = plt
+        self._arg_regs: List[str] = list(_ARM32_ARG_REGS)
         self._thumb_funcs: Set[int] = set(thumb_funcs) if thumb_funcs else set()
 
         # Build section map for pool dereference
@@ -100,29 +101,12 @@ class ARM32RegAnnotator:
                                         i = s + 1
                         except Exception:
                             pass
-                    # PLT
-                    sym_names: List[str] = []
+                    # PLT (supports both ARM32 OABI 16-byte and EABI 12-byte stubs)
                     try:
-                        rel_plt = binary.get_section('.rel.plt')
-                        if rel_plt:
-                            rd = bytes(rel_plt.content)
-                            for off in range(0, len(rd) - 7, 8):
-                                r_offset, r_info = struct.unpack_from('<II', rd, off)
-                                sym_idx = r_info >> 8
-                                try:
-                                    sym = binary.dynamic_symbols[sym_idx]
-                                    sym_names.append(sym.name or '')
-                                except Exception:
-                                    sym_names.append('')
+                        from .binary_context import extract_arm32_plt
+                        plt.update(extract_arm32_plt(binary))
                     except Exception:
                         pass
-                    if sym_names:
-                        ps = binary.get_section('.plt')
-                        if ps:
-                            pv = int(ps.virtual_address)
-                            for i, name in enumerate(sym_names):
-                                if name:
-                                    plt[pv + 20 + i * 12] = name
             except Exception:
                 pass
         base = 0

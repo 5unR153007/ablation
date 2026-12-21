@@ -295,36 +295,10 @@ class XRefGraph:
         _scan_plt_section('.plt.got', skip_first=False)
 
     def _extract_plt_arm32(self):
-        """ARM32 PLT: .rel.plt (8-byte REL entries), stubs at PLT_VA + 20 + n*12."""
-        sym_names: List[str] = []
+        """ARM32 PLT supporting both OABI 16-byte and EABI 12-byte stubs."""
         try:
-            rel_plt = self._binary.get_section('.rel.plt')
-            if rel_plt:
-                rel_data = bytes(rel_plt.content)
-                for off in range(0, len(rel_data) - 7, 8):
-                    r_offset, r_info = struct.unpack_from('<II', rel_data, off)
-                    sym_idx = r_info >> 8
-                    try:
-                        sym = self._binary.dynamic_symbols[sym_idx]
-                        sym_names.append(sym.name or '')
-                    except Exception:
-                        sym_names.append('')
-        except Exception:
-            pass
-        if sym_names:
-            plt_sec = self._binary.get_section('.plt')
-            if plt_sec:
-                plt_va = int(plt_sec.virtual_address)
-                for i, name in enumerate(sym_names):
-                    if name:
-                        self._plt[plt_va + 20 + i * 12] = name
-                return
-        try:
-            for rel in self._binary.relocations:
-                if rel.has_symbol:
-                    rtype = str(getattr(rel, 'type', ''))
-                    if 'JUMP_SLOT' in rtype and rel.symbol.name:
-                        self._plt[rel.address] = rel.symbol.name
+            from ablation.analyzers.binary_context import extract_arm32_plt
+            self._plt.update(extract_arm32_plt(self._binary))
         except Exception:
             pass
 

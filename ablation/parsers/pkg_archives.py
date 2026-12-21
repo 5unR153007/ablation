@@ -389,7 +389,7 @@ def extract_rpm_member(
     member_name: str,
     *,
     max_member_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
-    max_stream_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_stream_bytes: int = 4 * 1024 * 1024 * 1024,
 ) -> bytes:
     """Stream-decompress an RPM cpio payload to extract one member without buffering the full archive.
 
@@ -520,6 +520,7 @@ def extract_rpm_member(
                 buf.extend(c[rem:])
                 rem = 0
 
+    pending_hardlink_key: Optional[Tuple[int, int, int]] = None
     while True:
         if not _fill(110):
             break
@@ -527,7 +528,11 @@ def extract_rpm_member(
         magic = hdr[:6]
         if magic not in (b"070701", b"070702"):
             raise PkgArchiveError(f"{src}: unsupported cpio stream magic {magic!r}")
+        ino = int(hdr[6:14].decode("ascii"), 16)
+        nlink = int(hdr[38:46].decode("ascii"), 16)
         filesize = int(hdr[54:62].decode("ascii"), 16)
+        devmaj = int(hdr[62:70].decode("ascii"), 16)
+        devmin = int(hdr[70:78].decode("ascii"), 16)
         namesize = int(hdr[94:102].decode("ascii"), 16)
         name_raw = _consume(namesize)
         name_pad = (4 - ((110 + namesize) % 4)) % 4
@@ -535,16 +540,30 @@ def extract_rpm_member(
             _consume(name_pad)
         ename = name_raw.rstrip(b"\x00").decode("utf-8", errors="replace")
         if ename == "TRAILER!!!":
+            if pending_hardlink_key is not None:
+                return b""
             break
         data_pad = (4 - (filesize % 4)) % 4
         norm = ename.lstrip("./")
-        if norm == want or norm.endswith("/" + want):
+        key = (ino, devmaj, devmin)
+        if pending_hardlink_key is not None and key == pending_hardlink_key and filesize > 0:
             if filesize > max_member_bytes:
                 raise PkgArchiveError(f"{src}: member {ename!r} exceeds max_member_bytes ({max_member_bytes})")
             return _consume(filesize)
+        if norm == want or norm.endswith("/" + want):
+            if filesize == 0 and nlink > 1:
+                # S125 (S124-GAP-3): SVR4 cpio newc hardlink stores payload bytes only on the
+                # final link sharing (ino, devmajor, devminor); keep streaming for actual bytes.
+                pending_hardlink_key = key
+            else:
+                if filesize > max_member_bytes:
+                    raise PkgArchiveError(f"{src}: member {ename!r} exceeds max_member_bytes ({max_member_bytes})")
+                return _consume(filesize)
         if filesize + data_pad:
             _skip(filesize + data_pad)
 
+    if pending_hardlink_key is not None:
+        return b""
     raise PkgArchiveError(f"{src}: member {member_name!r} not found in RPM payload")
 
 
@@ -586,8 +605,44 @@ def extract_rpm(
 # ── Debian .deb pure-stdlib parser ────────────────────────────────────────────
 
 
+def _is_tar_gz_ipk(data: bytes) -> bool:
+    """Return True if data is a tar.gz-wrapped OpenEmbedded/Zaurus .ipk package."""
+    if len(data) < 32 or data[:2] != b"\x1f\x8b":
+        return False
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            names = set()
+            for m in tf.getmembers():
+                names.add(m.name.lstrip("./"))
+                if len(names) > 16:
+                    return False
+            return "debian-binary" in names and any(n.startswith("data.tar") for n in names)
+    except Exception:
+        return False
+
+
+def _parse_deb_outer_members(data: bytes) -> Dict[str, bytes]:
+    """Parse outer members of either an ar-wrapped .deb or a tar.gz-wrapped .ipk."""
+    if data.startswith(AR_MAGIC):
+        return {k.lstrip("./"): v for k, v in _parse_ar_members(data)}
+    if data[:2] == b"\x1f\x8b":
+        members: Dict[str, bytes] = {}
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                fobj = tf.extractfile(m)
+                if fobj is not None:
+                    members[m.name.lstrip("./")] = fobj.read()
+        if "debian-binary" in members:
+            return members
+    raise PkgArchiveError("Not a Debian .deb or tar.gz .ipk archive")
+
+
 def is_deb(data: bytes) -> bool:
-    return len(data) >= 68 and data[:8] == AR_MAGIC and data[8:21] == b"debian-binary"
+    if len(data) >= 68 and data[:8] == AR_MAGIC and data[8:21] == b"debian-binary":
+        return True
+    return _is_tar_gz_ipk(data)
 
 
 def _parse_ar_members(data: bytes) -> List[Tuple[str, bytes]]:
@@ -673,7 +728,7 @@ def parse_deb(
     if not is_deb(data):
         raise PkgArchiveError(f"{source}: not a Debian .deb package")
     sha = hashlib.sha256(data).hexdigest()
-    ar_members = dict(_parse_ar_members(data))
+    ar_members = _parse_deb_outer_members(data)
     fmt_ver = ar_members.get("debian-binary", b"").decode("ascii", errors="replace").strip()
 
     control_fields: Dict[str, str] = {}
@@ -729,7 +784,7 @@ def extract_deb(
     out.mkdir(parents=True, exist_ok=True)
     root_real = out.resolve()
 
-    ar_members = dict(_parse_ar_members(src.read_bytes()))
+    ar_members = _parse_deb_outer_members(src.read_bytes())
     files: List[Dict[str, object]] = []
     written = 0
     for k, raw in ar_members.items():

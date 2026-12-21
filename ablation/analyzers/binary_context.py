@@ -294,6 +294,221 @@ def _detect_arch_pe(binary) -> str:
     return 'unknown'
 
 
+def _ror32(val: int, shift: int) -> int:
+    shift &= 31
+    if shift == 0:
+        return val & 0xFFFFFFFF
+    return ((val >> shift) | ((val << (32 - shift)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def extract_arm32_plt(binary) -> Dict[int, str]:
+    """Extract ARM32 ELF PLT {stub_va: symbol_name} via instruction-level GOT resolution.
+
+    S125 (S124-GAP-1): Supports BOTH:
+      1. ARM32 OABI 16-byte stubs (16-byte PLT[0] + 16-byte stubs):
+           ldr ip, [pc, #4]   (0xE59FC004)
+           add ip, pc, ip     (0xE08FC00C)
+           ldr pc, [ip]       (0xE59CF000)
+           .word disp         -> got_va = stub_va + 12 + disp
+      2. ARM32 EABI 12-byte stubs (20-byte PLT[0] + 12-byte stubs):
+           add ip, pc, #hi    ((w0 & 0xFFFFF000) == 0xE28FC000)
+           add ip, ip, #mid   ((w1 & 0xFFFFF000) == 0xE28CC000)
+           ldr pc, [ip, #lo]! ((w2 & 0xFFFFF000) in (0xE5BCF000, 0xE59CF000))
+           -> got_va = stub_va + 8 + ror32(imm0) + ror32(imm1) + imm2
+      3. Stride fallback (plt_va + 20 + i*12) and JUMP_SLOT GOT fallback if
+         stub bytes do not match either canonical ARM32 pattern.
+    """
+    plt: Dict[int, str] = {}
+    got_to_sym: Dict[int, str] = {}
+    sym_names: List[str] = []
+
+    # 1. Collect GOT VA -> symbol name + ordered .rel.plt symbol names
+    try:
+        rel_plt = binary.get_section(".rel.plt")
+        if rel_plt:
+            rel_data = bytes(rel_plt.content)
+            for off in range(0, len(rel_data) - 7, 8):
+                r_offset, r_info = struct.unpack_from("<II", rel_data, off)
+                sym_idx = r_info >> 8
+                nm = ""
+                try:
+                    sym = binary.dynamic_symbols[sym_idx]
+                    nm = sym.name if sym.name else ""
+                except Exception:
+                    pass
+                sym_names.append(nm)
+                if nm and r_offset:
+                    got_to_sym[r_offset] = nm
+    except Exception:
+        pass
+
+    if not got_to_sym:
+        try:
+            for rel in binary.pltgot_relocations:
+                if rel.has_symbol and rel.symbol.name and rel.address:
+                    got_to_sym[int(rel.address)] = rel.symbol.name
+        except Exception:
+            pass
+    if not got_to_sym:
+        try:
+            for rel in binary.relocations:
+                if not rel.has_symbol:
+                    continue
+                if "JUMP_SLOT" in str(getattr(rel, "type", "")) and rel.symbol.name and rel.address:
+                    got_to_sym[int(rel.address)] = rel.symbol.name
+        except Exception:
+            pass
+
+    # 2. Decode .plt stubs directly to match each stub VA to its exact GOT slot
+    plt_sec = None
+    try:
+        plt_sec = binary.get_section(".plt")
+    except Exception:
+        plt_sec = None
+
+    if plt_sec is not None and got_to_sym:
+        plt_va = int(plt_sec.virtual_address)
+        plt_data = bytes(plt_sec.content)
+        n = len(plt_data)
+
+        # Pass A: ARM32 OABI 16-byte stubs (`ldr ip,[pc,#4]; add ip,pc,ip; ldr pc,[ip]; .word disp`)
+        off = 0
+        while off <= n - 16:
+            w0, w1, w2, disp = struct.unpack_from("<IIII", plt_data, off)
+            if w0 == 0xE59FC004 and w1 == 0xE08FC00C and w2 == 0xE59CF000:
+                stub_va = plt_va + off
+                got_va = (stub_va + 12 + disp) & 0xFFFFFFFF
+                nm = got_to_sym.get(got_va)
+                if nm:
+                    plt[stub_va] = nm
+                off += 16
+                continue
+            off += 4
+
+        # Pass B: ARM32 EABI 12-byte stubs (`add ip,pc,#hi; add ip,ip,#mid; ldr pc,[ip,#lo]!`)
+        if not plt:
+            off = 0
+            while off <= n - 12:
+                w0, w1, w2 = struct.unpack_from("<III", plt_data, off)
+                if (
+                    (w0 & 0xFFFFF000) == 0xE28FC000
+                    and (w1 & 0xFFFFF000) == 0xE28CC000
+                    and (w2 & 0xFFFFF000) in (0xE5BCF000, 0xE59CF000)
+                ):
+                    imm0 = _ror32(w0 & 0xFF, ((w0 >> 8) & 0xF) * 2)
+                    imm1 = _ror32(w1 & 0xFF, ((w1 >> 8) & 0xF) * 2)
+                    imm2 = w2 & 0xFFF
+                    stub_va = plt_va + off
+                    got_va = (stub_va + 8 + imm0 + imm1 + imm2) & 0xFFFFFFFF
+                    nm = got_to_sym.get(got_va)
+                    if nm:
+                        plt[stub_va] = nm
+                    off += 12
+                    continue
+                off += 4
+
+        if plt:
+            return plt
+
+    # 3. Fallback: classic EABI 20 + i*12 stride if .plt bytes did not match above
+    if sym_names and plt_sec is not None:
+        plt_va = int(plt_sec.virtual_address)
+        for i, name in enumerate(sym_names):
+            if name:
+                plt[plt_va + 20 + i * 12] = name
+        if plt:
+            return plt
+
+    # 4. Last fallback: GOT slot VAs directly
+    if got_to_sym:
+        plt.update(got_to_sym)
+    return plt
+
+
+def _alias_pe_iat_thunks(arch: str, base: int, binary, plt: Dict[int, str]) -> None:
+    """Alias PE .text IAT jump thunks into `plt` for ARM32, SH-3/SH-4, x86, x86_64, and MIPS32."""
+    if not plt:
+        return
+    try:
+        code_secs = [s for s in binary.sections if s.characteristics & 0x20000000]
+    except Exception:
+        return
+
+    for sec in code_secs:
+        sec_data = bytes(sec.content)
+        sec_va = base + int(sec.virtual_address)
+        n = len(sec_data)
+
+        if arch == 'arm32':
+            for off in range(0, n - 11, 4):
+                w0, w1, w2 = struct.unpack_from("<III", sec_data, off)
+                if w0 == 0xE59FC000 and w1 == 0xE59CF000 and w2 in plt:
+                    plt[sec_va + off] = plt[w2]
+                elif w0 == 0xE59FF000 and w1 in plt:
+                    plt[sec_va + off] = plt[w1]
+
+        elif arch in ('sh3', 'sh4'):
+            # WinCE SH3/SH4 IAT thunk:
+            #   mov.l @(disp, pc), r0   (0xD0XX)
+            #   mov.l @r0, r0           (0x6002)
+            #   jmp   @r0               (0x402B)
+            #   nop                     (0x0009)
+            for off in range(0, n - 5, 2):
+                w0, w1, w2 = struct.unpack_from("<HHH", sec_data, off)
+                if (w0 & 0xFF00) == 0xD000 and w1 == 0x6002 and w2 == 0x402B:
+                    stub_va = sec_va + off
+                    lit_va = ((stub_va + 4) & ~3) + ((w0 & 0xFF) << 2)
+                    lit_off = lit_va - sec_va
+                    if 0 <= lit_off <= n - 4:
+                        iat_va = struct.unpack_from("<I", sec_data, lit_off)[0]
+                        if iat_va in plt:
+                            plt[stub_va] = plt[iat_va]
+
+        elif arch == 'x86_32':
+            # Win32/WinCE x86 IAT thunk: FF 25 <abs32>  (jmp dword ptr [iat_va])
+            pos = 0
+            while pos <= n - 6:
+                idx = sec_data.find(b"\xff\x25", pos)
+                if idx < 0 or idx > n - 6:
+                    break
+                iat_va = struct.unpack_from("<I", sec_data, idx + 2)[0]
+                if iat_va in plt:
+                    plt[sec_va + idx] = plt[iat_va]
+                pos = idx + 2
+
+        elif arch == 'x86_64':
+            # Win64 IAT thunk: FF 25 <rel32>  (jmp qword ptr [rip + rel32])
+            pos = 0
+            while pos <= n - 6:
+                idx = sec_data.find(b"\xff\x25", pos)
+                if idx < 0 or idx > n - 6:
+                    break
+                rel32 = struct.unpack_from("<i", sec_data, idx + 2)[0]
+                stub_va = sec_va + idx
+                iat_va = stub_va + 6 + rel32
+                if iat_va in plt:
+                    plt[stub_va] = plt[iat_va]
+                pos = idx + 2
+
+        elif arch == 'mips32':
+            # WinCE MIPS32 IAT thunk: lui $t0, hi; lw $t0, lo($t0); jr $t0
+            for off in range(0, n - 11, 4):
+                w0, w1, w2 = struct.unpack_from("<III", sec_data, off)
+                if (w0 >> 26) == 0x0F and (w1 >> 26) == 0x23 and (w2 & 0xFC1FFFFF) == 0x00000008:
+                    rt0 = (w0 >> 16) & 0x1F
+                    rs1 = (w1 >> 21) & 0x1F
+                    rt1 = (w1 >> 16) & 0x1F
+                    rs2 = (w2 >> 21) & 0x1F
+                    if rt0 == rs1 and rt1 == rs2:
+                        hi = (w0 & 0xFFFF) << 16
+                        lo = w1 & 0xFFFF
+                        if lo & 0x8000:
+                            lo -= 0x10000
+                        iat_va = (hi + lo) & 0xFFFFFFFF
+                        if iat_va in plt:
+                            plt[sec_va + off] = plt[iat_va]
+
+
 class BinaryContext:
     """
     Pre-computed binary context. One object = complete working context for a
@@ -333,22 +548,12 @@ class BinaryContext:
         """
         data = Path(path).read_bytes()
 
-        # Detect non-ELF formats early so callers aren't silently misled by an
-        # empty context.  Known magic bytes that are NOT ELF:
+        # Detect unsupported container formats early so callers aren't silently
+        # misled by an empty context. (XCOFF32/64 and Mach-O are natively supported.)
         _NON_ELF = {
             b'FOR1': 'Erlang BEAM bytecode',
             b'PK\x03\x04': 'ZIP/JAR/APK archive',
-            b'\xca\xfe\xba\xbe': 'Mach-O fat binary',
-            b'\xce\xfa\xed\xfe': 'Mach-O 32-bit',
-            b'\xcf\xfa\xed\xfe': 'Mach-O 64-bit',
-            # IBM AIX installp package (BFF format). Contains AIX .a static libs and
-            # XCOFF32/64 binaries for AIX, not Linux ELFs.  lief.parse() silently returns
-            # None or logs parse errors on these. Magic: 0x09006bea (big-endian u32).
-            b'\x09\x00\x6b\xea': 'AIX BFF (installp) package — no Linux ELF content',
-            # IBM XCOFF32 object file (RS/6000, AIX). lief.parse() either silently returns
-            # None or logs noise. Magic: 0x01df (big-endian u16 at offset 0).
-            # Note: XCOFF64 uses 0x01f7; BinaryContext.build_xcoff() handles that path.
-            b'\x01\xdf': 'XCOFF32 object file (AIX RS/6000) — use build_xcoff() instead',
+            b'\x09\x00\x6b\xea': 'AIX BFF (installp) package — extract members with ablation bff',
         }
         for magic, label in _NON_ELF.items():
             if data[:len(magic)] == magic:
@@ -889,6 +1094,13 @@ class BinaryContext:
             if is_dos_sys(data):
                 return cls._build_dos_sys(data, path, sha)
 
+        if len(data) >= 20 and data[:2] in (b'\x01\xdf', b'\x01\xf7', b'\x01\xef'):
+            return cls._build_xcoff(data, path, sha)
+        if len(data) >= 78 and data[:4] != b'\x7fELF' and data[:2] != b'MZ':
+            from ablation.parsers.palmos_prc import is_palmos_prc
+
+            if is_palmos_prc(data):
+                return cls._build_palmos_prc(data, path, sha)
         if len(data) >= 28:
             from ablation.analyzers.macho_loader import is_macho_or_fat
 
@@ -1338,44 +1550,7 @@ class BinaryContext:
                 pass
 
     def _extract_plt_arm32(self, binary) -> None:
-        # Parse .rel.plt (8-byte entries: r_offset:u32 + r_info:u32)
-        sym_names: List[str] = []
-        try:
-            rel_plt = binary.get_section(".rel.plt")
-            if rel_plt:
-                rel_data = bytes(rel_plt.content)
-                for off in range(0, len(rel_data) - 7, 8):
-                    r_offset, r_info = struct.unpack_from("<II", rel_data, off)
-                    sym_idx = r_info >> 8
-                    try:
-                        sym = binary.dynamic_symbols[sym_idx]
-                        sym_names.append(sym.name if sym.name else "")
-                    except Exception:
-                        sym_names.append("")
-        except Exception:
-            pass
-
-        if sym_names:
-            plt_sec = binary.get_section(".plt")
-            if plt_sec:
-                plt_va = int(plt_sec.virtual_address)
-                # PLT[0] is 20-byte resolver; each stub is 12 bytes
-                for i, name in enumerate(sym_names):
-                    if name:
-                        stub_va = plt_va + 20 + i * 12
-                        self.plt[stub_va] = name
-                return
-
-        # Fallback: JUMP_SLOT relocations give GOT addresses; use as plt entries
-        try:
-            for rel in binary.relocations:
-                if not rel.has_symbol:
-                    continue
-                rtype = str(getattr(rel, 'type', ''))
-                if 'JUMP_SLOT' in rtype and rel.symbol.name:
-                    self.plt[rel.address] = rel.symbol.name
-        except Exception:
-            pass
+        self.plt.update(extract_arm32_plt(binary))
 
     def _extract_plt_ppc64le(self, binary) -> None:
         # PPC64le ELF V2: PLT stubs live in .text (not a separate .plt section).
@@ -3870,6 +4045,7 @@ class BinaryContext:
 
         ctx.arch = xb.arch
         ctx.base_va = 0
+        ctx._xcoff_binary = xb
 
         # Exports: code_va (descriptor-resolved) preferred; fall back to descriptor VA.
         # Kernel extension exports that are zero-filled (patched by kload at runtime)
@@ -4067,6 +4243,9 @@ class BinaryContext:
         for ext in image.hdrr_externals:
             if ext.name and ext.value and ext.st in (6, 14):
                 ctx.exports.setdefault(ext.name, ext.value)
+        for proc in image.procedures:
+            if proc.name and proc.begin_va:
+                ctx.exports.setdefault(proc.name, proc.begin_va)
         for sym in image.dynsym:
             if not sym.name:
                 continue
@@ -5849,22 +6028,101 @@ class BinaryContext:
         ctx.arch = 'm88k'
         ctx.base_va = binary.text_start
         ctx.plt = dict(binary.plt)
+        ctx.exports = dict(getattr(binary, 'exports', {}) or {})
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
         for section in binary.sections:
             if section.name in ('.rodata', '.data') and section.data:
                 _extract_strings_into(section.data, section.vaddr, ctx.strings)
         decoder = M88kDecoder(binary)
-        ctx.func_starts = sorted(decoder.function_starts())
-        edges: List[Tuple[int, int, str]] = []
+        starts_set = set(decoder.function_starts())
         text = binary.text
+        if text is not None:
+            for eva in ctx.exports.values():
+                if text.contains_va(eva) and (eva & 3) == 0:
+                    starts_set.add(eva)
+        ctx.func_starts = sorted(starts_set)
+        edges: List[Tuple[int, int, str]] = []
         if text is not None:
             va = text.vaddr
             while text.contains_va(va):
                 instruction = decoder.decode_word(text.read_word(va), va)
                 if instruction.is_call and instruction.branch_target is not None:
                     owner = ctx.func_starts[bisect.bisect_right(ctx.func_starts, va) - 1] if ctx.func_starts and ctx.func_starts[0] <= va else va
-                    label = ctx.plt.get(instruction.branch_target, f'sub_{instruction.branch_target:08x}')
-                    edges.append((owner, instruction.branch_target, label))
+                    tgt = instruction.branch_target
+                    label = ctx.plt.get(tgt) or va_to_export.get(tgt) or f'sub_{tgt:08x}'
+                    edges.append((owner, tgt, label))
                 va += 4
+        ctx.call_edges = edges
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_palmos_prc(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext from a PalmOS m68k .prc resource database (S125 / S124-GAP-4)."""
+        import bisect
+        from ablation.parsers.palmos_prc import parse_palmos_prc
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            prc = parse_palmos_prc(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+
+        ctx.arch = "m68k"
+        ctx.base_va = 0
+
+        code_ranges: List[Tuple[int, int]] = []
+        starts: Set[int] = set()
+        for res in prc.resources:
+            if res.size <= 0 or res.offset + res.size > len(data):
+                continue
+            rbytes = data[res.offset : res.offset + res.size]
+            if res.res_type == "code" and res.res_id >= 1:
+                ctx.exports[f"code_{res.res_id}"] = res.offset
+                starts.add(res.offset)
+                code_ranges.append((res.offset, res.offset + res.size))
+            elif res.res_type in ("tSTR", "tSTL", "tAIN", "tver", "tFRM", "Talt", "data"):
+                _extract_strings_into(rbytes, res.offset, ctx.strings)
+
+        raw_calls: List[Tuple[int, int]] = []
+        try:
+            import capstone
+            cs = capstone.Cs(capstone.CS_ARCH_M68K, capstone.CS_MODE_M68K_000)
+            cs.skipdata = True
+            for lo, hi in code_ranges:
+                for ins in cs.disasm(data[lo:hi], lo):
+                    mn = ins.mnemonic.lower()
+                    if mn in ("bsr", "bsr.s", "bsr.w", "bsr.l", "jsr"):
+                        op = ins.op_str.strip()
+                        if op.startswith("$"):
+                            try:
+                                tgt = int(op[1:], 16)
+                                if lo <= tgt < hi:
+                                    starts.add(tgt)
+                                    raw_calls.append((ins.address, tgt))
+                            except ValueError:
+                                pass
+                        elif op.startswith("0x"):
+                            try:
+                                tgt = int(op, 16)
+                                if lo <= tgt < hi:
+                                    starts.add(tgt)
+                                    raw_calls.append((ins.address, tgt))
+                            except ValueError:
+                                pass
+        except Exception:
+            pass
+
+        ctx.func_starts = sorted(starts)
+        va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
+        edges: List[Tuple[int, int, str]] = []
+        for call_va, tgt in raw_calls:
+            idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+            owner = ctx.func_starts[idx] if idx >= 0 else call_va
+            label = va_to_export.get(tgt, f"sub_{tgt:08x}")
+            edges.append((owner, tgt, label))
         ctx.call_edges = edges
         ctx._build_indices()
         return ctx
@@ -6090,7 +6348,7 @@ class BinaryContext:
         return ctx
 
     def _extract_plt_pe(self, binary) -> None:
-        """IAT map: {absolute_va: import_name} (including ordinal imports and ARM32 thunks)."""
+        """IAT map: {absolute_va: import_name} (including ordinal imports and arch IAT thunks)."""
         base = self.base_va
         try:
             for imp in binary.imports:
@@ -6103,21 +6361,7 @@ class BinaryContext:
                         self.plt[base + entry.iat_address] = nm
         except Exception:
             pass
-        if self.arch == 'arm32' and self.plt:
-            try:
-                for sec in binary.sections:
-                    if not (sec.characteristics & 0x20000000):
-                        continue
-                    sec_data = bytes(sec.content)
-                    sec_va = base + int(sec.virtual_address)
-                    for off in range(0, len(sec_data) - 11, 4):
-                        w0, w1, w2 = struct.unpack_from("<III", sec_data, off)
-                        if w0 == 0xE59FC000 and w1 == 0xE59CF000 and w2 in self.plt:
-                            self.plt[sec_va + off] = self.plt[w2]
-                        elif w0 == 0xE59FF000 and w1 in self.plt:
-                            self.plt[sec_va + off] = self.plt[w1]
-            except Exception:
-                pass
+        _alias_pe_iat_thunks(self.arch, base, binary, self.plt)
 
     def _extract_exports_pe(self, binary) -> None:
         """Export map: {name: absolute_va}."""
