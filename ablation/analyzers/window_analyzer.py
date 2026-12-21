@@ -1993,9 +1993,29 @@ class WindowAnalyzer:
             pass
 
     def _build_plt_x86_32(self, binary, got_to_sym: Dict[int, str]) -> None:
-        # i386 PLT: each stub is 16 bytes, first stub is PLT[0] trampoline (skip it).
-        # Stub n: ff 25 <abs_got_va 4 bytes> (JMP [abs_addr]) or push + jmp pattern.
-        for sec_name in (".plt",):
+        # i386 PLT: 16-byte stubs supporting both non-PIC (`ff 25 <abs32>`) and
+        # PIC shared-library (`ff a3 <disp32>`, jmp dword ptr [ebx + disp32]),
+        # with optional CET `endbr32` (f3 0f 1e fb) prefix.
+        got_base: Optional[int] = None
+        try:
+            if _LIEF_OK:
+                pltgot_entry = binary.get(lief.ELF.DynamicEntry.TAG.PLTGOT)
+                if pltgot_entry is not None and int(pltgot_entry.value) > 0:
+                    got_base = int(pltgot_entry.value)
+        except Exception:
+            pass
+        if got_base is None:
+            for gname in (".got.plt", ".got"):
+                try:
+                    gsec = binary.get_section(gname)
+                except Exception:
+                    gsec = None
+                if gsec is not None and int(gsec.virtual_address) > 0:
+                    got_base = int(gsec.virtual_address)
+                    break
+
+        _ENDBR32 = b'\xf3\x0f\x1e\xfb'
+        for sec_name in (".plt.sec", ".plt", ".plt.got"):
             try:
                 sec = binary.get_section(sec_name)
             except Exception:
@@ -2004,15 +2024,25 @@ class WindowAnalyzer:
                 continue
             sec_data = bytes(sec.content)
             sec_va = sec.virtual_address
-            # PLT[0] is the lazy-bind trampoline (16 bytes); skip it
-            for off in range(16, len(sec_data), 16):
+            start_off = 16 if sec_name == ".plt" else 0
+            for off in range(start_off, len(sec_data), 16):
                 stub_va = sec_va + off
                 chunk = sec_data[off:off + 16]
                 if len(chunk) < 6:
                     break
-                # JMP [abs_addr]: ff 25 xx xx xx xx
-                if chunk[:2] == b'\xff\x25':
-                    got_va = struct.unpack_from("<I", chunk, 2)[0]
+                pos = 4 if chunk[:4] == _ENDBR32 else 0
+                if len(chunk) < pos + 6:
+                    continue
+                op = chunk[pos:pos + 2]
+                # Non-PIC JMP [abs_addr]: ff 25 xx xx xx xx
+                if op == b'\xff\x25':
+                    got_va = struct.unpack_from("<I", chunk, pos + 2)[0]
+                    if got_va in got_to_sym:
+                        self.plt[stub_va] = got_to_sym[got_va]
+                # PIC ET_DYN JMP [ebx + disp32]: ff a3 xx xx xx xx
+                elif op == b'\xff\xa3' and got_base is not None:
+                    disp = struct.unpack_from("<i", chunk, pos + 2)[0]
+                    got_va = (got_base + disp) & 0xFFFFFFFF
                     if got_va in got_to_sym:
                         self.plt[stub_va] = got_to_sym[got_va]
 

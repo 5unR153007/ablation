@@ -3079,8 +3079,8 @@ def main():
     p_macho.set_defaults(func=cmd_macho)
 
     # ibm-zos
-    p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, SMP/E, DB2 DBRM, Compiled REXX, S/390 load module, OMF object deck, SECEX, and side-deck analysis')
-    p_zos.add_argument('arguments', nargs=argparse.REMAINDER, help='netdata-list, smpe-info, dbrm-inspect, rexx-info, image-info, disassemble, functions, callgraph, obj-link, secex-info, or sid-* arguments')
+    p_zos = sub.add_parser('ibm-zos', help='IBM z/OS NETDATA, AMATERSE/TRSMAIN, SMP/E (+ GIMDTS), DB2 DBRM, Compiled REXX, S/390 load module, OMF object deck, SECEX, and side-deck analysis')
+    p_zos.add_argument('arguments', nargs=argparse.REMAINDER, help='netdata-list, terse-info, terse-extract, smpe-inspect, smpe-extract, dbrm-inspect, rexx-info, image-info, disasm, functions, callgraph, obj-link, secex-info, or sid arguments')
     p_zos.set_defaults(func=cmd_ibm_zos)
 
     # ibm-timi

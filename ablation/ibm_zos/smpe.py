@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +21,9 @@ from .objdeck import CARD_SIZE, ObjectModule, is_object_deck, parse_object_decks
 
 
 SMPE_PREFIX = b"\x4e\x4e"  # EBCDIC "++"
+GIMDTS_MAGIC = b"\x5b\x5b\x00\xc7\xc9\xd4\xc4\xe3\xe2\x40\x40\xc6\xd6\xd9\xd4\xc1"  # "$$\x00GIMDTS  FORMA"
+GIMDTS_HEADER_PREFIX = b"\x5b\x5b\x01"  # "$$\x01"
+GIMDTS_CARD_PAYLOAD = 78  # bytes [2:80] per 80-byte F80 continuation card
 SAFE_ELEMENT_NAME = re.compile(r"^[A-Za-z0-9@#$_.-]+$")
 
 SYSMOD_VERBS = frozenset({"PTF", "APAR", "FUNCTION", "USERMOD"})
@@ -54,6 +58,126 @@ class SmpeStatement:
 
 
 @dataclass
+class GimdtsPayload:
+    """Decoded IBM SMP/E GIMDTS ($$\x00GIMDTS  FORMAT) F80 transformed payload."""
+
+    recfm: str
+    lrecl: int
+    blksize: int
+    expected_rdw_bytes: int
+    decoded_rdw_bytes: int
+    record_count: int
+    data: bytes = field(repr=False)
+
+    @property
+    def exact_length_match(self) -> bool:
+        return self.decoded_rdw_bytes == self.expected_rdw_bytes
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+    @property
+    def magic_kind(self) -> str:
+        if self.data[:4] == b"PK\x03\x04":
+            return "zip_jar"
+        if len(self.data) > 265 and self.data[257:262] == b"ustar":
+            return "ustar_tar"
+        if self.data[:2] == b"\x1f\x8b":
+            return "gzip"
+        if self.data[:4] == b"\x7fELF":
+            return "elf"
+        return "ebcdic_or_binary"
+
+    def to_dict(self) -> dict:
+        return {
+            "recfm": self.recfm,
+            "lrecl": self.lrecl,
+            "blksize": self.blksize,
+            "expected_rdw_bytes": self.expected_rdw_bytes,
+            "decoded_rdw_bytes": self.decoded_rdw_bytes,
+            "exact_length_match": self.exact_length_match,
+            "record_count": self.record_count,
+            "decoded_size": len(self.data),
+            "decoded_sha256": self.sha256,
+            "magic_kind": self.magic_kind,
+        }
+
+
+def is_gimdts_stream(data: bytes) -> bool:
+    """Return True if data starts with an IBM SMP/E GIMDTS F80 transformation header."""
+    return (
+        len(data) >= 2 * CARD_SIZE
+        and len(data) % CARD_SIZE == 0
+        and data[: len(GIMDTS_MAGIC)] == GIMDTS_MAGIC
+        and data[CARD_SIZE : CARD_SIZE + 3] == GIMDTS_HEADER_PREFIX
+    )
+
+
+def decode_gimdts(data: bytes) -> GimdtsPayload:
+    """Decode an IBM SMP/E GIMDTS F80 payload into its original binary/text bytes.
+
+    Card 0 holds ``$$\x00GIMDTS  FORMAT``, card 1 holds ``$$\x01`` + 3-byte EBCDIC
+    RECFM + big-endian uint32 ``(lrecl, blksize, total_rdw_bytes)``, and cards 2+
+    pack 78 bytes/card (columns 3..80). Each packed record begins with a 2-byte
+    big-endian length prefix that never splits across a 78-byte card boundary
+    (leaving a single 0x00 pad byte when ``pos % 78 == 77``). For ``RECFM=V*``,
+    each record begins with a 4-byte z/OS RDW ``(rec_len, 0x0000)`` stripped when
+    reconstructing raw HFS/binary payloads.
+    """
+    if not is_gimdts_stream(data):
+        raise FormatError("payload does not begin with a valid IBM GIMDTS F80 header")
+
+    hdr = data[CARD_SIZE : 2 * CARD_SIZE]
+    recfm = hdr[3:6].decode("cp037", errors="replace").strip() or "V"
+    lrecl, blksize, expected_rdw_bytes = struct.unpack_from(">III", hdr, 6)
+
+    stream = bytearray()
+    for off in range(2 * CARD_SIZE, len(data), CARD_SIZE):
+        stream.extend(data[off + 2 : off + CARD_SIZE])
+
+    pos = 0
+    stream_len = len(stream)
+    decoded_rdw_bytes = 0
+    record_count = 0
+    out = bytearray()
+
+    while pos + 2 <= stream_len and decoded_rdw_bytes < expected_rdw_bytes:
+        # GIMDTS never splits the 2-byte big-endian length prefix across a 78-byte card boundary.
+        if pos % GIMDTS_CARD_PAYLOAD == GIMDTS_CARD_PAYLOAD - 1:
+            pos += 1
+            continue
+        rec_len = struct.unpack_from(">H", stream, pos)[0]
+        if rec_len == 0:
+            break
+        pos += 2
+        if pos + rec_len > stream_len:
+            raw_rec = bytes(stream[pos:])
+            pos = stream_len
+        else:
+            raw_rec = bytes(stream[pos : pos + rec_len])
+            pos += rec_len
+        decoded_rdw_bytes += len(raw_rec)
+        if recfm.startswith("V") and len(raw_rec) >= 4:
+            rdw_len, rdw_zero = struct.unpack_from(">HH", raw_rec, 0)
+            payload = raw_rec[4:] if (rdw_len == rec_len and rdw_zero == 0) else raw_rec
+        else:
+            payload = raw_rec
+        out.extend(payload)
+        record_count += 1
+
+    return GimdtsPayload(
+        recfm=recfm,
+        lrecl=lrecl,
+        blksize=blksize,
+        expected_rdw_bytes=expected_rdw_bytes,
+        decoded_rdw_bytes=decoded_rdw_bytes,
+        record_count=record_count,
+        data=bytes(out),
+    )
+
+
+@dataclass
 class SmpeElement:
     verb: str
     name: str
@@ -62,6 +186,7 @@ class SmpeElement:
     payload_end_card: int
     payload_bytes: bytes = field(repr=False)
     object_modules: list[ObjectModule] = field(default_factory=list)
+    gimdts: GimdtsPayload | None = None
     parse_error: str | None = None
 
     @property
@@ -88,8 +213,11 @@ class SmpeElement:
             "total_rld_count": sum(len(mod.relocations) for mod in self.object_modules),
             "total_sym_cards": sum(mod.sym_card_count for mod in self.object_modules),
             "total_text_bytes": sum(len(mod.text) for mod in self.object_modules),
+            "is_gimdts": self.gimdts is not None,
             "parse_error": self.parse_error,
         }
+        if self.gimdts is not None:
+            result["gimdts"] = self.gimdts.to_dict()
         if include_objects and self.object_modules:
             result["object_modules"] = [
                 mod.to_dict(include_entries=False) for mod in self.object_modules
@@ -171,6 +299,10 @@ class SmpePackage:
             sum(len(mod.text) for el in sm.elements for mod in el.object_modules)
             for sm in self.sysmods
         )
+        total_gimdts = sum(
+            sum(1 for el in sm.elements if el.gimdts is not None)
+            for sm in self.sysmods
+        )
         parse_errors = [
             {"sysmod": sm.sysmod_id, "element": el.name, "error": el.parse_error}
             for sm in self.sysmods for el in sm.elements if el.parse_error is not None
@@ -183,6 +315,7 @@ class SmpePackage:
             "sysmod_count": len(self.sysmods),
             "element_count": total_elements,
             "mod_count": total_mods,
+            "gimdts_count": total_gimdts,
             "object_module_count": total_omf,
             "total_esd_count": total_esd,
             "total_txt_cards": total_txt,
@@ -424,6 +557,7 @@ def parse_smpe(
         el_name = stmt.primary_operand or f"{stmt.verb}_{len(current.elements):04d}"
 
         object_modules: list[ObjectModule] = []
+        gimdts_payload: GimdtsPayload | None = None
         parse_error: str | None = None
         if parse_objects and stmt.verb == "MOD" and payload_bytes:
             if is_object_deck(payload_bytes):
@@ -436,6 +570,11 @@ def parse_smpe(
                     parse_error = str(exc)
             else:
                 parse_error = "++MOD payload does not begin with an OMF 0x02 card"
+        elif payload_bytes and is_gimdts_stream(payload_bytes):
+            try:
+                gimdts_payload = decode_gimdts(payload_bytes)
+            except FormatError as exc:
+                parse_error = str(exc)
 
         current.elements.append(SmpeElement(
             verb=stmt.verb,
@@ -445,6 +584,7 @@ def parse_smpe(
             payload_end_card=idx,
             payload_bytes=payload_bytes,
             object_modules=object_modules,
+            gimdts=gimdts_payload,
             parse_error=parse_error,
         ))
 
@@ -474,8 +614,9 @@ def extract_smpe(
     package: SmpePackage,
     output_directory: str | Path,
     overwrite: bool = False,
+    decode_gimdts_payloads: bool = False,
 ) -> Path:
-    """Extract SMP/E element payloads and per-MOD OMF decks safely to disk."""
+    """Extract SMP/E element payloads, OMF decks, and optional GIMDTS binaries safely to disk."""
     root = ensure_directory(output_directory)
     write_text(root / "smpe.json", json.dumps(package.to_dict(), indent=2) + "\n", overwrite)
     for sysmod in package.sysmods:
@@ -486,6 +627,11 @@ def extract_smpe(
             suffix = ".obj" if element.verb == "MOD" else ".bin"
             payload_path = sm_dir / f"{idx:03d}-{verb_safe}-{el_safe}{suffix}"
             write_bytes(payload_path, element.payload_bytes, overwrite)
+            if decode_gimdts_payloads and element.gimdts is not None:
+                kind = element.gimdts.magic_kind
+                dec_ext = ".jar" if kind == "zip_jar" else (".tar" if kind == "ustar_tar" else ".decoded.bin")
+                dec_path = sm_dir / f"{idx:03d}-{verb_safe}-{el_safe}{dec_ext}"
+                write_bytes(dec_path, element.gimdts.data, overwrite)
             if element.object_modules:
                 mod_meta_path = sm_dir / f"{idx:03d}-{verb_safe}-{el_safe}.json"
                 write_text(

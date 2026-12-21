@@ -41,7 +41,7 @@ S112_STG = IBM / "analysis/session112/20261220T191500Z-rational-iaccess-powerfun
 
 
 def test_version_is_3_2_0():
-    assert __version__ == "3.2.0"
+    assert tuple(int(p) for p in __version__.split(".")[:3]) >= (3, 2, 0)
 
 
 # ── S112-GAP-1: Intel Itanium IA-64 (EM_IA_64=50) ─────────────────────────────

@@ -20,6 +20,7 @@ from .s390 import S390Decoder
 from .secex import read_secex_header
 from .sid import correlate_functions, read_side_deck
 from .smpe import extract_smpe, is_smpe_stream, parse_smpe, read_smpe
+from .terse import extract_terse, inspect_terse
 
 
 def _print(value):
@@ -217,16 +218,43 @@ def _smpe_inspect(args):
 
 def _smpe_extract(args):
     package = read_smpe(args.input, parse_objects=True)
-    root = extract_smpe(package, args.output, overwrite=args.overwrite)
+    root = extract_smpe(
+        package,
+        args.output,
+        overwrite=args.overwrite,
+        decode_gimdts_payloads=getattr(args, "decode_gimdts", False),
+    )
     payload = package.to_dict(include_objects=False)
     _print({
         "output": str(root),
         "sysmod_count": payload["sysmod_count"],
         "element_count": payload["element_count"],
         "mod_count": payload["mod_count"],
+        "gimdts_count": payload["gimdts_count"],
         "object_module_count": payload["object_module_count"],
         "parse_error_count": payload["parse_error_count"],
     })
+    return 0
+
+
+def _terse_info(args):
+    res = inspect_terse(args.input, preview_bytes=args.preview_bytes)
+    payload = res.to_dict()
+    if args.output:
+        write_text(args.output, json.dumps(payload, indent=2) + "\n", overwrite=True)
+    _print(payload)
+    return 0
+
+
+def _terse_extract(args):
+    meta = extract_terse(
+        args.input,
+        args.output,
+        overwrite=args.overwrite,
+        include_rdw=not args.no_rdw,
+        max_output_bytes=args.max_bytes if args.max_bytes > 0 else None,
+    )
+    _print(meta)
     return 0
 
 
@@ -470,6 +498,8 @@ def build_parser():
         ("dbrm-inspect", _dbrm_inspect, "input"),
         ("secex-info", _secex_info, "input"),
         ("rexx-info", _rexx_info, "input"),
+        ("terse-info", _terse_info, "input"),
+        ("terse-extract", _terse_extract, "input output"),
     )
     for name, handler, arguments in commands:
         sub = subparsers.add_parser(name)
@@ -479,9 +509,20 @@ def build_parser():
             else:
                 sub.add_argument(argument)
         sub.set_defaults(handler=handler)
-    for name in ("netdata-extract", "pipeline", "smpe-extract"):
+    for name in ("netdata-extract", "pipeline", "smpe-extract", "terse-extract"):
         sub = subparsers.choices[name]
         sub.add_argument("--overwrite", action="store_true")
+    subparsers.choices["smpe-extract"].add_argument(
+        "--decode-gimdts",
+        action="store_true",
+        help="also decode $$GIMDTS F80 element payloads into raw .jar/.tar/.bin files",
+    )
+    terse_inf = subparsers.choices["terse-info"]
+    terse_inf.add_argument("--preview-bytes", type=int, default=262144)
+    terse_inf.add_argument("--output")
+    terse_ext = subparsers.choices["terse-extract"]
+    terse_ext.add_argument("--no-rdw", action="store_true")
+    terse_ext.add_argument("--max-bytes", type=int, default=0)
     subparsers.choices["netdata-extract"].add_argument("--dataset")
     subparsers.choices["image-info"].add_argument("--output")
     disasm = subparsers.choices["disasm"]

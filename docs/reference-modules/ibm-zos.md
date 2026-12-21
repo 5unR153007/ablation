@@ -1,7 +1,7 @@
 <a id="ibm-zos-artifact-analysis"></a>
 # IBM z/OS Artifact Analysis
 
-Extract and analyze IBM NETDATA transfers, IEBCOPY PDS/PDSE members (including embedded `0xCA6D0F` IEBCOPY streams inside `INMCOPY` sequential transfers), traditional PDS load modules, `IEWPLMH` program objects, 80-byte S/390 Object Module Format (`OMF` `0x02 ESD`/`TXT`/`RLD`/`SYM`/`END`) decks, IBM SMP/E MCS (`++PTF`/`++APAR`/`++MOD`) decks, and FB80 Binder definition side-decks with `ablation.ibm_zos`. Reconstruct executable images, parse and apply RLD relocations, recover native S/390 functions and call graphs, emit pseudo-C, normalize IBM C++ symbols, and compare builds without external RE tools.
+Extract and analyze IBM NETDATA transfers, IBM `AMATERSE`/`TRSMAIN` (`.TRS` `PACK`/`SPACK`/`NATIVE`) archives, IEBCOPY PDS/PDSE members (including embedded `0xCA6D0F` IEBCOPY streams inside `INMCOPY` sequential transfers), traditional PDS load modules, `IEWPLMH` program objects, 80-byte S/390 Object Module Format (`OMF` `0x02 ESD`/`TXT`/`RLD`/`SYM`/`END`) decks, IBM SMP/E MCS (`++PTF`/`++APAR`/`++MOD`/`++HFS` + `GIMDTS` F80 transformed payloads) decks, and FB80 Binder definition side-decks with `ablation.ibm_zos`. Reconstruct executable images, parse and apply RLD relocations, recover native S/390 functions and call graphs, emit pseudo-C, normalize IBM C++ symbols, and compare builds without external RE tools.
 
 The toolchain is offline and Python-standard-library-only. It does not import or invoke Capstone, Ghidra, Radare2, `xmi`, or another extractor, disassembler, or decompiler.
 
@@ -69,7 +69,8 @@ flowchart TD
 | IEBCOPY PDS/PDSE | Direct `INMUTILN=IEBCOPY` and embedded `0xCA6D0F` `COPYR1` streams inside `INMCOPY` `PS/VS` transfers, primary reconstruction, TTR aliases, and raw extraction | Bounds are checked; aliases need one primary target |
 | Traditional PDS load module | CESD, IDR, TEXT, control/RLD records, EOM, symbols, and mappings | Text is preserved; RLD application is a separate optional operation |
 | S/390 80-byte OMF object deck | Single or concatenated `0x02` `ESD`/`TXT`/`RLD`/`SYM`/`END` decks (`SD`/`LD`/`ER`/`PC`/`CM`/`PR`/`WX`, `END` `len28` CSECT override, IDR compiler stamps, binder control cards) | Multi-module concatenated streams require `obj-inspect`/`obj-disasm`; single decks convert directly to `LoadImage` (`OMF_OBJ`) |
-| IBM SMP/E MCS (`++PTF`/`++APAR`) | 80-byte CP037 MCS headers (`++VER`, `++IF`, `++HOLD`, nested `/* ... */` comments) and inline elements (`++MOD`, `++MAC`, `++DATA*`, `++JCLIN`, `++SAMP`, `++SRCUPD`) | `++DATA` DB2 DBRM payloads decode natively via `dbrm-inspect`; other non-OMF `++DATA` payloads remain raw bytes |
+| IBM SMP/E MCS (`++PTF`/`++APAR`) | 80-byte CP037 MCS headers (`++VER`, `++IF`, `++HOLD`, nested `/* ... */` comments), inline elements (`++MOD`, `++MAC`, `++HFS`, `++DATA*`, `++JCLIN`, `++SAMP`, `++SRCUPD`), and pure-stdlib `$$\x00GIMDTS  FORMAT` F80 binary payload decoding (`decode_gimdts()`, `smpe-extract --decode-gimdts`, preserving 78-byte card-boundary padding and stripping `RECFM=V*` RDWs into raw `.jar`/`.tar`/binary payloads) | `++DATA` DB2 DBRM payloads decode natively via `dbrm-inspect`; `GIMDTS` payloads decode cleanly to original bytes; other raw `++DATA` payloads remain raw bytes |
+| IBM `AMATERSE` / `TRSMAIN` (`.TRS`) | Pure-stdlib 6-byte and 12-byte header parser and 12-bit code-stream decompressor (`ablation/ibm_zos/terse.py`: `0x01` Native `8969A5`, `0x02` `PACK` sequential, `0x05` `SPACK` sequential, `0x07` `PACK` PDS/PDSE, `0x09` `SPACK` PDS/PDSE; `RECFM=F/FB/V/VB`, optional RDW framing, streaming extraction & bounded preview) | Strictly validates header flags/record lengths and rejects self-referencing SPACK tree nodes or truncated bitstreams fail-closed |
 | IBM DB2 DBRM (`++DATA` / standalone) | 160-byte `DBRM` header (`user_id`, `program_name`, 8-byte `CONTOKEN`, language code), 80-byte card-aligned SQL statement records (`sect_no`, `stmt_no`, CP037 SQL text, verb classification), and binary host-variable descriptors (`sql_offset`, IN/OUT direction, `data_len`, IBM DB2 `SQLTYPE`, CP037 host-variable name) | Static structure and SQL recovery only; no DB2 catalog execution or bind claim |
 | RLD entries | Full eight-byte and repeated-pointer four-byte entries, including continuation across records | External targets and invalid ranges remain explicit |
 | `IEWPLMH` program object | `IEWPSEGM`, LMH type-7 fallback, and `IEWBXLF NAME` inventories | Fallback entry is `null`; name records do not imply addresses |
@@ -105,7 +106,9 @@ Run from the Ablation repository root. No package installation or external RE to
 | Inventory opcode coverage | `python3 -m ablation.ibm_zos opcode-inventory PROGRAM.bin REPORT.json` |
 | Run extraction and analysis together | `python3 -m ablation.ibm_zos pipeline INPUT.xmit OUTPUT_DIR --deep --cfg` |
 | Inspect an SMP/E PTF/APAR deck | `python3 -m ablation.ibm_zos smpe-inspect INPUT.ptf --summary-only` |
-| Extract SMP/E elements and `++MOD` decks | `python3 -m ablation.ibm_zos smpe-extract INPUT.ptf OUTPUT_DIR` |
+| Extract SMP/E elements, `++MOD` decks & decoded `GIMDTS` payloads | `python3 -m ablation.ibm_zos smpe-extract INPUT.ptf OUTPUT_DIR [--decode-gimdts]` |
+| Inspect an IBM `AMATERSE`/`TRSMAIN` `.TRS` archive | `python3 -m ablation.ibm_zos terse-info INPUT.trs [--preview-bytes 262144]` |
+| Stream-decompress an IBM `AMATERSE`/`TRSMAIN` `.TRS` archive | `python3 -m ablation.ibm_zos terse-extract INPUT.trs OUTPUT.bin [--overwrite] [--no-rdw] [--max-bytes N]` |
 | Inspect standalone or `++MOD` OMF decks | `python3 -m ablation.ibm_zos obj-inspect INPUT [--mod NAME]` |
 | Disassemble or inventory an OMF module | `python3 -m ablation.ibm_zos obj-disasm INPUT [--mod NAME] [--module 0] [--inventory]` |
 | Statically link multi-CSECT OMF decks | `python3 -m ablation.ibm_zos obj-link INPUT [--mod NAME] [--base 0x10000]` |

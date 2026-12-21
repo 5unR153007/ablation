@@ -28,6 +28,7 @@ Invalidation: SHA256 mismatch triggers rebuild.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import ctypes
 import hashlib
@@ -1778,14 +1779,23 @@ class BinaryContext:
         self.func_starts = sorted(starts)
 
     def _extract_strings(self, binary) -> None:
-        for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1"):
+        for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1", ".data"):
             try:
                 sec = binary.get_section(sec_name)
             except Exception:
                 sec = None
             if not sec:
                 continue
-            _extract_strings_into(bytes(sec.content), sec.virtual_address, self.strings)
+            if sec_name == ".data":
+                # Keep .rodata/.rdata entries intact on ET_REL objects where both
+                # sections report virtual_address == 0, while matching WindowAnalyzer
+                # coverage on linked executables and shared libraries.
+                tmp: Dict[int, str] = {}
+                _extract_strings_into(bytes(sec.content), sec.virtual_address, tmp)
+                for va, text in tmp.items():
+                    self.strings.setdefault(va, text)
+            else:
+                _extract_strings_into(bytes(sec.content), sec.virtual_address, self.strings)
         # Fallback: scan readable LOAD segments when section names are unavailable
         # (e.g. PS3 SELF→ELF where shstrtab is zeroed by scetool).
         if not self.strings and _LIEF_OK:
@@ -2087,6 +2097,17 @@ class BinaryContext:
             self._build_call_graph_sequential(data, binary)
             return
 
+        # Unlinked ELF ET_REL object files / Linux kernel modules carry placeholder
+        # 0xE8/0xE9 disp32 operands (-4) resolved by .rel.text / .rela.text PC32/PLT32
+        # relocations. Recover those call edges directly from relocations + symtab.
+        try:
+            ft_str = str(getattr(binary.header, "file_type", ""))
+        except Exception:
+            ft_str = ""
+        if ft_str.endswith(".REL") or ft_str == "REL":
+            if self._build_call_graph_et_rel(binary):
+                return
+
         text_sec = binary.get_section(".text")
         if not text_sec:
             return
@@ -2152,6 +2173,114 @@ class BinaryContext:
             edges.append((int(owner_va), int(target_va), label))
 
         self.call_edges = edges
+
+    def _build_call_graph_et_rel(self, binary) -> bool:
+        """Resolve call edges on unlinked ELF ET_REL objects and kernel modules.
+
+        Scans .rel.text / .rela.text PC32/PLT32 relocations whose preceding .text
+        opcode is 0xE8 (call rel32) or 0xE9 (tail-call jmp rel32), mapping internal
+        .text targets to their symbol VAs and external undefined symbols to
+        deterministic synthetic PLT entries in ``self.plt``.
+        """
+        try:
+            text_sec = binary.get_section(".text")
+        except Exception:
+            text_sec = None
+        if not text_sec:
+            return False
+
+        sec_data = bytes(text_sec.content)
+        sec_va = int(text_sec.virtual_address)
+        if len(sec_data) < 5:
+            return False
+
+        func_starts = self.func_starts
+        va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        is_64 = self.arch in ("x86_64", "arm64", "ppc64", "ppc64le", "s390x", "sparc64", "mips64")
+        ext_base = 0xFFFFFFFE00000000 if is_64 else 0xFE000000
+        ext_va_by_name: Dict[str, int] = {}
+
+        edges: List[Tuple[int, int, str]] = []
+        reloc_sites: Set[int] = set()
+
+        try:
+            rels = list(binary.relocations)
+        except Exception:
+            rels = []
+
+        for rel in rels:
+            rsec = getattr(rel, "section", None)
+            if rsec is None or getattr(rsec, "name", "") != ".text":
+                continue
+            rtype = str(getattr(rel, "type", ""))
+            if "PC32" not in rtype and "PLT32" not in rtype:
+                continue
+            rel_off = int(rel.address) - sec_va
+            if rel_off < 1 or rel_off + 4 > len(sec_data):
+                continue
+            if sec_data[rel_off - 1] not in (0xE8, 0xE9):
+                continue
+
+            site_va = sec_va + rel_off - 1
+            if func_starts:
+                idx = bisect.bisect_right(func_starts, site_va) - 1
+                owner_va = func_starts[idx] if idx >= 0 else site_va
+            else:
+                owner_va = site_va
+
+            sym = getattr(rel, "symbol", None)
+            if sym is None:
+                continue
+            sym_name = getattr(sym, "name", "") or ""
+            sym_sec = getattr(sym, "section", None)
+            if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                target_va = sec_va + int(getattr(sym, "value", 0))
+                label = sym_name or va_to_export.get(target_va, "")
+            elif sym_name:
+                target_va = ext_va_by_name.get(sym_name)
+                if target_va is None:
+                    target_va = ext_base + len(ext_va_by_name) * 4
+                    ext_va_by_name[sym_name] = target_va
+                    self.plt[target_va] = sym_name
+                label = sym_name
+            else:
+                continue
+
+            reloc_sites.add(site_va)
+            edges.append((int(owner_va), int(target_va), label))
+
+        if not edges:
+            return False
+
+        # Preserve any non-relocated intra-.text direct 0xE8 calls (if present).
+        if _NUMPY_OK and func_starts:
+            buf = np.frombuffer(sec_data, dtype=np.uint8)
+            cand_pos = np.where(buf[:-4] == 0xE8)[0]
+            if len(cand_pos):
+                idx = cand_pos[:, None] + np.array([1, 2, 3, 4], dtype=np.intp)
+                disp_bytes = buf[idx]
+                disp_u32 = (
+                    disp_bytes[:, 0].astype(np.uint32)
+                    | (disp_bytes[:, 1].astype(np.uint32) << 8)
+                    | (disp_bytes[:, 2].astype(np.uint32) << 16)
+                    | (disp_bytes[:, 3].astype(np.uint32) << 24)
+                )
+                disp_i32 = disp_u32.view(np.int32)
+                site_vas = _va_to_i64(sec_va) + cand_pos.astype(np.int64)
+                target_vas = site_vas + np.int64(5) + disp_i32.astype(np.int64)
+                func_arr = _va_arr_to_i64(func_starts)
+                hi = np.minimum(np.searchsorted(func_arr, target_vas), len(func_arr) - 1)
+                valid = func_arr[hi] == target_vas
+                for sv, tv in zip(site_vas[valid].tolist(), target_vas[valid].tolist()):
+                    if sv in reloc_sites:
+                        continue
+                    oi = bisect.bisect_right(func_starts, sv) - 1
+                    owner_va = func_starts[oi] if oi >= 0 else sv
+                    label = self.plt.get(tv, "") or va_to_export.get(tv, "")
+                    edges.append((int(owner_va), int(tv), label))
+
+        self.call_edges = edges
+        return True
 
     def _build_call_graph_ppc(self, data: bytes, binary) -> None:
         """PPC32 BE / PPC64le call graph via numpy BL scan.
