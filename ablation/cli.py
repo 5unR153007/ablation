@@ -3115,7 +3115,7 @@ def main():
 
     # pkg
     p_pkg = sub.add_parser('pkg', help='Pure-stdlib RPM, DEB, SVR4 datastream, PKZIP Method 6 Implode, Zstandard (.zst), HP-UX shar, and safe sparse-tar bomb-guard analyzer')
-    p_pkg.add_argument('arguments', nargs=argparse.REMAINDER, help='rpm-info, rpm-extract, deb-info, deb-extract, svr4-info, svr4-extract, zip-info, zip-extract, shar-info, or tar-audit arguments')
+    p_pkg.add_argument('arguments', nargs=argparse.REMAINDER, help='rpm-info, rpm-extract, deb-info, deb-extract, svr4-info, svr4-extract, zip-info, zip-extract, omf-info, shar-info, or tar-audit arguments')
     p_pkg.set_defaults(func=cmd_pkg)
 
     # sfx

@@ -103,6 +103,11 @@ def _classify_cfg_insn(mnem: str, ops: str) -> Tuple[bool, bool, bool, bool]:
     """
     m = mnem.lower().rstrip(".")
     base = m[:-2] if m.endswith(".n") else m
+    # Normalize m68k size suffixes (.b/.w/.l/.s) and SuperH delay-slot (/s)
+    if base.endswith("/s"):
+        base = base[:-2]
+    elif len(base) > 2 and base[-2] == "." and base[-1] in ("b", "w", "l", "s") and base not in ("br.ret", "br.call", "brl.call"):
+        base = base[:-2]
     clean_ops = ops.split(";", 1)[0].strip().lower()
 
     is_parisc_call = (

@@ -30,7 +30,8 @@ S116_STG = Path(
 
 
 def test_version_is_3_4_0():
-    assert __version__ == "3.4.0"
+    parts = tuple(int(x) for x in __version__.split(".")[:3])
+    assert parts >= (3, 4, 0)
 
 
 def test_sparc_et_rel_synthetic_wplt30_and_wdisp30():

@@ -595,6 +595,127 @@ def parse_lx(data: bytes, source: str = "<bytes>") -> LxImage:
     )
 
 
+def decompress_iterdata1_page(src: bytes, page_size: int = 4096) -> bytes:
+    """Decompress an OS/2 LX ITERATED (page_flags == 1) page (EXEPACK1 RLE format)."""
+    if len(src) < 2:
+        return b""
+    out = bytearray()
+    pos = 0
+    n = len(src)
+    while pos + 4 <= n and len(out) < page_size:
+        n_iter, n_bytes = struct.unpack_from("<HH", src, pos)
+        pos += 4
+        if n_iter == 0 or n_bytes == 0 or pos + n_bytes > n:
+            break
+        unit = src[pos : pos + n_bytes]
+        pos += n_bytes
+        for _ in range(n_iter):
+            if len(out) >= page_size:
+                break
+            out.extend(unit)
+    return bytes(out[:page_size])
+
+
+def decompress_exepack2_page(src: bytes, page_size: int = 4096) -> bytes:
+    """Decompress an OS/2 Warp LX COMPRESSED / ITERDATA2 (page_flags == 5) EXEPACK2 page."""
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n and len(out) < page_size:
+        b0 = src[i]
+        ctl = b0 & 0x03
+        if ctl == 0:
+            cnt = b0 >> 2
+            i += 1
+            if cnt == 0:
+                if i >= n:
+                    break
+                rlen = src[i]
+                i += 1
+                if rlen == 0 or i >= n:
+                    break
+                val = src[i]
+                i += 1
+                out.extend(bytes([val]) * min(rlen, page_size - len(out)))
+            else:
+                chunk = src[i : min(n, i + cnt)]
+                out.extend(chunk[: page_size - len(out)])
+                i += cnt
+        elif ctl == 1:
+            if i + 2 > n:
+                break
+            w = src[i] | (src[i + 1] << 8)
+            i += 2
+            lits = (w >> 2) & 0x03
+            mlen = ((w >> 4) & 0x07) + 3
+            dist = w >> 7
+            if lits:
+                out.extend(src[i : min(n, i + lits)][: page_size - len(out)])
+                i += lits
+            if dist <= 0 or dist > len(out):
+                break
+            for _ in range(mlen):
+                if len(out) >= page_size:
+                    break
+                out.append(out[-dist])
+        elif ctl == 2:
+            if i + 2 > n:
+                break
+            w = src[i] | (src[i + 1] << 8)
+            i += 2
+            mlen = ((w >> 2) & 0x03) + 3
+            dist = w >> 4
+            if dist <= 0 or dist > len(out):
+                break
+            for _ in range(mlen):
+                if len(out) >= page_size:
+                    break
+                out.append(out[-dist])
+        else:  # ctl == 3
+            if i + 3 > n:
+                break
+            v = src[i] | (src[i + 1] << 8) | (src[i + 2] << 16)
+            i += 3
+            lits = (v >> 2) & 0x0F
+            mlen = (v >> 6) & 0x3F
+            dist = v >> 12
+            if lits:
+                out.extend(src[i : min(n, i + lits)][: page_size - len(out)])
+                i += lits
+            if dist <= 0 or dist > len(out):
+                break
+            for _ in range(mlen):
+                if len(out) >= page_size:
+                    break
+                out.append(out[-dist])
+    return bytes(out[:page_size])
+
+
+def reconstruct_lx_object_bytes(data: bytes, lx: LxImage, obj: LxObject) -> bytes:
+    """Reconstruct contiguous virtual bytes for *obj*, decoding VALID (0), ITERATED (1),
+    ZERO_FILL (3), and OS/2 Warp EXEPACK2 COMPRESSED (5) pages."""
+    page_size = int(lx.header.get("page_size", 4096) or 4096)
+    data_pages_off = int(lx.header.get("data_pages_offset", 0) or 0)
+    buf = bytearray()
+    start_idx = obj.page_table_index - 1
+    for pi in range(start_idx, min(len(lx.pages), start_idx + obj.page_table_entries)):
+        pg = lx.pages[pi]
+        chunk = b""
+        if pg.data_size > 0 and pg.flags in (0, 1, 5):
+            foff = data_pages_off + pg.page_data_offset
+            raw_pg = data[foff : min(len(data), foff + pg.data_size)]
+            if pg.flags == 0:
+                chunk = raw_pg[:page_size]
+            elif pg.flags == 1:
+                chunk = decompress_iterdata1_page(raw_pg, page_size=page_size)
+            elif pg.flags == 5:
+                chunk = decompress_exepack2_page(raw_pg, page_size=page_size)
+        buf.extend(chunk)
+        if len(chunk) < page_size:
+            buf.extend(b"\x00" * (page_size - len(chunk)))
+    return bytes(buf[: max(obj.virtual_size, len(buf))]) if obj.virtual_size else bytes(buf)
+
+
 def read_lx(path: str | Path) -> LxImage:
     input_path = Path(path)
     return parse_lx(input_path.read_bytes(), str(input_path))

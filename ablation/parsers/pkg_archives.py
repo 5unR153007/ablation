@@ -1292,6 +1292,123 @@ def _read_pkzip_sf_tree(data: bytes, offset: int, expected_syms: int) -> Tuple[D
     return lookup, min_len, max_len, pos
 
 
+def unshrink_pkzip(
+    comp_data: bytes,
+    expected_size: int,
+    *,
+    max_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
+) -> bytes:
+    """Pure-stdlib PKZIP APPNOTE 5.2 Method 1 (Shrink / Unshrink) decompressor.
+
+    Implements dynamic 9..13-bit LZW decoding with CLEAR=256 escape sequences
+    (256,1 -> increase code width up to 13 bits; 256,2 -> partial leaf clearing).
+    """
+    if expected_size < 0 or expected_size > max_bytes:
+        raise PkgArchiveError(f"PKZIP Shrink output size {expected_size} exceeds safety limit {max_bytes}")
+    if expected_size == 0:
+        return b""
+
+    MAX_BITS = 13
+    MAX_CODE = (1 << MAX_BITS) - 1
+    parent = [-1] * (MAX_CODE + 1)
+    value = [0] * (MAX_CODE + 1)
+    used = [False] * (MAX_CODE + 1)
+    for c in range(256):
+        value[c] = c
+        used[c] = True
+    used[256] = True
+
+    code_size = 9
+    next_free = 257
+    bit_buf = 0
+    bit_cnt = 0
+    pos = 0
+    n = len(comp_data)
+
+    def _read_code(bits: int) -> Optional[int]:
+        nonlocal bit_buf, bit_cnt, pos
+        while bit_cnt < bits:
+            if pos >= n:
+                return None
+            bit_buf |= comp_data[pos] << bit_cnt
+            bit_cnt += 8
+            pos += 1
+        val = bit_buf & ((1 << bits) - 1)
+        bit_buf >>= bits
+        bit_cnt -= bits
+        return val
+
+    def _partial_clear() -> None:
+        nonlocal next_free
+        is_parent = [False] * (MAX_CODE + 1)
+        for c in range(257, MAX_CODE + 1):
+            if used[c] and parent[c] >= 257:
+                is_parent[parent[c]] = True
+        for c in range(257, MAX_CODE + 1):
+            if used[c] and not is_parent[c]:
+                used[c] = False
+                parent[c] = -1
+        next_free = 257
+
+    def _alloc_code() -> int:
+        nonlocal next_free
+        while next_free <= MAX_CODE and used[next_free]:
+            next_free += 1
+        if next_free > MAX_CODE:
+            return -1
+        c = next_free
+        next_free += 1
+        return c
+
+    out = bytearray()
+    prev_code = -1
+    first_char = 0
+    while len(out) < expected_size:
+        code = _read_code(code_size)
+        if code is None:
+            break
+        if code == 256:
+            sub = _read_code(code_size)
+            if sub == 1:
+                if code_size < MAX_BITS:
+                    code_size += 1
+            elif sub == 2:
+                _partial_clear()
+            else:
+                break
+            continue
+        if prev_code == -1:
+            if code >= 256:
+                raise PkgArchiveError(f"PKZIP Shrink invalid initial code {code}")
+            out.append(value[code])
+            prev_code = code
+            first_char = value[code]
+            continue
+        stack: List[int] = []
+        in_code = code
+        if not used[code]:
+            stack.append(first_char)
+            code = prev_code
+        steps = 0
+        while code >= 256:
+            steps += 1
+            if steps > MAX_CODE + 1 or code < 0 or code > MAX_CODE:
+                raise PkgArchiveError("PKZIP Shrink corrupted LZW chain")
+            stack.append(value[code])
+            code = parent[code]
+        first_char = value[code]
+        stack.append(first_char)
+        stack.reverse()
+        out.extend(stack)
+        nc = _alloc_code()
+        if nc != -1:
+            parent[nc] = prev_code
+            value[nc] = first_char
+            used[nc] = True
+        prev_code = in_code
+    return bytes(out[:expected_size])
+
+
 def explode_pkzip(
     data: bytes,
     flag_bits: int,
@@ -1457,7 +1574,7 @@ def parse_zip_archive(data: bytes, *, source: str = "<memory>") -> ZipArchiveInf
                 encrypted_count += 1
             if zi.compress_type == 6:
                 implode_count += 1
-            supported = (not enc) and (zi.compress_type in (0, 6, 8, 12, 14))
+            supported = (not enc) and (zi.compress_type in (0, 1, 6, 8, 12, 14))
             members.append(
                 ZipMemberInfo(
                     filename=zi.filename,
@@ -1491,7 +1608,7 @@ def read_zip_member_bytes(
     max_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
     verify_crc: bool = True,
 ) -> bytes:
-    """Decompress one member from *data* (supporting Stored, Deflate, BZip2, LZMA, and Method 6 Implode)."""
+    """Decompress one member from *data* (supporting Stored, Method 1 Shrink, Method 6 Implode, Deflate, BZip2, LZMA)."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data), "r")
     except (zipfile.BadZipFile, OSError) as exc:
@@ -1506,6 +1623,16 @@ def read_zip_member_bytes(
             raise PkgArchiveError(f"{filename}: encrypted ZIP member skipped fail-closed")
         if zi.file_size > max_bytes:
             raise PkgArchiveError(f"{filename}: uncompressed size {zi.file_size} exceeds limit {max_bytes}")
+        if zi.compress_type == 1:
+            raw_comp = _read_zip_local_raw(data, zi)
+            out = unshrink_pkzip(raw_comp, zi.file_size, max_bytes=max_bytes)
+            if verify_crc:
+                actual_crc = zlib.crc32(out) & 0xFFFFFFFF
+                if actual_crc != zi.CRC:
+                    raise PkgArchiveError(
+                        f"{filename}: PKZIP Method 1 Shrink CRC-32 mismatch (got 0x{actual_crc:08x}, expected 0x{zi.CRC:08x})"
+                    )
+            return out
         if zi.compress_type == 6:
             raw_comp = _read_zip_local_raw(data, zi)
             out = explode_pkzip(raw_comp, zi.flag_bits, zi.file_size, max_bytes=max_bytes)
@@ -1625,15 +1752,18 @@ def build_pkg_parser(prog: str = "ablation pkg") -> argparse.ArgumentParser:
     p_se.add_argument("--overwrite", action="store_true")
     p_se.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
 
-    p_zi = sub.add_parser("zip-info", help="inspect a ZIP archive (including PKZIP Method 6 Implode)")
+    p_zi = sub.add_parser("zip-info", help="inspect a ZIP archive (including PKZIP Method 1 Shrink and Method 6 Implode)")
     p_zi.add_argument("input")
     p_zi.add_argument("--limit", type=int, default=200)
 
-    p_ze = sub.add_parser("zip-extract", help="safely extract a ZIP archive (including PKZIP Method 6 Implode)")
+    p_ze = sub.add_parser("zip-extract", help="safely extract a ZIP archive (including PKZIP Method 1 Shrink and Method 6 Implode)")
     p_ze.add_argument("input")
     p_ze.add_argument("output")
     p_ze.add_argument("--overwrite", action="store_true")
     p_ze.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_PKG_BYTES)
+
+    p_oi = sub.add_parser("omf-info", help="inspect an Intel/Watcom OMF .lib static library (0xF0 LIBHDR)")
+    p_oi.add_argument("input")
     return parser
 
 
@@ -1710,6 +1840,12 @@ def main_pkg(argv: Optional[Sequence[str]] = None) -> int:
                     "files": files,
                 }
             )
+        if args.command == "omf-info":
+            from ablation.analyzers.rtos_objects import parse_omf_lib
+
+            p = Path(args.input)
+            lib = parse_omf_lib(p.read_bytes(), source=str(p))
+            return _emit(lib.to_dict())
     except (PkgArchiveError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

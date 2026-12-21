@@ -696,14 +696,59 @@ def parse_ia64_elf(data: bytes, source: str = "<memory>") -> Ia64ElfImage:
 
     func_starts = sorted(starts_set)
 
-    # Scan .text 16-byte bundles for br.call (B-unit op=5) and brl.call (MLX X-unit op=0xD)
+    # S118-GAP-2B: Resolve .rela.text R_IA64_PCREL21B (121) / R_IA64_PCREL60B (126) on
+    # relocatable IA-64 ET_REL objects and kernel modules (e.g. HP-UX ibmlb_kmod).
+    is_et_rel = (_etype == 1)
     call_edges: List[Tuple[int, int, str]] = []
+    reloc_bundles: set[int] = set()
+    rela_text_sec = sec_by_name.get(".rela.text")
+    if rela_text_sec is not None and (is_et_rel or not plt_map):
+        r_sym_list = _read_symtab(sections[rela_text_sec.link]) if (0 < rela_text_sec.link < len(sections)) else (symtab_syms or dynsyms)
+        text_shndx = next((idx for idx, s in enumerate(sections) if s is text_sec), -1)
+        rbytes = _sec_bytes(rela_text_sec)
+        r_entsz = rela_text_sec.entsize or (24 if is_64 else 12)
+        ext_base = 0xFFFFFFFE00000000 if is_64 else 0xFE000000
+        ext_va_by_name: Dict[str, int] = {}
+        for off in range(0, len(rbytes) - r_entsz + 1, r_entsz):
+            if is_64:
+                r_off, r_info, _r_add = struct.unpack_from(bo + "QQq", rbytes, off)
+                sym_idx = r_info >> 32
+                r_type = r_info & 0xFFFFFFFF
+            else:
+                r_off, r_info, _r_add = struct.unpack_from(bo + "IIi", rbytes, off)
+                sym_idx = r_info >> 8
+                r_type = r_info & 0xFF
+            if r_type not in (121, 126):  # R_IA64_PCREL21B (0x79), R_IA64_PCREL60B (0x7E)
+                continue
+            if not (0 <= sym_idx < len(r_sym_list)):
+                continue
+            snm, sval, _ssz, _sinfo, sshndx = r_sym_list[sym_idx]
+            if not snm:
+                continue
+            bundle_va = (text_va + (r_off & ~0xF)) if is_et_rel else (r_off & ~0xF)
+            owner = func_starts[bisect.bisect_right(func_starts, bundle_va) - 1] if func_starts and func_starts[0] <= bundle_va else bundle_va
+            if sshndx == text_shndx and text_shndx > 0:
+                tgt = text_va + sval
+                reloc_bundles.add(bundle_va)
+                call_edges.append((owner, tgt, snm))
+            elif sshndx == 0:
+                tva = ext_va_by_name.get(snm)
+                if tva is None:
+                    tva = ext_base + len(ext_va_by_name) * 16
+                    ext_va_by_name[snm] = tva
+                    plt_map[tva] = snm
+                reloc_bundles.add(bundle_va)
+                call_edges.append((owner, tva, snm))
+
+    # Scan .text 16-byte bundles for br.call (B-unit op=5) and brl.call (MLX X-unit op=0xD)
     text_bytes = _sec_bytes(text_sec)
     if text_bytes:
         for off in range(0, len(text_bytes) - 15, 16):
             lo, hi = struct.unpack_from("<QQ", text_bytes, off)
             tmpl = lo & 0x1F
             bva = text_va + off
+            if bva in reloc_bundles:
+                continue
 
             # MLX template (0x04 / 0x05): check X-slot brl.call (op == 0xD)
             if tmpl in (0x04, 0x05):
@@ -714,6 +759,8 @@ def parse_ia64_elf(data: bytes, source: str = "<memory>") -> Ia64ElfImage:
                     imm20b = (x_bits >> 13) & 0xFFFFF
                     imm39 = (l_bits >> 2) & ((1 << 39) - 1)
                     delta = _sign_extend((i_bit << 59) | (imm39 << 20) | imm20b, 60) << 4
+                    if is_et_rel and delta == 0:
+                        continue
                     tgt = (bva + delta) & 0xFFFFFFFFFFFFFFFF
                     owner = func_starts[bisect.bisect_right(func_starts, bva) - 1] if func_starts and func_starts[0] <= bva else bva
                     lbl = plt_map.get(tgt) or va_to_sym.get(tgt) or f"sub_{tgt:08x}"
@@ -734,6 +781,8 @@ def parse_ia64_elf(data: bytes, source: str = "<memory>") -> Ia64ElfImage:
                     imm20b = (s >> 13) & 0xFFFFF
                     sign = (s >> 36) & 1
                     delta = _sign_extend((sign << 20) | imm20b, 21) << 4
+                    if is_et_rel and delta == 0:
+                        continue
                     tgt = (bva + delta) & 0xFFFFFFFFFFFFFFFF
                     owner = func_starts[bisect.bisect_right(func_starts, bva) - 1] if func_starts and func_starts[0] <= bva else bva
                     lbl = plt_map.get(tgt) or va_to_sym.get(tgt) or f"sub_{tgt:08x}"

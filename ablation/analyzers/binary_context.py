@@ -829,6 +829,20 @@ class BinaryContext:
 
             if is_sunos_sparc_aout(data):
                 return cls._build_sunos_aout(data, path, sha)
+            from ablation.analyzers.rtos_objects import is_bsd_m68k_aout
+
+            if is_bsd_m68k_aout(data):
+                return cls._build_bsd_m68k_aout(data, path, sha)
+        if len(data) >= 32 and data[0] == 0xF0:
+            from ablation.analyzers.rtos_objects import is_omf_lib
+
+            if is_omf_lib(data):
+                return cls._build_omf_lib(data, path, sha)
+        if len(data) >= 60 and data[:4] != b'\x7fELF' and data[:2] != b'MZ':
+            from ablation.analyzers.rtos_objects import is_coff_obj
+
+            if is_coff_obj(data):
+                return cls._build_coff_obj(data, path, sha)
         if len(data) >= 0x78 and data[:8] == b'\xc9\xc5\xe6\xd7\xd3\xd4\xc8\x40':
             return cls._build_zos_s390(data, path, sha)
         if len(data) >= 0x400 and data[0x222:0x224] == b'\x02\x01':
@@ -2299,6 +2313,65 @@ class BinaryContext:
         if N < 4:
             return
 
+        # S118-GAP-2A: Unlinked PowerPC ELF ET_REL kernel modules (.ko) and RTOS objects (.o)
+        # store call targets in .rela.text R_PPC_REL24 (10) / R_PPC_PLTREL24 (18) /
+        # R_PPC_LOCAL24PC (23) relocations on placeholder `bl .+0` / `b .+0` instructions.
+        try:
+            ft_str = str(getattr(binary.header, "file_type", ""))
+        except Exception:
+            ft_str = ""
+        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+        reloc_edges: List[Tuple[int, int, str]] = []
+        reloc_sites: Set[int] = set()
+        if is_et_rel:
+            va_to_exp_rel: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+            ext_base = 0xFFFFFFFE00000000 if self.arch == "ppc64" else 0xFE000000
+            ext_va_by_name: Dict[str, int] = {}
+            is_be = (self.arch == "ppc32") or (
+                hasattr(binary, "header")
+                and getattr(binary.header, "identity", None) is not None
+                and len(binary.header.identity) > 5
+                and binary.header.identity[5] == 2
+            )
+            w_fmt = ">I" if is_be else "<I"
+            try:
+                rels = list(binary.relocations)
+            except Exception:
+                rels = []
+            for rel in rels:
+                rsec = getattr(rel, "section", None)
+                if rsec is None or getattr(rsec, "name", "") != ".text":
+                    continue
+                rtype = str(getattr(rel, "type", ""))
+                if not any(tok in rtype for tok in ("REL24", "PLTREL24", "LOCAL24PC")):
+                    continue
+                rel_off = int(rel.address) - sec_va
+                if rel_off < 0 or rel_off + 4 > N or (rel_off & 3) != 0:
+                    continue
+                word = struct.unpack_from(w_fmt, sec_data, rel_off)[0]
+                if (word >> 26) != 18:  # PowerPC I-form B / BL
+                    continue
+                sym = getattr(rel, "symbol", None)
+                if sym is None:
+                    continue
+                sym_name = getattr(sym, "name", "") or ""
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    label = sym_name or va_to_exp_rel.get(target_va, "")
+                elif sym_name:
+                    target_va = ext_va_by_name.get(sym_name)
+                    if target_va is None:
+                        target_va = ext_base + len(ext_va_by_name) * 4
+                        ext_va_by_name[sym_name] = target_va
+                        self.plt[target_va] = sym_name
+                    label = sym_name
+                else:
+                    continue
+                site_va = sec_va + rel_off
+                reloc_sites.add(site_va)
+                reloc_edges.append((site_va, int(target_va), label))
+
         word_count = N // 4
         if self.arch == 'ppc32':
             # Big-endian: each 4-byte chunk read as big-endian uint32
@@ -2407,7 +2480,19 @@ class BinaryContext:
 
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
         edges: List[Tuple[int, int, str]] = []
-        for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
+        if reloc_edges:
+            for site_va, target_va, label in reloc_edges:
+                if self.func_starts:
+                    oi = bisect.bisect_right(self.func_starts, site_va) - 1
+                    owner_va = self.func_starts[oi] if oi >= 0 else site_va
+                else:
+                    owner_va = site_va
+                edges.append((int(owner_va), int(target_va), label))
+        for site_va, owner_va, target_va in zip(insn_vas.tolist(), owner_vas.tolist(), target_vas.tolist()):
+            if site_va in reloc_sites:
+                continue
+            if is_et_rel and target_va == site_va:
+                continue
             label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
             edges.append((int(owner_va), int(target_va), label))
 
@@ -2423,6 +2508,65 @@ class BinaryContext:
         N = len(sec_data)
         if N < 4:
             return
+
+        # S118-GAP-2A: Unlinked PowerPC ELF ET_REL kernel modules (.ko) and RTOS objects (.o)
+        # store call targets in .rela.text R_PPC_REL24 (10) / R_PPC_PLTREL24 (18) /
+        # R_PPC_LOCAL24PC (23) relocations on placeholder `bl .+0` / `b .+0` instructions.
+        try:
+            ft_str = str(getattr(binary.header, "file_type", ""))
+        except Exception:
+            ft_str = ""
+        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+        reloc_edges: List[Tuple[int, int, str]] = []
+        reloc_sites: Set[int] = set()
+        if is_et_rel:
+            va_to_exp_rel: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+            ext_base = 0xFFFFFFFE00000000 if self.arch == "ppc64" else 0xFE000000
+            ext_va_by_name: Dict[str, int] = {}
+            is_be = (self.arch == "ppc32") or (
+                hasattr(binary, "header")
+                and getattr(binary.header, "identity", None) is not None
+                and len(binary.header.identity) > 5
+                and binary.header.identity[5] == 2
+            )
+            w_fmt = ">I" if is_be else "<I"
+            try:
+                rels = list(binary.relocations)
+            except Exception:
+                rels = []
+            for rel in rels:
+                rsec = getattr(rel, "section", None)
+                if rsec is None or getattr(rsec, "name", "") != ".text":
+                    continue
+                rtype = str(getattr(rel, "type", ""))
+                if not any(tok in rtype for tok in ("REL24", "PLTREL24", "LOCAL24PC")):
+                    continue
+                rel_off = int(rel.address) - sec_va
+                if rel_off < 0 or rel_off + 4 > N or (rel_off & 3) != 0:
+                    continue
+                word = struct.unpack_from(w_fmt, sec_data, rel_off)[0]
+                if (word >> 26) != 18:  # PowerPC I-form B / BL
+                    continue
+                sym = getattr(rel, "symbol", None)
+                if sym is None:
+                    continue
+                sym_name = getattr(sym, "name", "") or ""
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    label = sym_name or va_to_exp_rel.get(target_va, "")
+                elif sym_name:
+                    target_va = ext_va_by_name.get(sym_name)
+                    if target_va is None:
+                        target_va = ext_base + len(ext_va_by_name) * 4
+                        ext_va_by_name[sym_name] = target_va
+                        self.plt[target_va] = sym_name
+                    label = sym_name
+                else:
+                    continue
+                site_va = sec_va + rel_off
+                reloc_sites.add(site_va)
+                reloc_edges.append((site_va, int(target_va), label))
 
         plt_arr = _va_arr_to_i64(sorted(self.plt.keys())) if self.plt else np.empty(0, np.int64)
         func_arr = _va_arr_to_i64(self.func_starts) if self.func_starts else np.empty(0, np.int64)
@@ -2525,6 +2669,65 @@ class BinaryContext:
         if N < 4:
             return
 
+        # S118-GAP-2A: Unlinked PowerPC ELF ET_REL kernel modules (.ko) and RTOS objects (.o)
+        # store call targets in .rela.text R_PPC_REL24 (10) / R_PPC_PLTREL24 (18) /
+        # R_PPC_LOCAL24PC (23) relocations on placeholder `bl .+0` / `b .+0` instructions.
+        try:
+            ft_str = str(getattr(binary.header, "file_type", ""))
+        except Exception:
+            ft_str = ""
+        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+        reloc_edges: List[Tuple[int, int, str]] = []
+        reloc_sites: Set[int] = set()
+        if is_et_rel:
+            va_to_exp_rel: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+            ext_base = 0xFFFFFFFE00000000 if self.arch == "ppc64" else 0xFE000000
+            ext_va_by_name: Dict[str, int] = {}
+            is_be = (self.arch == "ppc32") or (
+                hasattr(binary, "header")
+                and getattr(binary.header, "identity", None) is not None
+                and len(binary.header.identity) > 5
+                and binary.header.identity[5] == 2
+            )
+            w_fmt = ">I" if is_be else "<I"
+            try:
+                rels = list(binary.relocations)
+            except Exception:
+                rels = []
+            for rel in rels:
+                rsec = getattr(rel, "section", None)
+                if rsec is None or getattr(rsec, "name", "") != ".text":
+                    continue
+                rtype = str(getattr(rel, "type", ""))
+                if not any(tok in rtype for tok in ("REL24", "PLTREL24", "LOCAL24PC")):
+                    continue
+                rel_off = int(rel.address) - sec_va
+                if rel_off < 0 or rel_off + 4 > N or (rel_off & 3) != 0:
+                    continue
+                word = struct.unpack_from(w_fmt, sec_data, rel_off)[0]
+                if (word >> 26) != 18:  # PowerPC I-form B / BL
+                    continue
+                sym = getattr(rel, "symbol", None)
+                if sym is None:
+                    continue
+                sym_name = getattr(sym, "name", "") or ""
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    label = sym_name or va_to_exp_rel.get(target_va, "")
+                elif sym_name:
+                    target_va = ext_va_by_name.get(sym_name)
+                    if target_va is None:
+                        target_va = ext_base + len(ext_va_by_name) * 4
+                        ext_va_by_name[sym_name] = target_va
+                        self.plt[target_va] = sym_name
+                    label = sym_name
+                else:
+                    continue
+                site_va = sec_va + rel_off
+                reloc_sites.add(site_va)
+                reloc_edges.append((site_va, int(target_va), label))
+
         buf = np.frombuffer(sec_data, dtype=np.uint8)
         word_count = N // 4
         # MSByte of each 4-byte-aligned word (index 3, 7, 11, ...)
@@ -2582,7 +2785,19 @@ class BinaryContext:
 
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
         edges: List[Tuple[int, int, str]] = []
-        for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
+        if reloc_edges:
+            for site_va, target_va, label in reloc_edges:
+                if self.func_starts:
+                    oi = bisect.bisect_right(self.func_starts, site_va) - 1
+                    owner_va = self.func_starts[oi] if oi >= 0 else site_va
+                else:
+                    owner_va = site_va
+                edges.append((int(owner_va), int(target_va), label))
+        for site_va, owner_va, target_va in zip(insn_vas.tolist(), owner_vas.tolist(), target_vas.tolist()):
+            if site_va in reloc_sites:
+                continue
+            if is_et_rel and target_va == site_va:
+                continue
             label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
             edges.append((int(owner_va), int(target_va), label))
 
@@ -4480,20 +4695,21 @@ class BinaryContext:
         if n_words == 0:
             return
 
-        # S116-GAP-1: Unlinked SPARC/SPARC64 ELF ET_REL objects use placeholder `call 0`
-        # words relocated by .rela.text R_SPARC_WPLT30 (18) / R_SPARC_WDISP30 (7).
+        # S116-GAP-1 + S118-GAP-3: Resolve .rela.text R_SPARC_WPLT30 (18) / R_SPARC_WDISP30 (7)
+        # on BOTH unlinked SPARC/SPARC64 ELF ET_REL objects AND non-PIC ET_DYN DT_TEXTREL libs.
         try:
             ft_str = str(getattr(binary.header, "file_type", ""))
         except Exception:
             ft_str = ""
         is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+        has_rela_text = binary.get_section(".rela.text") is not None
 
         starts: Set[int] = set(self.func_starts)
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
         edges: List[Tuple[int, int, str]] = []
         reloc_sites: Set[int] = set()
 
-        if is_et_rel:
+        if is_et_rel or has_rela_text:
             ext_base = 0xFFFFFFFE00000000 if self.arch == "sparc64" else 0xFE000000
             ext_va_by_name: Dict[str, int] = {}
             try:
@@ -4502,8 +4718,12 @@ class BinaryContext:
                 rels = []
             for rel in rels:
                 rsec = getattr(rel, "section", None)
-                if rsec is None or getattr(rsec, "name", "") != ".text":
-                    continue
+                if is_et_rel:
+                    if rsec is None or getattr(rsec, "name", "") != ".text":
+                        continue
+                else:
+                    if not (sec_va <= int(rel.address) < sec_va + len(sec_data)):
+                        continue
                 rtype = str(getattr(rel, "type", ""))
                 if "WPLT30" not in rtype and "WDISP30" not in rtype:
                     continue
@@ -4516,10 +4736,15 @@ class BinaryContext:
                 sym = getattr(rel, "symbol", None)
                 if sym is None:
                     continue
-                sym_name = getattr(sym, "name", "") or ""
+                sym_name = (getattr(sym, "name", "") or "").split("@")[0]
                 sym_sec = getattr(sym, "section", None)
+                sym_val = int(getattr(sym, "value", 0) or 0)
                 if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
-                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    target_va = (sec_va + sym_val) if is_et_rel else sym_val
+                    starts.add(target_va)
+                    label = sym_name or va_to_export.get(target_va, "")
+                elif (not is_et_rel) and sym_val and sec_va <= sym_val < sec_va + len(sec_data):
+                    target_va = sym_val
                     starts.add(target_va)
                     label = sym_name or va_to_export.get(target_va, "")
                 elif sym_name:
@@ -4745,7 +4970,7 @@ class BinaryContext:
             pass
 
     def _build_call_graph_s390(self, data: bytes, binary) -> None:
-        """Linux s390/s390x ELF call graph via BRASL (0xC0 _5) and BRAS (0xA7 _5) scan."""
+        """Linux s390/s390x ELF call graph via BRASL/BRAS plus 31-bit literal-pool BASR/BAS calls."""
         import bisect
 
         text_sec = binary.get_section(".text")
@@ -4759,34 +4984,156 @@ class BinaryContext:
             return
 
         starts: Set[int] = set(self.func_starts)
-        # Standard s390x function prologue: STMG r6..r15, disp(r15)
+        # Standard s390x prologue: STMG r6..r15, disp(r15)
+        # Standard 31-bit s390 prologue: STM rX..r15, disp(r15) (90 _F F___)
         for off in range(0, n_bytes - 5, 2):
             if sec_data[off] == 0xEB and (sec_data[off + 1] & 0x0F) == 0x0F and (sec_data[off + 2] >> 4) == 0x0F and sec_data[off + 5] == 0x24:
                 starts.add(sec_va + off)
+            elif self.arch == "s390" and sec_data[off] == 0x90 and (sec_data[off + 1] & 0x0F) == 0x0F and (sec_data[off + 2] >> 4) == 0x0F:
+                starts.add(sec_va + off)
 
         raw_calls: List[Tuple[int, int]] = []
-        for off in range(0, n_bytes - 3, 2):
+        # S118-GAP-1: Track 31-bit s390 inline literal pools anchored by `bras %r13, <after_pool>`
+        # (a7 d5 <imm16>) followed by `l %rN, disp(%r13)` + `la %rN, 0(%r13, %rN)` / `ar %rN, %r13`
+        # + optional `lr %rM, %rN` + `basr %r14, %rM` (or `bas %r14, 0(%rN, %r13)`).
+        pool_base_va: Optional[int] = None
+        pool_end_va: int = 0
+        reg_rel_off: Dict[int, int] = {}
+        reg_abs_va: Dict[int, int] = {}
+        is_s390_31 = (self.arch == "s390")
+
+        off = 0
+        while off <= n_bytes - 2:
+            va = sec_va + off
+            if is_s390_31 and pool_base_va is not None and pool_base_va <= va < pool_end_va:
+                off = max(off + 2, pool_end_va - sec_va)
+                continue
             b0 = sec_data[off]
             b1 = sec_data[off + 1]
-            va = sec_va + off
+
+            # 6-byte BRASL %r14, target (c0 e5 <i32>)
             if b0 == 0xC0 and (b1 & 0x0F) == 0x05 and off + 6 <= n_bytes:
-                if (b1 >> 4) != 14:
-                    continue
-                disp = struct.unpack_from(">i", sec_data, off + 2)[0]
-                target = va + disp * 2
-            elif b0 == 0xA7 and (b1 & 0x0F) == 0x05:
-                if (b1 >> 4) != 14:
-                    continue
+                if (b1 >> 4) == 14:
+                    disp = struct.unpack_from(">i", sec_data, off + 2)[0]
+                    target = va + disp * 2
+                    if target != va and (target & 1) == 0 and (target in self.plt or (sec_va <= target < sec_end)):
+                        if sec_va <= target < sec_end:
+                            starts.add(target)
+                        raw_calls.append((va, target))
+                off += 6 if is_s390_31 else 2
+                continue
+
+            # 4-byte BRAS %rR, target (a7 r5 <i16>)
+            if b0 == 0xA7 and (b1 & 0x0F) == 0x05 and off + 4 <= n_bytes:
+                r_link = b1 >> 4
                 disp = struct.unpack_from(">h", sec_data, off + 2)[0]
                 target = va + disp * 2
+                if is_s390_31 and r_link == 13 and disp > 0 and target <= sec_end:
+                    pool_base_va = va + 4
+                    pool_end_va = target
+                    reg_rel_off.clear()
+                    reg_abs_va.clear()
+                    off = target - sec_va
+                    continue
+                if r_link == 14 and target != va and (target & 1) == 0:
+                    if target in self.plt or (sec_va <= target < sec_end):
+                        if sec_va <= target < sec_end:
+                            starts.add(target)
+                        raw_calls.append((va, target))
+                off += 4 if is_s390_31 else 2
+                continue
+
+            if is_s390_31 and pool_base_va is not None:
+                # L %rR, disp(%r13): 58 R0 D<disp12>
+                if b0 == 0x58 and (b1 & 0x0F) == 0 and off + 4 <= n_bytes:
+                    r_dst = b1 >> 4
+                    b2 = sec_data[off + 2]
+                    if (b2 >> 4) == 13:
+                        d12 = ((b2 & 0x0F) << 8) | sec_data[off + 3]
+                        p_off = (pool_base_va - sec_va) + d12
+                        if 0 <= p_off <= n_bytes - 4:
+                            w = struct.unpack_from(">i", sec_data, p_off)[0]
+                            reg_rel_off[r_dst] = w
+                            reg_abs_va.pop(r_dst, None)
+                    else:
+                        reg_rel_off.pop(r_dst, None)
+                        reg_abs_va.pop(r_dst, None)
+                    off += 4
+                    continue
+                # LA %rR, disp(%rX, %rB): 41 RX B<disp12>
+                if b0 == 0x41 and off + 4 <= n_bytes:
+                    r_dst = b1 >> 4
+                    r_idx = b1 & 0x0F
+                    b2 = sec_data[off + 2]
+                    r_base = b2 >> 4
+                    d12 = ((b2 & 0x0F) << 8) | sec_data[off + 3]
+                    if r_base == 13 and r_idx in reg_rel_off:
+                        reg_abs_va[r_dst] = (pool_base_va + reg_rel_off[r_idx] + d12) & 0x7FFFFFFF
+                    elif r_idx == 13 and r_base in reg_rel_off:
+                        reg_abs_va[r_dst] = (pool_base_va + reg_rel_off[r_base] + d12) & 0x7FFFFFFF
+                    else:
+                        reg_abs_va.pop(r_dst, None)
+                    off += 4
+                    continue
+                # AR %rDst, %rSrc (1A DS) where src == 13
+                if b0 == 0x1A:
+                    r_dst, r_src = b1 >> 4, b1 & 0x0F
+                    if r_src == 13 and r_dst in reg_rel_off:
+                        reg_abs_va[r_dst] = (pool_base_va + reg_rel_off[r_dst]) & 0x7FFFFFFF
+                    else:
+                        reg_abs_va.pop(r_dst, None)
+                    off += 2
+                    continue
+                # LR %rDst, %rSrc (18 DS)
+                if b0 == 0x18:
+                    r_dst, r_src = b1 >> 4, b1 & 0x0F
+                    if r_src in reg_abs_va:
+                        reg_abs_va[r_dst] = reg_abs_va[r_src]
+                    else:
+                        reg_abs_va.pop(r_dst, None)
+                    if r_src in reg_rel_off:
+                        reg_rel_off[r_dst] = reg_rel_off[r_src]
+                    else:
+                        reg_rel_off.pop(r_dst, None)
+                    off += 2
+                    continue
+                # BASR %r14, %rTgt (0D E<tgt>)
+                if b0 == 0x0D and (b1 >> 4) == 14:
+                    r_tgt = b1 & 0x0F
+                    target = reg_abs_va.get(r_tgt)
+                    if target is not None and target != va and (target & 1) == 0:
+                        if target in self.plt or (sec_va <= target < sec_end):
+                            if sec_va <= target < sec_end:
+                                starts.add(target)
+                            raw_calls.append((va, target))
+                    off += 2
+                    continue
+                # BAS %r14, disp(%rX, %rB) (4D EX B<disp12>)
+                if b0 == 0x4D and (b1 >> 4) == 14 and off + 4 <= n_bytes:
+                    r_idx = b1 & 0x0F
+                    b2 = sec_data[off + 2]
+                    r_base = b2 >> 4
+                    d12 = ((b2 & 0x0F) << 8) | sec_data[off + 3]
+                    target = None
+                    if r_base == 13 and r_idx in reg_rel_off:
+                        target = (pool_base_va + reg_rel_off[r_idx] + d12) & 0x7FFFFFFF
+                    elif r_idx == 13 and r_base in reg_rel_off:
+                        target = (pool_base_va + reg_rel_off[r_base] + d12) & 0x7FFFFFFF
+                    if target is not None and target != va and (target & 1) == 0:
+                        if target in self.plt or (sec_va <= target < sec_end):
+                            if sec_va <= target < sec_end:
+                                starts.add(target)
+                            raw_calls.append((va, target))
+                    off += 4
+                    continue
+
+            # Advance by exact S/390 instruction length (top 2 bits of opcode: 00->2, 01/10->4, 11->6)
+            if is_s390_31:
+                top2 = b0 >> 6
+                step = 2 if top2 == 0 else (6 if top2 == 3 else 4)
+                off += step
             else:
-                continue
-            if target == va or (target & 1) != 0:
-                continue
-            if target in self.plt or (sec_va <= target < sec_end):
-                if sec_va <= target < sec_end:
-                    starts.add(target)
-                raw_calls.append((va, target))
+                off += 2
 
         self.func_starts = sorted(starts)
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
@@ -5001,7 +5348,7 @@ class BinaryContext:
     @classmethod
     def _build_os2_lx(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
         import bisect
-        from ablation.os2.lx import parse_lx
+        from ablation.os2.lx import parse_lx, reconstruct_lx_object_bytes
         from ablation.os2.ordinals import Os2ExportIndex, resolve_lx_imports
 
         ctx = cls()
@@ -5013,10 +5360,15 @@ class BinaryContext:
         except Exception:
             return ctx
 
+        # S118-GAP-4A: Detect 16-bit OBJALIAS16-only LX modules (BIG_DEFAULT absent on all exec objects)
+        exec_objs = [o for o in lx.objects if "EXECUTABLE" in o.flag_names]
+        is_16bit_lx = bool(exec_objs) and not any((o.flags & 0x2000) for o in exec_objs)
+        if is_16bit_lx:
+            ctx.arch = 'x86_16'
+
         obj_by_idx = {o.index: o for o in lx.objects}
         ctx.base_va = min((o.reloc_base_addr for o in lx.objects if o.reloc_base_addr), default=0x10000)
         page_size = int(lx.header.get("page_size", 4096) or 4096)
-        data_pages_off = int(lx.header.get("data_pages_offset", 0) or 0)
 
         starts: Set[int] = set()
         eip_obj = int(lx.header.get("eip_object", 0) or 0)
@@ -5033,28 +5385,17 @@ class BinaryContext:
                 nm = ent.name or f"ord_{ent.ordinal}"
                 ctx.exports[nm] = eva
 
-        code_objs: List[Tuple[int, bytes]] = []
+        code_objs: List[Tuple[int, bytes, bool]] = []
         total_reconstructed = 0
         for obj in lx.objects:
             if obj.page_table_entries <= 0 or total_reconstructed > 64 * 1024 * 1024:
                 continue
-            buf = bytearray()
-            start_idx = obj.page_table_index - 1
-            for pi in range(start_idx, min(len(lx.pages), start_idx + obj.page_table_entries)):
-                pg = lx.pages[pi]
-                if pg.flags == 0 and pg.data_size > 0:
-                    foff = data_pages_off + pg.page_data_offset
-                    chunk = data[foff : min(len(data), foff + pg.data_size)]
-                    buf.extend(chunk)
-                    if len(chunk) < page_size:
-                        buf.extend(b"\x00" * (page_size - len(chunk)))
-                else:
-                    buf.extend(b"\x00" * page_size)
-            raw_obj = bytes(buf[: max(obj.virtual_size, len(buf))]) if obj.virtual_size else bytes(buf)
+            raw_obj = reconstruct_lx_object_bytes(data, lx, obj)
             total_reconstructed += len(raw_obj)
             _extract_strings_into(raw_obj, obj.reloc_base_addr, ctx.strings)
             if "EXECUTABLE" in obj.flag_names:
-                code_objs.append((obj.reloc_base_addr, raw_obj))
+                obj_is_32 = bool(obj.flags & 0x2000)
+                code_objs.append((obj.reloc_base_addr, raw_obj, obj_is_32))
                 for pat in (b'\x55\x8b\xec', b'\x55\x89\xe5'):
                     pos = 0
                     while True:
@@ -5063,24 +5404,46 @@ class BinaryContext:
                             break
                         starts.add(obj.reloc_base_addr + idx)
                         pos = idx + 1
+                if not obj_is_32:
+                    # 16-bit OS/2 C Set/2 & MSC prologue: ENTER imm16, 0 (c8 lo hi 00) after ret/nop/00
+                    n_r = len(raw_obj)
+                    for pos in range(0, n_r - 4):
+                        if raw_obj[pos] == 0xC8 and raw_obj[pos + 3] == 0x00:
+                            if pos == 0 or raw_obj[pos - 1] in (0xC3, 0xCB, 0xC9, 0x90, 0xCC, 0x00):
+                                frame = struct.unpack_from("<H", raw_obj, pos + 1)[0]
+                                if frame <= 0x2000:
+                                    starts.add(obj.reloc_base_addr + pos)
 
         ctx.func_starts = sorted(starts)
         va_to_export: Dict[int, str] = {va: nm for nm, va in ctx.exports.items()}
         edges: List[Tuple[int, int, str]] = []
-        for obj_va, raw_obj in code_objs:
+        for obj_va, raw_obj, obj_is_32 in code_objs:
             n_code = len(raw_obj)
             obj_end = obj_va + n_code
-            for pos in range(max(0, n_code - 4)):
-                if raw_obj[pos] != 0xE8:
-                    continue
-                disp32 = struct.unpack_from('<i', raw_obj, pos + 1)[0]
-                target = obj_va + pos + 5 + disp32
-                if obj_va <= target < obj_end and raw_obj[target - obj_va] in (0x55, 0x53, 0x56, 0x57, 0x83, 0x81, 0x8B, 0xE9):
-                    starts.add(target)
-                    call_va = obj_va + pos
-                    idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
-                    owner = ctx.func_starts[idx] if idx >= 0 else call_va
-                    edges.append((owner, target, va_to_export.get(target, "")))
+            if obj_is_32:
+                for pos in range(max(0, n_code - 4)):
+                    if raw_obj[pos] != 0xE8:
+                        continue
+                    disp32 = struct.unpack_from('<i', raw_obj, pos + 1)[0]
+                    target = obj_va + pos + 5 + disp32
+                    if obj_va <= target < obj_end and raw_obj[target - obj_va] in (0x55, 0x53, 0x56, 0x57, 0x83, 0x81, 0x8B, 0xE9):
+                        starts.add(target)
+                        call_va = obj_va + pos
+                        idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+                        owner = ctx.func_starts[idx] if idx >= 0 else call_va
+                        edges.append((owner, target, va_to_export.get(target, "")))
+            else:
+                for pos in range(max(0, n_code - 2)):
+                    if raw_obj[pos] != 0xE8:
+                        continue
+                    disp16 = struct.unpack_from('<h', raw_obj, pos + 1)[0]
+                    target = obj_va + ((pos + 3 + disp16) & 0xFFFF)
+                    if obj_va <= target < obj_end and raw_obj[target - obj_va] in (0x55, 0xC8, 0x53, 0x56, 0x57):
+                        starts.add(target)
+                        call_va = obj_va + pos
+                        idx = bisect.bisect_right(ctx.func_starts, call_va) - 1
+                        owner = ctx.func_starts[idx] if idx >= 0 else call_va
+                        edges.append((owner, target, va_to_export.get(target, "")))
 
         # S116-GAP-3: Resolve OS/2 LX import PLT slots deterministically (matching
         # WindowAnalyzer._load_os2_lx) AND attribute every executable-page import fixup
@@ -5508,6 +5871,80 @@ class BinaryContext:
         ctx.strings = dict(img.strings)
         ctx.func_starts = list(img.func_starts)
         ctx.call_edges = list(img.call_edges)
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_bsd_m68k_aout(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext from a BSD/VxWorks Motorola 680x0 a.out object (S118-GAP-5)."""
+        from ablation.analyzers.rtos_objects import parse_bsd_m68k_aout
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            img = parse_bsd_m68k_aout(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+        ctx.arch = "m68k"
+        ctx.base_va = img.text_va
+        ctx.exports = dict(img.exports)
+        ctx.plt = dict(img.plt)
+        ctx.strings = dict(img.strings)
+        ctx.func_starts = list(img.func_starts)
+        ctx.call_edges = list(img.call_edges)
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_coff_obj(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext from a Microsoft/Hitachi COFF .OBJ (SH-3/SH-4/ARM/MIPS, S118-GAP-5)."""
+        from ablation.analyzers.rtos_objects import parse_coff_obj
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            img = parse_coff_obj(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+        ctx.arch = img.arch
+        ctx.base_va = img.text_start
+        ctx.exports = dict(img.exports)
+        ctx.plt = dict(img.plt)
+        ctx.strings = dict(img.strings)
+        ctx.func_starts = list(img.func_starts)
+        ctx.call_edges = list(img.call_edges)
+        ctx._build_indices()
+        return ctx
+
+    @classmethod
+    def _build_omf_lib(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        """Build BinaryContext summary from an Intel/Watcom OMF .lib static library (S118-GAP-5)."""
+        from ablation.analyzers.rtos_objects import parse_omf_lib
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            lib = parse_omf_lib(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+        ctx.arch = "omf_lib"
+        ctx.base_va = 0
+        for mod in lib.modules:
+            ctx.func_starts.append(mod.offset)
+            for idx, pub in enumerate(mod.publics):
+                ctx.exports.setdefault(pub, mod.offset + idx)
+        next_ext = 0xFE000000
+        seen_ext: Dict[str, int] = {}
+        for mod in lib.modules:
+            for ext in mod.externals:
+                if ext not in seen_ext:
+                    seen_ext[ext] = next_ext
+                    ctx.plt[next_ext] = ext
+                    next_ext += 4
+        ctx.func_starts = sorted(set(ctx.func_starts))
         ctx._build_indices()
         return ctx
 

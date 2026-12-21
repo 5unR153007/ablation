@@ -437,6 +437,16 @@ def _elf_arch(data: bytes) -> str:
         return 'x86_16'
     if _is_sunos_aout_header(data):
         return 'sparc'
+    if len(data) >= 32 and data[:4] != b'\x7fELF' and data[:2] != b'MZ':
+        try:
+            from ablation.analyzers.rtos_objects import is_bsd_m68k_aout, is_coff_obj, _COFF_OBJ_MACHINES
+            if is_bsd_m68k_aout(data):
+                return 'm68k'
+            if is_coff_obj(data):
+                mach = struct.unpack_from('<H', data, 0)[0]
+                return _COFF_OBJ_MACHINES.get(mach, 'sh3')
+        except Exception:
+            pass
     if _is_zos_s390_header(data):
         return 's390'
     timi_arch = _is_ibm_timi_header(data)
@@ -782,6 +792,10 @@ class WindowAnalyzer:
             self._load_dos_mz()
         elif data and _is_sunos_aout_header(data):
             self._load_sunos_aout()
+        elif self.arch == 'm68k' and data:
+            self._load_bsd_m68k_aout()
+        elif data and len(data) >= 60 and data[:4] != b'\x7fELF' and data[:2] != b'MZ' and self._is_coff_obj_data(data):
+            self._load_coff_obj()
         elif data and _is_zos_s390_header(data):
             self._load_zos_s390()
         elif self.arch in ('ppc_as', 'timi_opm') and data:
@@ -1317,14 +1331,15 @@ class WindowAnalyzer:
 
     def _load_os2_lx(self) -> None:
         from ablation.analyzers.binary_context import _extract_strings_into
-        from ablation.os2.lx import parse_lx
+        from ablation.os2.lx import parse_lx, reconstruct_lx_object_bytes
 
         lx = parse_lx(self.data, source=self.path or '<memory>')
+        exec_objs = [o for o in lx.objects if 'EXECUTABLE' in o.flag_names]
+        if exec_objs and not any((o.flags & 0x2000) for o in exec_objs):
+            self.arch = 'x86_16'
         obj_by_idx = {o.index: o for o in lx.objects}
         self.base_va = min((o.reloc_base_addr for o in lx.objects if o.reloc_base_addr), default=0x10000)
         self._is_pie = False
-        page_size = int(lx.header.get('page_size', 4096) or 4096)
-        data_pages_off = int(lx.header.get('data_pages_offset', 0) or 0)
         starts = set()
         eip_obj = int(lx.header.get('eip_object', 0) or 0)
         eip_off = int(lx.header.get('eip', 0) or 0)
@@ -1337,7 +1352,7 @@ class WindowAnalyzer:
                 eva = obj_by_idx[ent.object_index].reloc_base_addr + ent.offset
                 starts.add(eva)
                 self._sym_names[eva] = ent.name or f'ord_{ent.ordinal}'
-        # Reconstruct contiguous object buffers so _sections maps every object VA directly
+        # S118-GAP-4A: Reconstruct contiguous object buffers using EXEPACK2/ITERDATA1 page decompression
         flat = bytearray()
         self._sections = []
         first_code = None
@@ -1345,20 +1360,11 @@ class WindowAnalyzer:
             if obj.page_table_entries <= 0:
                 continue
             obj_off = len(flat)
-            start_idx = obj.page_table_index - 1
-            for pi in range(start_idx, min(len(lx.pages), start_idx + obj.page_table_entries)):
-                pg = lx.pages[pi]
-                if pg.flags == 0 and pg.data_size > 0:
-                    foff = data_pages_off + pg.page_data_offset
-                    chunk = self.data[foff : min(len(self.data), foff + pg.data_size)]
-                    flat.extend(chunk)
-                    if len(chunk) < page_size:
-                        flat.extend(b'\x00' * (page_size - len(chunk)))
-                else:
-                    flat.extend(b'\x00' * page_size)
-            obj_len = len(flat) - obj_off
+            raw_obj = reconstruct_lx_object_bytes(self.data, lx, obj)
+            flat.extend(raw_obj)
+            obj_len = len(raw_obj)
             self._sections.append((obj.reloc_base_addr, obj_off, obj_len))
-            _extract_strings_into(bytes(flat[obj_off : obj_off + obj_len]), obj.reloc_base_addr, self.strings)
+            _extract_strings_into(raw_obj, obj.reloc_base_addr, self.strings)
             if 'EXECUTABLE' in obj.flag_names and first_code is None:
                 first_code = (obj.reloc_base_addr, obj.reloc_base_addr + obj_len)
         if flat:
@@ -1871,13 +1877,40 @@ class WindowAnalyzer:
 
     def _build_plt_s390(self, binary) -> None:
         got_to_sym: Dict[int, str] = {}
+        ordered_syms: List[str] = []
+        is_64 = len(self.data) >= 5 and self.data[4] == 2
         with _quiet_lief_scope():
             try:
-                for rel in binary.pltgot_relocations:
-                    if rel.has_symbol and rel.symbol.name:
-                        got_to_sym[int(rel.address)] = rel.symbol.name.split('@')[0]
+                rela_plt = binary.get_section(".rela.plt")
+                if rela_plt is not None:
+                    raw = bytes(rela_plt.content)
+                    step = 24 if is_64 else 12
+                    for off in range(0, len(raw) - step + 1, step):
+                        if is_64:
+                            r_offset, r_info = struct.unpack_from(">QQ", raw, off)
+                            sym_idx = r_info >> 32
+                        else:
+                            r_offset, r_info = struct.unpack_from(">II", raw, off)
+                            sym_idx = r_info >> 8
+                        try:
+                            sym = binary.dynamic_symbols[sym_idx]
+                            if sym.name:
+                                clean = sym.name.split('@')[0]
+                                got_to_sym[r_offset] = clean
+                                ordered_syms.append(clean)
+                        except Exception:
+                            pass
             except Exception:
                 pass
+            if not got_to_sym:
+                try:
+                    for rel in binary.pltgot_relocations:
+                        if rel.has_symbol and rel.symbol.name:
+                            clean = rel.symbol.name.split('@')[0]
+                            got_to_sym[int(rel.address)] = clean
+                            ordered_syms.append(clean)
+                except Exception:
+                    pass
         plt_sec = binary.get_section(".plt")
         if plt_sec is not None and got_to_sym:
             pdata = bytes(plt_sec.content)
@@ -1889,6 +1922,10 @@ class WindowAnalyzer:
                     got_va = stub_va + disp * 2
                     if got_va in got_to_sym:
                         self.plt[stub_va] = got_to_sym[got_va]
+            # S118-GAP-1: 31-bit s390 ELF32 PLT uses 32-byte stubs (`l %r1, disp(%r12); br %r1`)
+            if not self.plt and ordered_syms and len(pdata) >= 32 + len(ordered_syms) * 32:
+                for idx, sym_name in enumerate(ordered_syms):
+                    self.plt[pva + 32 + idx * 32] = sym_name
         with _quiet_lief_scope():
             try:
                 for sym in binary.symbols:
@@ -1897,6 +1934,51 @@ class WindowAnalyzer:
                         self._func_starts.add(int(sym.value))
             except Exception:
                 pass
+
+    @staticmethod
+    def _is_coff_obj_data(data: bytes) -> bool:
+        try:
+            from ablation.analyzers.rtos_objects import is_coff_obj
+            return is_coff_obj(data)
+        except Exception:
+            return False
+
+    def _load_bsd_m68k_aout(self) -> None:
+        from ablation.analyzers.rtos_objects import parse_bsd_m68k_aout
+
+        img = parse_bsd_m68k_aout(self.data, source=self.path or '<memory>')
+        self.arch = 'm68k'
+        self.base_va = img.text_va
+        self._is_pie = False
+        flat = img.text_bytes + img.data_bytes
+        self._sections = [(img.text_va, 0, len(img.text_bytes))]
+        if img.data_bytes:
+            self._sections.append((img.data_va, len(img.text_bytes), len(img.data_bytes)))
+        self.data = flat
+        self._text_start = img.text_va
+        self._text_end = img.text_va + len(img.text_bytes)
+        self.plt = dict(img.plt)
+        self.strings = dict(img.strings)
+        self._func_starts = set(img.func_starts)
+        for nm, va in img.exports.items():
+            self._sym_names[va] = nm
+
+    def _load_coff_obj(self) -> None:
+        from ablation.analyzers.rtos_objects import parse_coff_obj
+
+        img = parse_coff_obj(self.data, source=self.path or '<memory>')
+        self.arch = img.arch
+        self.base_va = img.text_start
+        self._is_pie = False
+        self._sections = list(img.sections)
+        self.data = img.flat_image
+        self._text_start = img.text_start
+        self._text_end = img.text_end
+        self.plt = dict(img.plt)
+        self.strings = dict(img.strings)
+        self._func_starts = set(img.func_starts)
+        for nm, va in img.exports.items():
+            self._sym_names[va] = nm
 
     def _build_plt(self, binary) -> None:
         if self.arch in ('sparc', 'sparc64'):
@@ -2542,6 +2624,8 @@ class WindowAnalyzer:
                 is_elf_be = self.data[:4] == b'\x7fELF' and len(self.data) > 5 and self.data[5] == 2
                 endian = capstone.CS_MODE_BIG_ENDIAN if is_elf_be else capstone.CS_MODE_LITTLE_ENDIAN
                 self._md = capstone.Cs(capstone.CS_ARCH_MIPS, mode | endian)
+            elif self.arch == 'm68k':
+                self._md = capstone.Cs(capstone.CS_ARCH_M68K, capstone.CS_MODE_BIG_ENDIAN | capstone.CS_MODE_M68K_040)
             elif self.arch in ('sh3', 'sh4'):
                 sh_mode = capstone.CS_MODE_SH4A if self.arch == 'sh4' else capstone.CS_MODE_SH3
                 self._md = capstone.Cs(capstone.CS_ARCH_SH, sh_mode | capstone.CS_MODE_LITTLE_ENDIAN)
@@ -2554,7 +2638,7 @@ class WindowAnalyzer:
             else:
                 self._md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
             self._md.detail = False
-            if self.arch in ('arm32', 'sh3', 'sh4', 'mips32', 'mips64'):
+            if self.arch in ('arm32', 'sh3', 'sh4', 'mips32', 'mips64', 'm68k'):
                 self._md.skipdata = True
         return self._md
 
