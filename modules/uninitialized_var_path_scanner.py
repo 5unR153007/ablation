@@ -80,6 +80,17 @@ def _parse_stack_slot(op_str: str, arch: str = '') -> Optional[str]:
         bases = ('rsp', 'rbp', 'esp', 'ebp', 'sp', 'fp', 'x29')
 
     for base in bases:
+        if arch in ('arm64', 'aarch64', 'arm32', 'arm', 'thumb'):
+            m_arm = re.search(
+                r'\[\s*(?<![a-z0-9_])' + re.escape(base) + r'(?![a-z0-9_])\s*,\s*#(-?0x[\da-f]+|-?\d+)\s*\]',
+                op,
+            )
+            if m_arm:
+                raw_off = int(m_arm.group(1), 0)
+                if raw_off == 0 and base == 'sp':
+                    return None
+                sign = '-' if raw_off < 0 else '+'
+                return f'{base}{sign}0x{abs(raw_off):x}'
         m = re.search(r'(?<![a-z0-9_])' + re.escape(base) + r'(?![a-z0-9_])\s*([+-])\s*(0x[\da-f]+|\d+)', op)
         if m:
             offset = int(m.group(2), 16 if m.group(2).startswith('0x') else 10)
@@ -91,8 +102,8 @@ def _parse_stack_slot(op_str: str, arch: str = '') -> Optional[str]:
                 return None
             return f'{base}{sign}0x{offset:x}'
         if re.search(r'\[\s*' + re.escape(base) + r'\s*\]', op):
-            # Exclude [ebp], [rbp], [esp], [rsp] (saved frame pointer / return address)
-            if base in ('ebp', 'rbp', 'esp', 'rsp'):
+            # Exclude [ebp], [rbp], [esp], [rsp], [sp] (saved frame pointer / return addr / ARM64 outgoing-arg slot)
+            if base in ('ebp', 'rbp', 'esp', 'rsp', 'sp'):
                 return None
             return f'{base}+0x0'
     return None
@@ -155,17 +166,17 @@ class UninitializedVarPathScanner:
             'cbz', 'cbnz', 'tbz', 'tbnz',
         })
 
+        addr_set: set[int] = {insn.address for insn in insns}
         leaders: set[int] = {insns[0].address}
-        for insn in insns:
+        for idx, insn in enumerate(insns):
             mn = insn.mnemonic.lower().split()[0]
             if mn in _BRANCH_MN:
                 # The next instruction is a leader
-                idx = insns.index(insn)
                 if idx + 1 < len(insns):
                     leaders.add(insns[idx + 1].address)
-                # The target of the branch is a leader
+                # Only split at verified decoded instruction boundaries (avoid mid-instruction targets)
                 target = _call_target(insn)
-                if target:
+                if target and target in addr_set:
                     leaders.add(target)
 
         # Build blocks
@@ -280,8 +291,17 @@ class UninitializedVarPathScanner:
                 continue
 
             preds = self._block_predecessors(blocks)
-            entry_va = min(blocks.keys())
-            entry_stores = self._block_stack_stores(blocks[entry_va], arch=arch)
+            block_vas = sorted(blocks.keys())
+            entry_va = block_vas[0]
+            entry_stores = set(self._block_stack_stores(blocks[entry_va], arch=arch))
+            # If the function start has pre-prologue alignment bytes before `push ebp; mov ebp, esp`
+            # or linear entry fallthrough before the first conditional branch, include those dominating stores.
+            for bva in block_vas[1:3]:
+                if preds.get(bva) == [entry_va] or (not preds.get(bva)):
+                    entry_stores |= self._block_stack_stores(blocks[bva], arch=arch)
+                    entry_va = bva
+                else:
+                    break
 
             # Find merge points: blocks with 2+ predecessors
             for block_va, pred_list in preds.items():

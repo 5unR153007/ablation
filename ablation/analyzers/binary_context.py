@@ -185,9 +185,16 @@ def _extract_embedded_text_strings_into(
             out.setdefault(base_va + match.start(), text)
 
 
-def _detect_arch(binary) -> str:
+def _detect_arch(binary, raw_data: Optional[bytes] = None) -> str:
+    # Check raw ELF header e_machine first for ISAs LIEF warns on (e.g. EM_MICROBLAZE=189)
+    if raw_data is not None and len(raw_data) >= 20 and raw_data[:4] == b'\x7fELF':
+        bo = '>' if raw_data[5] == 2 else '<'
+        e_mach = struct.unpack_from(bo + 'H', raw_data, 18)[0]
+        if e_mach in (189, 0xBAAB):
+            return 'microblaze'
     try:
-        m = str(binary.header.machine_type)
+        with _quiet_lief_scope():
+            m = str(binary.header.machine_type)
         if 'X86_64' in m or 'AMD64' in m:
             return 'x86_64'
         if 'AARCH64' in m or 'ARM64' in m:
@@ -220,6 +227,8 @@ def _detect_arch(binary) -> str:
         # EM_IA_64 (Intel Itanium / IPF): lief reports 'IA_64'
         if 'IA_64' in m or 'IA64' in m:
             return 'ia64'
+        if 'MICROBLAZE' in m or '189' in m:
+            return 'microblaze'
     except Exception:
         return 'unknown'
     return 'unknown'
@@ -227,11 +236,11 @@ def _detect_arch(binary) -> str:
 
 @contextlib.contextmanager
 def _quiet_lief_scope():
-    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT, Tandem SHT_LOPROC)."""
+    """Silence noisy LIEF C++ logs and Python enum warnings (e.g. PT_SEQUENT, Tandem SHT_LOPROC, EM_MICROBLAZE)."""
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
-            message=r".*is not a valid (?:TYPE|SHT|SECTION_TYPES|TYPES).*",
+            message=r".*is not a valid (?:TYPE|SHT|SECTION_TYPES|TYPES|ARCH).*",
             category=RuntimeWarning,
         )
         if _LIEF_OK and hasattr(lief, "logging") and hasattr(lief.logging, "level_scope"):
@@ -1106,6 +1115,9 @@ class BinaryContext:
 
             if is_macho_or_fat(data):
                 return cls._build_macho(data, path, sha)
+        if len(data) >= 8 and data[:8] == b'!<arch>\n':
+            ctx.arch = 'ar_archive'
+            return ctx
         if not _LIEF_OK:
             return ctx
 
@@ -1126,10 +1138,21 @@ class BinaryContext:
                 tns_ctx = cls._try_build_tandem_code100(data, path, sha)
                 if tns_ctx is not None:
                     return tns_ctx
+            # Detect raw bare-metal AArch64 / MicroBlaze LE boot blobs instead of defaulting to x86_64
+            if len(data) >= 32:
+                w0, w1 = struct.unpack_from('<II', data, 0)
+                if (w0 & 0xFFFF0000) == 0xB0000000 and (w1 & 0xFC1F0000) == 0xB8080000:
+                    ctx.arch = 'microblaze_raw'
+                    return ctx
+                if (w0 & 0xFC000000) == 0x14000000 or w0 == 0xAA0003F4 or (b'\x1f\x20\x03\xd5' in data[:0x4000] and (w0 & 0x1F) < 32):
+                    # Verify via AArch64 instruction validity on first 16 bytes
+                    if (w0 & 0xFC000000) == 0x14000000 or (w0 & 0xFFE0FFE0) == 0xAA0003E0:
+                        ctx.arch = 'arm64_raw'
+                        return ctx
             return ctx
 
         ctx.base_va = binary.imagebase
-        ctx.arch = _detect_arch(binary)
+        ctx.arch = _detect_arch(binary, data)
 
         with _quiet_lief_scope():
             ctx._extract_plt(binary)

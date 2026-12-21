@@ -39,12 +39,44 @@ EMPTY: Labels = frozenset()
 
 _SOURCE_NAMES: frozenset = frozenset({
     "recv", "recvfrom", "recvmsg", "read", "fread", "fgets", "gets", "getchar", "fgetc",
+    "getopt", "getopt_long",
 })
 _SINK_NAMES: frozenset = frozenset({
     "system", "execve", "execl", "execvp", "execle", "execvpe", "popen",
     "strcpy", "strcat", "sprintf", "vsprintf", "snprintf", "vsnprintf",
     "memcpy", "memmove", "gets",
 })
+# Exact AAPCS64 sink argument registers to eliminate stale-register false positives
+# (e.g., `system(const_cmd)` takes only `x0`; stale taint in `x1` from a prior `fgets` is not passed).
+_SINK_ARG_REGS: Dict[str, Tuple[str, ...]] = {
+    "system":    ("x0",),
+    "popen":     ("x0",),
+    "gets":      ("x0",),
+    "execve":    ("x0", "x1", "x2"),
+    "execl":     ("x0", "x1", "x2", "x3"),
+    "execvp":    ("x0", "x1"),
+    "execle":    ("x0", "x1", "x2", "x3"),
+    "execvpe":   ("x0", "x1", "x2"),
+    "strcpy":    ("x1",),
+    "strcat":    ("x1",),
+    "memcpy":    ("x1", "x2"),
+    "memmove":   ("x1", "x2"),
+    "sprintf":   ("x1", "x2", "x3", "x4", "x5", "x6", "x7"),
+    "vsprintf":  ("x1", "x2"),
+    "snprintf":  ("x2", "x3", "x4", "x5", "x6", "x7"),
+    "vsnprintf": ("x2", "x3"),
+}
+_BUFFER_PROPAGATORS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "__snprintf_chk":  ("x0", ("x4", "x5", "x6", "x7")),
+    "__vsnprintf_chk": ("x0", ("x4", "x5")),
+    "snprintf":        ("x0", ("x2", "x3", "x4", "x5", "x6", "x7")),
+    "sprintf":         ("x0", ("x1", "x2", "x3", "x4", "x5", "x6", "x7")),
+    "strcpy":          ("x0", ("x1",)),
+    "strcat":          ("x0", ("x1",)),
+    "strncpy":         ("x0", ("x1",)),
+    "strdup":          ("x0", ("x0",)),
+    "strsep":          ("x0", ("x0",)),
+}
 _PLT_TOL = 16
 
 
@@ -804,6 +836,26 @@ def _load_elf(path: str):
 # ARM64TaintTracker: binary-path API
 # ---------------------------------------------------------------------------
 
+def _load_elf_got_sources(path: str) -> Dict[int, str]:
+    """Return {got_slot_va: symbol_name} for external input global variables (e.g. optarg)."""
+    _GOT_INPUT_SYMS = frozenset({"optarg", "environ"})
+    got_sources: Dict[int, str] = {}
+    try:
+        import lief
+        try:
+            lief.logging.disable()
+        except Exception:
+            pass
+        elf = lief.parse(path)
+        if elf is not None:
+            for rel in elf.relocations:
+                if rel.has_symbol and rel.symbol.name in _GOT_INPUT_SYMS:
+                    got_sources[int(rel.address)] = rel.symbol.name
+    except Exception:
+        pass
+    return got_sources
+
+
 class ARM64TaintTracker:
     """
     Intraprocedural + interprocedural taint tracker for AArch64 ELF binaries.
@@ -821,7 +873,8 @@ class ARM64TaintTracker:
                  symbols: Dict[int, str],
                  custom_sinks: Optional[Set[str]] = None,
                  custom_sources: Optional[Set[str]] = None,
-                 func_starts: Optional[Iterable[int]] = None):
+                 func_starts: Optional[Iterable[int]] = None,
+                 got_sources: Optional[Dict[int, str]] = None):
         self._data         = data
         self._base_va      = base_va
         self._text_start   = text_start
@@ -832,12 +885,15 @@ class ARM64TaintTracker:
         self._func_starts: List[int] = (
             sorted({int(va) for va in func_starts}) if func_starts else []
         )
+        self._got_sources: Dict[int, str] = dict(got_sources or {})
 
     @classmethod
     def from_path(cls, path: str, custom_sinks: Optional[Set[str]] = None,
                   custom_sources: Optional[Set[str]] = None) -> "ARM64TaintTracker":
         data, base_va, text_start, text_end, syms = _load_elf(path)
-        return cls(data, base_va, text_start, text_end, syms, custom_sinks, custom_sources)
+        got_sources = _load_elf_got_sources(path)
+        return cls(data, base_va, text_start, text_end, syms, custom_sinks, custom_sources,
+                   got_sources=got_sources)
 
     @classmethod
     def from_path_full(cls, path: str, custom_sinks: Optional[Set[str]] = None,
@@ -854,6 +910,7 @@ class ARM64TaintTracker:
         import lief as _lief
 
         data, base_va, text_start, text_end, syms = _load_elf(path)
+        got_sources = _load_elf_got_sources(path)
 
         try:
             xg = XRefGraph.from_path(path)
@@ -871,7 +928,8 @@ class ARM64TaintTracker:
         except Exception:
             pass
 
-        return cls(data, base_va, text_start, text_end, syms, custom_sinks, custom_sources)
+        return cls(data, base_va, text_start, text_end, syms, custom_sinks, custom_sources,
+                   got_sources=got_sources)
 
     @classmethod
     def from_path_ko(cls, path: str, custom_sinks: Optional[Set[str]] = None,
@@ -1014,35 +1072,172 @@ class ARM64TaintTracker:
         snippet = self._data[offset:offset + length]
         return list(from_capstone(snippet, func_va))
 
+    def _sink_tainted_args(self, st: TaintState, callee_name: str) -> Tuple[List[str], Labels]:
+        """Return (tainted_arg_regs, labels) checking sink-specific AAPCS64 argument registers.
+
+        Also checks pointed-to stack buffer taint when an argument register is a frame pointer
+        (e.g., ``x0 = sp + 0x4d8`` written by ``__snprintf_chk`` before ``system(x0)``).
+        """
+        regs_to_check = _SINK_ARG_REGS.get(callee_name, ARG_REGS)
+        tainted_args: List[str] = []
+        labels: Set[str] = set()
+        for r in regs_to_check:
+            t = st.get(r)
+            if t.tainted:
+                tainted_args.append(r)
+                labels.update(t.labels)
+                continue
+            fp = st.frame_ptrs.get(r)
+            if fp is not None:
+                mt = st.mem_get(fp[0], fp[1])
+                if mt.tainted:
+                    tainted_args.append(r)
+                    labels.update(mt.labels)
+        return tainted_args, frozenset(labels)
+
+    def _propagate_buffer_call(self, st: TaintState, callee_name: Optional[str]) -> Optional[Labels]:
+        """Propagate taint into destination stack buffer for format/copy helpers (e.g. __snprintf_chk)."""
+        if not callee_name or callee_name not in _BUFFER_PROPAGATORS:
+            return None
+        dst_reg, src_regs = _BUFFER_PROPAGATORS[callee_name]
+        lbls: Set[str] = set()
+        for sr in src_regs:
+            t = st.get(sr)
+            if t.tainted:
+                lbls.update(t.labels)
+            else:
+                fp = st.frame_ptrs.get(sr)
+                if fp is not None:
+                    mt = st.mem_get(fp[0], fp[1])
+                    if mt.tainted:
+                        lbls.update(mt.labels)
+        if not lbls:
+            return None
+        dst_fp = st.frame_ptrs.get(dst_reg)
+        if dst_fp is not None:
+            st.taint_range(dst_fp[0], dst_fp[1], dst_fp[1] + 64, next(iter(sorted(lbls))))
+        return frozenset(lbls)
+
+    def _check_dynamic_stack_vla(
+        self,
+        insn: Insn,
+        st: TaintState,
+        func_va: int,
+        func_name: str,
+    ) -> Optional[TaintFindingARM64]:
+        """Flag unbounded dynamic stack allocation (`sub sp, sp, <tainted_reg>`) as CRITICAL."""
+        if insn.mnemonic not in ("sub", "subs"):
+            return None
+        rd = insn.reg(0)
+        rn = insn.reg(1)
+        rm = insn.reg(2)
+        if rd is None or rn is None or rm is None:
+            return None
+        if rd.name != "sp" or rn.name != "sp":
+            return None
+        t = st.get(rm.name)
+        if not t.tainted:
+            return None
+        # Only safe if statically bounded below a small stack guard (e.g. < 64 KiB)
+        if t.bound is not None and t.bound < 0x10000:
+            return None
+        return TaintFindingARM64(
+            func_va=func_va,
+            func_name=func_name,
+            sink_va=insn.address,
+            sink_name="dynamic_stack_vla",
+            tainted_args=[rm.name],
+            source_name=next(iter(sorted(t.labels)), "unknown"),
+            severity="CRITICAL",
+        )
+
+    def _find_source_wrappers(self, starts: List[int], func_end: Dict[int, int]) -> Dict[int, str]:
+        """Identify helper functions that wrap a direct taint source (e.g. recv_wrapper -> recv)."""
+        wrappers: Dict[int, str] = {}
+        for fva in starts:
+            fend = func_end.get(fva, self._text_end)
+            for insn in self._insns_for_func(fva, fend):
+                if insn.mnemonic == "bl":
+                    target = insn.imm(0)
+                    cname = _name_at(self._syms, target) if target else None
+                    if cname in self._source_names:
+                        wrappers[fva] = cname
+                        break
+        return wrappers
+
+    def _apply_got_source_taint(self, insn: Insn, st: TaintState, adrp_pages: Dict[str, int]) -> None:
+        """Track ADRP + LDR [reg, #off] loads from external input GOT slots (e.g. optarg)."""
+        if not self._got_sources:
+            return
+        m = insn.mnemonic
+        rd = insn.reg(0)
+        if rd is None:
+            return
+        if m == "adrp":
+            imm = insn.imm(1)
+            if imm is not None:
+                adrp_pages[rd.name] = imm
+            return
+        if m == "ldr":
+            mem = insn.first_mem()
+            if mem is not None and mem.base in adrp_pages:
+                ea = adrp_pages[mem.base] + mem.offset
+                src_sym = self._got_sources.get(ea)
+                if src_sym is not None:
+                    st.set(rd.name, Taint(frozenset({src_sym}), None))
+                    adrp_pages.pop(rd.name, None)
+                    return
+        if rd.name in adrp_pages:
+            adrp_pages.pop(rd.name, None)
+
     def _scan_func_binary(self, func_va: int, func_end: int,
-                          init_labels: Optional[Set[str]] = None) -> List[TaintFindingARM64]:
+                          init_labels: Optional[Set[str]] = None,
+                          init_arg_labels: Optional[Dict[str, Set[str]]] = None) -> List[TaintFindingARM64]:
         func_name = self._syms.get(func_va, f"fn_0x{func_va:x}")
         findings: List[TaintFindingARM64] = []
 
         eng = TaintEngine()
-        if init_labels:
+        if init_arg_labels:
+            for r, lbls in init_arg_labels.items():
+                for lbl in lbls:
+                    eng.taint_register(r, lbl)
+        elif init_labels:
             for r in ARG_REGS:
                 for lbl in init_labels:
                     eng.taint_register(r, lbl)
 
         insns = self._insns_for_func(func_va, func_end)
-        for insn in insns:
+        adrp_pages: Dict[str, int] = {}
+        saved_branch_state: Optional[TaintState] = None
+        for idx_i, insn in enumerate(insns):
             m = insn.mnemonic
+            # Snapshot state at branch sites so a mid-function GCC -O2 epilogue `ret`
+            # does not discard callee-saved / frame-pointer taint for subsequent blocks.
+            if m in ISA.cond_branch_mnems or m in ISA.reg_branch_mnems:
+                saved_branch_state = eng.state.copy()
             if m == "bl":
                 target = insn.imm(0)
                 callee_name = _name_at(self._syms, target) if target else None
                 st = eng.state
 
                 if callee_name in self._source_names:
+                    # Taint indirect-return buffer (x8) or output buffer (x0/x1)
+                    if callee_name in ("recv", "recvfrom", "read"):
+                        bfp = st.frame_ptrs.get("x1")
+                        if bfp is not None:
+                            st.taint_range(bfp[0], bfp[1], bfp[1] + 256, callee_name)
+                    elif callee_name in ("fgets", "gets", "fread"):
+                        bfp = st.frame_ptrs.get("x0")
+                        if bfp is not None:
+                            st.taint_range(bfp[0], bfp[1], bfp[1] + 256, callee_name)
                     for r in CALLER_SAVED:
                         st.set(r, CLEAN)
                     for r in RET_REGS:
                         st.set(r, Taint(frozenset({callee_name}), None))
 
                 elif callee_name in self._sink_names:
-                    tainted_args = [r for r in ARG_REGS if st.get(r).tainted]
+                    tainted_args, labels = self._sink_tainted_args(st, callee_name)
                     if tainted_args:
-                        labels = frozenset().union(*(st.get(r).labels for r in tainted_args))
                         sev = "CRITICAL" if callee_name in (
                             "system", "execve", "execl", "execvp", "popen") else "HIGH"
                         findings.append(TaintFindingARM64(
@@ -1052,13 +1247,27 @@ class ARM64TaintTracker:
                             source_name=next(iter(sorted(labels)), "unknown"),
                             severity=sev,
                         ))
+                    self._propagate_buffer_call(st, callee_name)
                     eng._call_effects(insn, target)
                 else:
+                    prop_lbls = self._propagate_buffer_call(st, callee_name)
                     eng._call_effects(insn, target)
+                    if prop_lbls and callee_name in ("strdup", "strsep"):
+                        st.set("x0", Taint(prop_lbls, None))
+                for cr in CALLER_SAVED:
+                    adrp_pages.pop(cr, None)
             elif m in ISA.ret_mnems:
+                if idx_i + 1 < len(insns) and saved_branch_state is not None:
+                    eng.state = saved_branch_state.copy()
+                    adrp_pages.clear()
+                    continue
                 break
             else:
+                vla_hit = self._check_dynamic_stack_vla(insn, eng.state, func_va, func_name)
+                if vla_hit is not None:
+                    findings.append(vla_hit)
                 eng.step(insn)
+                self._apply_got_source_taint(insn, eng.state, adrp_pages)
 
         return findings
 
@@ -1078,13 +1287,25 @@ class ARM64TaintTracker:
         for i, fva in enumerate(starts):
             func_end[fva] = starts[i + 1] if i + 1 < len(starts) else self._text_end
 
+        source_wrappers = self._find_source_wrappers(starts, func_end)
         findings: List[TaintFindingARM64] = []
-        queue:    List[Tuple[int, int, Set[str]]] = [(fva, depth, set()) for fva in starts]
+        # Queue items: (func_va, remaining_depth, {arg_reg: frozenset(labels)})
+        queue:    List[Tuple[int, int, Dict[str, FrozenSet[str]]]] = [(fva, depth, {}) for fva in starts]
         visited:  Dict[Tuple, int] = {}
 
+        def _resolve_func(c_va: int) -> Optional[int]:
+            if c_va in func_end:
+                return c_va
+            for off in range(4, _PLT_TOL + 1, 4):
+                if c_va + off in func_end:
+                    return c_va + off
+                if c_va - off in func_end and c_va - off > 0:
+                    return c_va - off
+            return None
+
         while queue:
-            fva, d, init_labels = queue.pop(0)
-            key = (fva,) + tuple(sorted(init_labels))
+            fva, d, init_arg_map = queue.pop(0)
+            key = (fva, tuple(sorted((r, tuple(sorted(ls))) for r, ls in init_arg_map.items())))
             if visited.get(key, -1) >= d:
                 continue
             visited[key] = d
@@ -1092,27 +1313,40 @@ class ARM64TaintTracker:
             func_name = self._syms.get(fva, f"fn_0x{fva:x}")
 
             eng = TaintEngine()
-            for r in ARG_REGS:
-                for lbl in init_labels:
+            for r, lbls in init_arg_map.items():
+                for lbl in lbls:
                     eng.taint_register(r, lbl)
 
-            for insn in self._insns_for_func(fva, fend):
+            adrp_pages: Dict[str, int] = {}
+            insns_f = self._insns_for_func(fva, fend)
+            saved_branch_state: Optional[TaintState] = None
+            for idx_i, insn in enumerate(insns_f):
                 m = insn.mnemonic
+                if m in ISA.cond_branch_mnems or m in ISA.reg_branch_mnems:
+                    saved_branch_state = eng.state.copy()
                 if m == "bl":
                     target = insn.imm(0)
                     callee_name = _name_at(self._syms, target) if target else None
+                    resolved_fn = _resolve_func(target) if target else None
                     st = eng.state
 
                     if callee_name in self._source_names:
+                        if callee_name in ("recv", "recvfrom", "read"):
+                            bfp = st.frame_ptrs.get("x1")
+                            if bfp is not None:
+                                st.taint_range(bfp[0], bfp[1], bfp[1] + 256, callee_name)
+                        elif callee_name in ("fgets", "gets", "fread"):
+                            bfp = st.frame_ptrs.get("x0")
+                            if bfp is not None:
+                                st.taint_range(bfp[0], bfp[1], bfp[1] + 256, callee_name)
                         for r in CALLER_SAVED:
                             st.set(r, CLEAN)
                         for r in RET_REGS:
                             st.set(r, Taint(frozenset({callee_name}), None))
 
                     elif callee_name in self._sink_names:
-                        tainted_args = [r for r in ARG_REGS if st.get(r).tainted]
+                        tainted_args, labels = self._sink_tainted_args(st, callee_name)
                         if tainted_args:
-                            labels = frozenset().union(*(st.get(r).labels for r in tainted_args))
                             sev = "CRITICAL" if callee_name in (
                                 "system", "execve", "execl", "execvp", "popen") else "HIGH"
                             findings.append(TaintFindingARM64(
@@ -1122,24 +1356,46 @@ class ARM64TaintTracker:
                                 source_name=next(iter(sorted(labels)), "unknown"),
                                 severity=sev,
                             ))
+                        self._propagate_buffer_call(st, callee_name)
                         eng._call_effects(insn, target)
                     else:
-                        tainted_into = [r for r in ARG_REGS if st.get(r).tainted]
-                        if d > 0 and tainted_into:
-                            callee_labels = set().union(*(st.get(r).labels for r in tainted_into))
-                            c_va = target or 0
-                            for off in range(0, _PLT_TOL + 1, 4):
-                                if c_va + off in func_end:
-                                    c_va += off; break
-                                if c_va - off in func_end and c_va - off > 0:
-                                    c_va -= off; break
-                            if c_va in func_end:
-                                queue.append((c_va, d - 1, callee_labels))
+                        # Propagate exact tainted argument register map to callee
+                        if d > 0 and resolved_fn is not None:
+                            tainted_map: Dict[str, FrozenSet[str]] = {}
+                            for r in ARG_REGS:
+                                t = st.get(r)
+                                if t.tainted:
+                                    tainted_map[r] = t.labels
+                            if tainted_map:
+                                queue.append((resolved_fn, d - 1, tainted_map))
+
+                        # If callee wraps a direct source (e.g. recv_wrapper -> recv), taint both
+                        # its return register and AAPCS64 indirect-return buffer (x8).
+                        wrap_src = source_wrappers.get(resolved_fn) if resolved_fn is not None else None
+                        x8_fp = st.frame_ptrs.get("x8")
+                        prop_lbls = self._propagate_buffer_call(st, callee_name)
                         eng._call_effects(insn, target)
+                        if wrap_src is not None:
+                            for r in RET_REGS:
+                                st.set(r, Taint(frozenset({wrap_src}), None))
+                            if x8_fp is not None:
+                                st.taint_range(x8_fp[0], x8_fp[1], x8_fp[1] + 64, wrap_src)
+                        elif prop_lbls and callee_name in ("strdup", "strsep"):
+                            st.set("x0", Taint(prop_lbls, None))
+                    for cr in CALLER_SAVED:
+                        adrp_pages.pop(cr, None)
                 elif m in ISA.ret_mnems:
+                    if idx_i + 1 < len(insns_f) and saved_branch_state is not None:
+                        eng.state = saved_branch_state.copy()
+                        adrp_pages.clear()
+                        continue
                     break
                 else:
+                    vla_hit = self._check_dynamic_stack_vla(insn, eng.state, fva, func_name)
+                    if vla_hit is not None:
+                        findings.append(vla_hit)
                     eng.step(insn)
+                    self._apply_got_source_taint(insn, eng.state, adrp_pages)
 
         seen: Set[Tuple] = set()
         unique: List[TaintFindingARM64] = []

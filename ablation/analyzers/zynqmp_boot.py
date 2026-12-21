@@ -83,6 +83,13 @@ class ZynqMpBootImage:
         iht_checksum_valid: bool,
         image_header_table_offset: int,
         partition_header_table_offset: int,
+        *,
+        source_offset: int = 0,
+        pmufw_length: int = 0,
+        total_pmufw_length: int = 0,
+        fsbl_length: int = 0,
+        total_fsbl_length: int = 0,
+        fsbl_exec_attrs: int = 0,
     ) -> None:
         self._data = data
         self.images = tuple(images)
@@ -91,6 +98,61 @@ class ZynqMpBootImage:
         self.iht_checksum_valid = iht_checksum_valid
         self.image_header_table_offset = image_header_table_offset
         self.partition_header_table_offset = partition_header_table_offset
+        self.source_offset = source_offset
+        self.pmufw_length = pmufw_length
+        self.total_pmufw_length = total_pmufw_length
+        self.fsbl_length = fsbl_length
+        self.total_fsbl_length = total_fsbl_length
+        self.fsbl_exec_attrs = fsbl_exec_attrs
+
+    @property
+    def has_combined_pmufw_fsbl(self) -> bool:
+        """True when BootROM header bundles MicroBlaze PMUFW ahead of FSBL in partition 0."""
+        if not self.partitions or self.total_pmufw_length <= 0 or self.total_fsbl_length <= 0:
+            return False
+        p0 = self.partitions[0]
+        return (
+            self.source_offset == p0.offset
+            and self.source_offset + self.total_pmufw_length + self.total_fsbl_length <= len(self._data)
+            and self.total_pmufw_length + self.total_fsbl_length <= p0.encrypted_length
+        )
+
+    @property
+    def pmufw_bytes(self) -> bytes:
+        """Return the BootROM-loaded MicroBlaze PMU firmware payload if bundled, else b''."""
+        if not self.has_combined_pmufw_fsbl:
+            return b""
+        return self._data[self.source_offset : self.source_offset + self.pmufw_length]
+
+    @property
+    def fsbl_bytes(self) -> bytes:
+        """Return the separated FSBL payload (following PMUFW when bundled, else partition 0)."""
+        if self.has_combined_pmufw_fsbl:
+            fsbl_off = self.source_offset + self.total_pmufw_length
+            return self._data[fsbl_off : fsbl_off + self.fsbl_length]
+        return self.partitions[0].payload if self.partitions else b""
+
+    def split_pmufw_and_fsbl(self) -> dict[str, object] | None:
+        """Split a BootROM-combined [pmufw_image] + [bootloader] partition 0 cleanly (UG1085 Table 11-4)."""
+        if not self.has_combined_pmufw_fsbl:
+            return None
+        p0 = self.partitions[0]
+        fsbl_off = self.source_offset + self.total_pmufw_length
+        return {
+            "pmufw_offset": self.source_offset,
+            "pmufw_length": self.pmufw_length,
+            "total_pmufw_length": self.total_pmufw_length,
+            "pmufw_load_address": 0xFFDC0000,
+            "pmufw_isa": "microblaze_le",
+            "pmufw_bytes": self._data[self.source_offset : self.source_offset + self.pmufw_length],
+            "fsbl_offset": fsbl_off,
+            "fsbl_length": self.fsbl_length,
+            "total_fsbl_length": self.total_fsbl_length,
+            "fsbl_load_address": p0.load_address,
+            "fsbl_exec_address": p0.exec_address,
+            "fsbl_isa": "aarch64" if p0.destination_cpu.startswith("A53") else "arm32",
+            "fsbl_bytes": self._data[fsbl_off : fsbl_off + self.fsbl_length],
+        }
 
     @classmethod
     def from_path(cls, path: str) -> "ZynqMpBootImage":
@@ -110,6 +172,12 @@ class ZynqMpBootImage:
             raise ZynqMpBootError("not a Zynq UltraScale+ boot image")
 
         boot_checksum_valid = _checksum(data, 0x20, 0x28) == _u32(data, 0x48)
+        source_offset = _u32(data, 0x30)
+        pmufw_length = _u32(data, 0x34)
+        total_pmufw_length = _u32(data, 0x38)
+        fsbl_length = _u32(data, 0x3C)
+        total_fsbl_length = _u32(data, 0x40)
+        fsbl_exec_attrs = _u32(data, 0x44)
         iht_offset = _u32(data, 0x98)
         pht_offset = _u32(data, 0x9C)
         _require_range(data, iht_offset, 0x40, "image header table")
@@ -146,6 +214,12 @@ class ZynqMpBootImage:
             iht_checksum_valid,
             iht_offset,
             pht_offset,
+            source_offset=source_offset,
+            pmufw_length=pmufw_length,
+            total_pmufw_length=total_pmufw_length,
+            fsbl_length=fsbl_length,
+            total_fsbl_length=total_fsbl_length,
+            fsbl_exec_attrs=fsbl_exec_attrs,
         )
         if validate_checksums and not all((
             boot_checksum_valid,
@@ -162,6 +236,13 @@ class ZynqMpBootImage:
             f"IHT=0x{self.image_header_table_offset:x} PHT=0x{self.partition_header_table_offset:x}",
             f"  header checksums: boot={self.boot_header_checksum_valid} IHT={self.iht_checksum_valid}",
         ]
+        if self.has_combined_pmufw_fsbl:
+            fsbl_off = self.source_offset + self.total_pmufw_length
+            lines.append(
+                f"  combined BootROM payload: PMUFW(microblaze_le) offset=0x{self.source_offset:x} "
+                f"size=0x{self.pmufw_length:x} load=0xffdc0000 + "
+                f"FSBL offset=0x{fsbl_off:x} size=0x{self.fsbl_length:x} load=0x{self.partitions[0].load_address:x}"
+            )
         for partition in self.partitions:
             lines.append(
                 f"  [{partition.index}] {partition.name}: offset=0x{partition.offset:x} "
@@ -171,12 +252,21 @@ class ZynqMpBootImage:
             )
         return "\n".join(lines)
 
-    def extract_all(self, output_dir: str) -> list[Path]:
+    def extract_all(self, output_dir: str, *, split_pmufw: bool = False) -> list[Path]:
         """Extract raw stored partitions using generated, traversal-safe filenames."""
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
         paths: list[Path] = []
         for partition in self.partitions:
+            if split_pmufw and partition.index == 0 and self.has_combined_pmufw_fsbl:
+                split = self.split_pmufw_and_fsbl()
+                assert split is not None
+                pmu_path = destination / "00a-pmufw-microblaze.bin"
+                fsbl_path = destination / "00b-fsbl-aarch64.bin"
+                pmu_path.write_bytes(split["pmufw_bytes"])  # type: ignore[arg-type]
+                fsbl_path.write_bytes(split["fsbl_bytes"])  # type: ignore[arg-type]
+                paths.extend([pmu_path, fsbl_path])
+                continue
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", partition.name).strip("._") or "partition"
             path = destination / f"{partition.index:02d}-{safe_name}.bin"
             path.write_bytes(partition.payload)

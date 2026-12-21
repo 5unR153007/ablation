@@ -526,6 +526,8 @@ def _elf_arch(data: bytes) -> str:
         return 'ppc64le' if ei_data == 1 else 'ppc64'
     if e_machine == 50:    # EM_IA_64 (Intel Itanium / IPF)
         return 'ia64'
+    if e_machine in (189, 0xBAAB):  # EM_MICROBLAZE (Xilinx MicroBlaze)
+        return 'microblaze'
     if e_machine == 224:   # EM_AMDGPU (AMD ROCm / HIP GPU HSACO)
         return 'amdgpu'
     return 'x86_64'
@@ -1172,7 +1174,6 @@ class WindowAnalyzer:
             if sym.is_undefined:
                 self.plt.setdefault(sym.value, sym.name)
             elif sym.is_function or (sym.is_external and _in_text(sym.value) is not None):
-                self.plt.setdefault(sym.value, sym.name)
                 self._sym_names.setdefault(sym.value, sym.name)
                 starts.add(sym.value)
 
@@ -2282,6 +2283,53 @@ class WindowAnalyzer:
                     got_va = (got_base + disp) & 0xFFFFFFFF
                     if got_va in got_to_sym:
                         self.plt[stub_va] = got_to_sym[got_va]
+
+        # Mirror BinaryContext ET_REL i386 .rel.text R_386_PC32/R_386_PLT32 synthetic PLTs
+        if not self.plt:
+            try:
+                ft_str = str(getattr(binary.header, 'file_type', ''))
+            except Exception:
+                ft_str = ''
+            if ft_str.endswith('.REL') or ft_str == 'REL':
+                text_sec = None
+                try:
+                    text_sec = binary.get_section('.text')
+                except Exception:
+                    text_sec = None
+                if text_sec is not None:
+                    t_data = bytes(text_sec.content)
+                    t_va = int(text_sec.virtual_address)
+                    ext_base = 0xFE000000
+                    ext_by_name: Dict[str, int] = {}
+                    try:
+                        for rel in binary.relocations:
+                            rsec = getattr(rel, 'section', None)
+                            if rsec is not None and getattr(rsec, 'name', '') != '.text':
+                                continue
+                            rtype = str(getattr(rel, 'type', ''))
+                            if 'PC32' not in rtype and 'PLT32' not in rtype:
+                                continue
+                            rel_addr = int(rel.address)
+                            rel_off = rel_addr - t_va
+                            if rel_off < 1 or rel_off + 4 > len(t_data):
+                                continue
+                            if t_data[rel_off - 1] not in (0xE8, 0xE9):
+                                continue
+                            sym = getattr(rel, 'symbol', None)
+                            if sym is None:
+                                continue
+                            snm = getattr(sym, 'name', '') or ''
+                            if not snm:
+                                continue
+                            ssec = getattr(sym, 'section', None)
+                            if ssec is not None and getattr(ssec, 'name', '') == '.text':
+                                continue
+                            if snm not in ext_by_name:
+                                tva = ext_base + len(ext_by_name) * 4
+                                ext_by_name[snm] = tva
+                                self.plt[tva] = snm
+                    except Exception:
+                        pass
 
     def _build_plt_arm64(self, binary, got_to_sym: Dict[int, str]) -> None:
         # ARM64 PLT stub: adrp x16, page / ldr x17, [x16, #off] / br x17 (12 bytes, padded to 16)

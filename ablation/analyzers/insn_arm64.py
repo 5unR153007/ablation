@@ -246,7 +246,7 @@ def from_listing(text: str, base: int = 0x400000) -> Iterator[Insn]:
     """Yield Insn from a hand-written assembly listing. ``//`` and ``;`` start comments."""
     pc = base
     for line in text.splitlines():
-        s = re.split(r"//|;", line, 1)[0].strip()
+        s = re.split(r"//|;", line, maxsplit=1)[0].strip()
         if not s or re.match(r"^[A-Za-z_.$][\w.$]*:$", s):
             continue
         m = _LISTING_RE.match(s)

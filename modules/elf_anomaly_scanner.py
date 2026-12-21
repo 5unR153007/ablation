@@ -150,15 +150,25 @@ class ELFAnomalyScanner:
                         'MEDIUM',
                     ))
 
-            # Check 6: very large section/segment count mismatch
-            nsec = elf.header.numberof_sections
+            # Check 6: very large allocated-section / segment count mismatch
+            # Count only SHF_ALLOC sections so normal DWARF/relocation/symtab tables in
+            # unstripped libraries (GCC 3.2 .so) and single-PT_LOAD bare-metal firmware ELFs
+            # (e.g. Xilinx MicroBlaze PLM/PSM) do not trigger false anomalies.
+            _shf_alloc = getattr(lief.ELF.Section.FLAGS, 'ALLOC', None)
+            _alloc_val = int(_shf_alloc) if _shf_alloc is not None else 0x2
+            alloc_secs = sum(
+                1 for s in elf.sections
+                if getattr(s, 'flags', 0) and (int(s.flags) & _alloc_val)
+            )
             nseg = elf.header.numberof_segments
-            if nsec > 0 and nseg > 0 and (nsec > nseg * 10 or nseg > nsec * 10):
-                findings.append(ELFAnomalyFinding(
-                    'section_segment_mismatch',
-                    f'{nsec} sections vs {nseg} segments (unusual ratio)',
-                    'LOW',
-                ))
+            is_bare_metal_single_load = (len(load_segs) == 1 and len(interp_segs) == 0 and nseg <= 2)
+            if alloc_secs > 0 and nseg > 0 and not (is_bare_metal_single_load and alloc_secs <= 32):
+                if alloc_secs > nseg * 10 or nseg > alloc_secs * 10:
+                    findings.append(ELFAnomalyFinding(
+                        'section_segment_mismatch',
+                        f'{alloc_secs} allocated sections vs {nseg} segments (unusual ratio)',
+                        'LOW',
+                    ))
 
         except Exception as e:
             findings.append(ELFAnomalyFinding('parse_error', str(e)[:80], 'LOW'))

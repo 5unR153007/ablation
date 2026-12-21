@@ -9,6 +9,8 @@ supply chain component version detection. Pure stdlib - no external dependencies
 """
 
 from bisect import bisect_right
+import lzma
+import zlib
 import re
 import math
 import struct
@@ -209,6 +211,72 @@ def _offset_in_ranges(offset: int, merged: list[tuple[int, int]], starts: list[i
 # 1. Signature scanning
 # ---------------------------------------------------------------------------
 
+def _is_valid_gzip_header(data: bytes, offset: int) -> bool:
+    """Validate candidate 2-byte gzip magic (`1f 8b`) to prevent x86/MicroBlaze opcode noise."""
+    if offset + 18 > len(data):
+        return False
+    # CM must be 8 (DEFLATE), reserved flag bits (5..7) must be 0, XFL must be 0/2/4
+    if data[offset + 2] != 0x08:
+        return False
+    flg = data[offset + 3]
+    if flg & 0xE0:
+        return False
+    if data[offset + 8] not in (0, 2, 4):
+        return False
+    chunk = data[offset : min(len(data), offset + 512)]
+    try:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(chunk, 64)
+        return len(out) >= 8 or (dec.eof and len(out) >= 1)
+    except zlib.error:
+        return False
+
+
+def _is_valid_squashfs_header(data: bytes, offset: int, magic: bytes) -> bool:
+    """Validate SquashFS superblock version and block size before flagging HIGH."""
+    if offset + 96 > len(data):
+        return False
+    bo = ">" if magic == b"\x68\x73\x71\x73" else "<"
+    block_size = struct.unpack_from(f"{bo}I", data, offset + 12)[0]
+    s_major, s_minor = struct.unpack_from(f"{bo}HH", data, offset + 28)
+    if s_major not in (3, 4) or s_minor > 16:
+        return False
+    if block_size < 4096 or block_size > (1024 * 1024) or (block_size & (block_size - 1)) != 0:
+        return False
+    return True
+
+
+def _is_valid_lzma_header(data: bytes, offset: int) -> bool:
+    """Validate a raw 13-byte LZMA_ALONE header (`5d 00 00 ...`) to prevent opcode false positives.
+
+    Bytes ``5d 00 00`` occur frequently in x86 (``pop ebp; add [eax], al``), ARM, and
+    MicroBlaze object code. Require a valid power-of-2 dictionary size (4 KiB..256 MiB),
+    a plausible uncompressed size (unknown ``-1`` or ``1..512 MiB``), and a bounded
+    probe decode via stdlib ``lzma.LZMADecompressor(format=FORMAT_ALONE)``.
+    """
+    if offset + 14 > len(data):
+        return False
+    prop = data[offset]
+    if prop >= 225:
+        return False
+    dict_size = struct.unpack_from("<I", data, offset + 1)[0]
+    if dict_size < 4096 or dict_size > (256 * 1024 * 1024) or (dict_size & (dict_size - 1)) != 0:
+        return False
+    uncomp_size = struct.unpack_from("<Q", data, offset + 5)[0]
+    if uncomp_size != 0xFFFFFFFFFFFFFFFF and (uncomp_size == 0 or uncomp_size > 512 * 1024 * 1024):
+        return False
+    # Range coder first byte must be 0x00 per LZMA specification
+    if data[offset + 13] != 0x00:
+        return False
+    chunk = data[offset : min(len(data), offset + 512)]
+    try:
+        dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+        out = dec.decompress(chunk, max_length=64)
+        return len(out) >= 16 or (dec.eof and len(out) >= 1)
+    except (lzma.LZMAError, EOFError, ValueError):
+        return False
+
+
 def scan_firmware_signatures(data: bytes) -> list:
     """
     Walk every byte offset, match against FIRMWARE_MAGIC.
@@ -252,6 +320,15 @@ def scan_firmware_signatures(data: bytes) -> list:
         for magic, fs_type in _MAGIC_SORTED:
             mlen = len(magic)
             if window[:mlen] == magic:
+                if magic == b'\x5d\x00\x00':
+                    if not _is_valid_lzma_header(data, offset):
+                        continue
+                if magic == b'\x1f\x8b':
+                    if not _is_valid_gzip_header(data, offset):
+                        continue
+                if magic in (b'\x73\x71\x73\x68', b'\x68\x73\x71\x73', b'\x71\x73\x71\x73'):
+                    if not _is_valid_squashfs_header(data, offset, magic):
+                        continue
                 if magic in _JFFS2_NODE_MAGICS:
                     if validate_jffs2_node_header(data, offset) is None:
                         continue
