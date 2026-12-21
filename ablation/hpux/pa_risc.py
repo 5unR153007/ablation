@@ -178,11 +178,14 @@ class PaRiscDecoder:
             link_register: Optional[int] = None
             if name == "ble":
                 link_register = 31
+            elif name == "b" and "X" in args and "cl" in args:
+                # PA-RISC 2.0 wide 22-bit B,L (subop 5): implicit link register is %rp (r2)
+                link_register = 2
             elif name in {"b", "bl"} and ("cl" in args or name == "bl"):
                 link_register = field(word, 6, 10)
             elif name == "bve" and ("L" in args or "cl" in args or "cp" in args):
                 link_register = 2
-            is_return = name == "bv" and field(word, 6, 10) == 2
+            is_return = (name in {"bv", "bve"} and not is_call and field(word, 6, 10) == 2)
             return Instruction(address, word, name, operands, arch, target, is_call, is_return, link_register)
         return Instruction(address, word, ".word", f"0x{word:08x}")
 

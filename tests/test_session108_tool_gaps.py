@@ -293,7 +293,8 @@ def test_real_gap1_hpux_som_ondemand_and_ghostscript():
     gs = BinaryContext.build(str(S107_INP / "gs_hp_parisc_som"))
     assert len(gs.plt) >= 116
     assert len(gs.exports) >= 1600
-    assert len(gs.callees_of(0x5AA88)) >= 50  # scan_binary_token export stub -> body
+    # Session 123 (v3.7.0) filters intra-function b,l ...,%r0 gotos; scan_binary_token has 24 true calls.
+    assert len(gs.callees_of(0x5AA88)) >= 20  # scan_binary_token export stub -> body
     zbf_callees = [lbl for _, lbl in gs.callees_of(0x2BC10)]
     assert "dict_int_param" in zbf_callees
     assert "dict_lookup" in zbf_callees

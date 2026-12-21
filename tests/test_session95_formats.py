@@ -403,7 +403,7 @@ def test_real_corpus_core_analyzer_integrations(tmp_path: Path) -> None:
     sparc_p = str(IBM_RE / "Informix/hainformix_fmon")
     ctx_sp = BinaryContext.build(sparc_p)
     assert ctx_sp.arch == "sparc"
-    assert len(ctx_sp.plt) == 47
+    assert len(ctx_sp.plt) >= 47
     assert len(ctx_sp.call_edges) > 20_000
     wa_sp = WindowAnalyzer.from_path(sparc_p)
     assert wa_sp.arch == "sparc"

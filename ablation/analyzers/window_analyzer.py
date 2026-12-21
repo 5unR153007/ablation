@@ -520,6 +520,8 @@ def _elf_arch(data: bytes) -> str:
         return 'ppc64le' if ei_data == 1 else 'ppc64'
     if e_machine == 50:    # EM_IA_64 (Intel Itanium / IPF)
         return 'ia64'
+    if e_machine == 224:   # EM_AMDGPU (AMD ROCm / HIP GPU HSACO)
+        return 'amdgpu'
     return 'x86_64'
 
 
@@ -814,6 +816,8 @@ class WindowAnalyzer:
             self._load_chrp_boot()
         elif self.arch == 'm88k' and data:
             self._load_m88k()
+        elif self.arch == 'amdgpu' and data and data[:4] == b'\x7fELF':
+            self._load_amdgpu()
         elif self.arch == 'ia64' and data and data[:4] == b'\x7fELF':
             self._load_ia64()
         elif self.arch in ('mips32', 'mips64') and data and data[:4] == b'\x7fELF':
@@ -898,6 +902,27 @@ class WindowAnalyzer:
         if entry:
             self._func_starts.add(entry)
             self._sym_names[entry] = '_m88k_entry'
+
+    def _load_amdgpu(self) -> None:
+        from ablation.analyzers.amdgpu_elf import parse_amdgpu_elf
+
+        try:
+            img = parse_amdgpu_elf(self.data, source=self.path or '<memory>')
+        except Exception:
+            return
+        self.base_va = img.base_va
+        self._is_pie = False
+        self._text_start = img.text_va
+        self._text_end = img.text_va + img.text_size
+        self._sections = [
+            (s.vaddr, s.offset, s.size)
+            for s in img.sections
+            if s.size > 0 and s.vaddr > 0 and s.sh_type != 8 and s.offset + s.size <= len(self.data)
+        ]
+        self.plt = {}
+        self._sym_names = {va: nm for nm, va in img.exports.items()}
+        self.strings = dict(img.strings)
+        self._func_starts = set(img.func_starts)
 
     def _load_ia64(self) -> None:
         from ablation.analyzers.insn_ia64 import Ia64Decoder, parse_ia64_elf
@@ -2106,6 +2131,36 @@ class WindowAnalyzer:
                         self.plt[int(rel.address)] = rel.symbol.name.split('@')[0]
             except Exception:
                 pass
+        # S122-GAP-5: Mirror SPARC ET_REL .rela.text R_SPARC_WPLT30 / WDISP30 synthetic external PLTs
+        if not self.plt:
+            try:
+                ft_str = str(getattr(binary.header, 'file_type', ''))
+            except Exception:
+                ft_str = ''
+            if ft_str.endswith('.REL') or ft_str == 'REL':
+                ext_base = 0xFFFFFFFE00000000 if self.arch == 'sparc64' else 0xFE000000
+                ext_by_name: Dict[str, int] = {}
+                try:
+                    for rel in binary.relocations:
+                        rsec = getattr(rel, 'section', None)
+                        if rsec is None or getattr(rsec, 'name', '') != '.text':
+                            continue
+                        rtype = str(getattr(rel, 'type', ''))
+                        if 'WPLT30' not in rtype and 'WDISP30' not in rtype:
+                            continue
+                        sym = getattr(rel, 'symbol', None)
+                        if sym is None or not getattr(sym, 'name', ''):
+                            continue
+                        sym_sec = getattr(sym, 'section', None)
+                        if sym_sec is not None and getattr(sym_sec, 'name', '') == '.text':
+                            continue
+                        nm = sym.name.split('@')[0]
+                        if nm not in ext_by_name:
+                            tva = ext_base + len(ext_by_name) * 4
+                            ext_by_name[nm] = tva
+                            self.plt[tva] = nm
+                except Exception:
+                    pass
 
     def _build_plt_arm32(self, binary) -> None:
         names = []
@@ -2320,16 +2375,27 @@ class WindowAnalyzer:
                         if disp >= 0x8000:
                             disp -= 0x10000
                         r30_stubs[text_va + i] = disp
-                    # Caller PIC r30 setup: mflr r30; addis r30, r30, HI; addi r30, r30, LO
-                    elif w0 == 0x7FC802A6 and (w1 & 0xFFFF0000) == 0x3FDE0000 and (w2 & 0xFFFF0000) == 0x3BDE0000:
-                        hi = w1 & 0xFFFF
-                        lo = w2 & 0xFFFF
-                        if hi >= 0x8000:
-                            hi -= 0x10000
-                        if lo >= 0x8000:
-                            lo -= 0x10000
-                        r30_val = (text_va + i + (hi << 16) + lo) & 0xFFFFFFFF
-                        r30_inits.append((text_va + i, r30_val))
+                    # S122-GAP-4: Caller PIC r30 setup (allowing GCC -O2 scheduling between mflr/addis/addi)
+                    elif w0 == 0x7FC802A6:
+                        hi_val = None
+                        lo_val = None
+                        lim = min(n_bytes - 3, i + 52)
+                        for j in range(i + 4, lim, 4):
+                            wj = struct.unpack_from(bo + 'I', text_data, j)[0]
+                            if wj == 0x7FC802A6:
+                                break
+                            if hi_val is None and (wj & 0xFFFF0000) == 0x3FDE0000:
+                                hi_val = wj & 0xFFFF
+                                if hi_val >= 0x8000:
+                                    hi_val -= 0x10000
+                            elif lo_val is None and (wj & 0xFFFF0000) == 0x3BDE0000:
+                                lo_val = wj & 0xFFFF
+                                if lo_val >= 0x8000:
+                                    lo_val -= 0x10000
+                            if hi_val is not None and lo_val is not None:
+                                r30_val = (text_va + i + (hi_val << 16) + lo_val) & 0xFFFFFFFF
+                                r30_inits.append((text_va + i, r30_val))
+                                break
 
                 if r30_stubs and r30_inits:
                     import bisect as _bisect
@@ -2446,14 +2512,39 @@ class WindowAnalyzer:
         if not got_to_sym:
             return
 
+        code_secs = [s for s in (binary.get_section('.text'), binary.get_section('.init')) if s is not None]
+        if not code_secs:
+            return
+
+        # S122-GAP-2: IBM POWER10 ISA 3.1 PC-relative prefixed ELFv2 PLT stubs (`-mpcrel`,
+        # no TOC / .got required): pld r12, disp34@pcrel; mtctr r12; bctr
+        for sec in code_secs:
+            text_data = bytes(sec.content)
+            if len(text_data) < 16:
+                continue
+            text_va = sec.virtual_address
+            limit = min(len(text_data) - 15, _MAX_TEXT_SCAN_WORDS * 4)
+            for off in range(0, limit, 4):
+                w0, w1, w2, w3 = struct.unpack_from('<IIII', text_data, off)
+                if (
+                    (w0 & 0xFFFC0000) == 0x04100000
+                    and (w1 & 0xFFFF0000) == 0xE5800000
+                    and w2 == 0x7D8903A6
+                    and w3 == 0x4E800420
+                ):
+                    d0 = w0 & 0x3FFFF
+                    if d0 & 0x20000:
+                        d0 -= 0x40000
+                    disp34 = (d0 << 16) | (w1 & 0xFFFF)
+                    stub_va = text_va + off
+                    sym = got_to_sym.get(stub_va + disp34)
+                    if sym:
+                        self.plt[stub_va] = sym
+
         got_sec = binary.get_section('.got')
         if got_sec is None:
             return
         toc_base = got_sec.virtual_address + 0x8000
-
-        code_secs = [s for s in (binary.get_section('.text'), binary.get_section('.init')) if s is not None]
-        if not code_secs:
-            return
 
         for sec in code_secs:
             text_data = bytes(sec.content)
@@ -2652,6 +2743,17 @@ class WindowAnalyzer:
                     self.strings.setdefault(sec_va + start, s)
                 else:
                     i = start + 1
+        # S122-GAP-4: Match BinaryContext readable PT_LOAD fallback when .rodata/.data have 0 strings
+        if not self.strings and _LIEF_OK:
+            try:
+                from ablation.analyzers.binary_context import _extract_strings_into
+                for seg in binary.segments:
+                    seg_type = str(getattr(seg, 'type', ''))
+                    seg_flags = str(getattr(seg, 'flags', ''))
+                    if 'LOAD' in seg_type and 'R' in seg_flags:
+                        _extract_strings_into(bytes(seg.content), int(seg.virtual_address), self.strings)
+            except Exception:
+                pass
 
     def _cs(self):
         if self._md is None:

@@ -860,6 +860,10 @@ class BinaryContext:
         if len(data) >= 52 and data[:7] == b'\x7fELF\x01\x02\x01' and int.from_bytes(data[18:20], 'big') == 5:
             return cls._build_m88k_elf(data, path, sha)
         if len(data) >= 52 and data[:4] == b'\x7fELF':
+            from ablation.analyzers.amdgpu_elf import is_amdgpu_elf
+
+            if is_amdgpu_elf(data):
+                return cls._build_amdgpu_elf(data, path, sha)
             from ablation.analyzers.insn_ia64 import is_ia64_elf
 
             if is_ia64_elf(data):
@@ -1272,15 +1276,28 @@ class BinaryContext:
                         if disp >= 0x8000:
                             disp -= 0x10000
                         r30_stubs[text_va + i] = disp
-                    elif w0 == 0x7FC802A6 and (w1 & 0xFFFF0000) == 0x3FDE0000 and (w2 & 0xFFFF0000) == 0x3BDE0000:
-                        hi = w1 & 0xFFFF
-                        lo = w2 & 0xFFFF
-                        if hi >= 0x8000:
-                            hi -= 0x10000
-                        if lo >= 0x8000:
-                            lo -= 0x10000
-                        r30_val = (text_va + i + (hi << 16) + lo) & 0xFFFFFFFF
-                        r30_inits.append((text_va + i, r30_val))
+                    elif w0 == 0x7FC802A6:
+                        # S122-GAP-4: GCC -O2 may schedule 1..12 instructions between `mflr r30`,
+                        # `addis r30, r30, HI` (0x3FDE....), and `addi r30, r30, LO` (0x3BDE....).
+                        hi_val = None
+                        lo_val = None
+                        lim = min(n_bytes - 3, i + 52)
+                        for j in range(i + 4, lim, 4):
+                            wj = struct.unpack_from('>I', text_data, j)[0]
+                            if wj == 0x7FC802A6:
+                                break
+                            if hi_val is None and (wj & 0xFFFF0000) == 0x3FDE0000:
+                                hi_val = wj & 0xFFFF
+                                if hi_val >= 0x8000:
+                                    hi_val -= 0x10000
+                            elif lo_val is None and (wj & 0xFFFF0000) == 0x3BDE0000:
+                                lo_val = wj & 0xFFFF
+                                if lo_val >= 0x8000:
+                                    lo_val -= 0x10000
+                            if hi_val is not None and lo_val is not None:
+                                r30_val = (text_va + i + (hi_val << 16) + lo_val) & 0xFFFFFFFF
+                                r30_inits.append((text_va + i, r30_val))
+                                break
 
                 if r30_stubs and r30_inits:
                     r30_vas = [p[0] for p in r30_inits]
@@ -1396,6 +1413,39 @@ class BinaryContext:
         if not got_to_sym:
             return
 
+        # S122-GAP-2: IBM POWER10 ISA 3.1 PC-relative prefixed ELFv2 PLT stubs (`-mpcrel`,
+        # no r2 TOC register required):
+        #   pld   r12, disp34@pcrel  ; w0 = 0x04100000 | d0[17:0], w1 = 0xE5800000 | d1[15:0]
+        #   mtctr r12                ; 0x7D8903A6
+        #   bctr                     ; 0x4E800420
+        _MTCTR_P10 = 0x7D8903A6
+        _BCTR_P10 = 0x4E800420
+        for sec_name in ('.text', '.init'):
+            try:
+                sec = binary.get_section(sec_name)
+            except Exception:
+                sec = None
+            if not sec:
+                continue
+            sec_bytes = bytes(sec.content)
+            sec_va = int(sec.virtual_address)
+            for off in range(0, len(sec_bytes) - 15, 4):
+                w0, w1, w2, w3 = struct.unpack_from('<IIII', sec_bytes, off)
+                if (
+                    (w0 & 0xFFFC0000) == 0x04100000
+                    and (w1 & 0xFFFF0000) == 0xE5800000
+                    and w2 == _MTCTR_P10
+                    and w3 == _BCTR_P10
+                ):
+                    d0 = w0 & 0x3FFFF
+                    if d0 & 0x20000:
+                        d0 -= 0x40000
+                    disp34 = (d0 << 16) | (w1 & 0xFFFF)
+                    stub_va = sec_va + off
+                    sym = got_to_sym.get(stub_va + disp34)
+                    if sym:
+                        self.plt[stub_va] = sym
+
         # Find r2 from a function prologue.
         r2: Optional[int] = None
         for sec_name in ('.text', '.init'):
@@ -1451,7 +1501,7 @@ class BinaryContext:
             # (e.g. PIE DSOs where TOC is set dynamically at load time), the 4-word stub
             # scan cannot run, but .glink lazy stubs can still be mapped directly from
             # .rela.plt file order — no r2 needed.
-            if rela_plt_ordered:
+            if not self.plt and rela_plt_ordered:
                 try:
                     glink = binary.get_section('.glink')
                     if glink:
@@ -3969,9 +4019,20 @@ class BinaryContext:
                 if target is None:
                     continue
                 owner = call['owner_start']
+                owner_end = call.get('owner_end')
+                if not call.get('is_true_call'):
+                    # Drop intra-function b,l ...,%r0 gotos and PIC PC reads;
+                    # preserve only named cross-function tail-call branches.
+                    in_owner = (
+                        owner is not None
+                        and owner_end is not None
+                        and owner <= target <= owner_end
+                    )
+                    if in_owner or not call.get('name'):
+                        continue
                 if owner is None:
                     call_va = call.get('call_va')
-                    if call_va is not None and call.get('is_true_call') and target in unwind_starts:
+                    if call_va is not None and target in unwind_starts:
                         # 24-byte HP-UX SOM export stub (b,l <body_va>,rp) outside $UNWIND$
                         ctx._stub_aliases[call_va] = target
                         owner = call_va
@@ -5809,6 +5870,27 @@ class BinaryContext:
         return ctx
 
     # ── Intel Itanium (IA-64 / IPF) ELF32/ELF64 support ──────────────────────
+
+    @classmethod
+    def _build_amdgpu_elf(cls, data: bytes, path: str, sha: str) -> "BinaryContext":
+        from ablation.analyzers.amdgpu_elf import parse_amdgpu_elf
+
+        ctx = cls()
+        ctx.path = path
+        ctx.sha256 = sha
+        try:
+            img = parse_amdgpu_elf(data, source=path or "<memory>")
+        except Exception:
+            return ctx
+        ctx.arch = "amdgpu"
+        ctx.base_va = img.base_va
+        ctx.exports = dict(img.exports)
+        ctx.func_starts = list(img.func_starts)
+        ctx.strings = dict(img.strings)
+        ctx.plt = {}
+        ctx.call_edges = []
+        ctx._build_indices()
+        return ctx
 
     @classmethod
     def _build_ia64_elf(cls, data: bytes, path: str, sha: str) -> "BinaryContext":

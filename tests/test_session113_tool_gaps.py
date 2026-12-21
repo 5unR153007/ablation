@@ -148,7 +148,8 @@ def test_static_hpux_som_gtar_hp_recovery():
     assert ctx.arch == "pa-risc" and wa.arch == "pa-risc"
     assert len(ctx.func_starts) >= 1500
     assert len(ctx.exports) >= 1400
-    assert len(ctx.call_edges) >= 9000
+    # Session 123 (v3.7.0) filters 6,444 intra-function b,l ...,%r0 gotos; 2,923 true+tail calls (100% named).
+    assert len(ctx.call_edges) >= 2800
     assert len(ctx.strings) >= 700
     assert "extract_archive" in ctx.exports
 

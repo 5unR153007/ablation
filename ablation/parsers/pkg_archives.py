@@ -433,7 +433,42 @@ def extract_rpm_member(
                 if dec.eof:
                     break
         elif payload[:4] == ZSTD_MAGIC:
-            yield decompress_zstd(payload, max_bytes=max_stream_bytes)
+            # S122-GAP-1: True incremental chunked Zstd streaming (constant RAM + early abort
+            # on multi-GB RPMs such as AdvanceToolchain AT17 634 MB .zstd -> >2.15 GiB unpacked).
+            streamed_zstd = False
+            try:
+                from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+                dec = _stdlib_zstd.ZstdDecompressor()
+                for off in range(0, len(payload), step):
+                    in_chunk = payload[off : off + step]
+                    out_chunk = dec.decompress(in_chunk, max_length=step)
+                    if out_chunk:
+                        yield out_chunk
+                    while not dec.needs_input and not dec.eof:
+                        more = dec.decompress(b"", max_length=step)
+                        if not more:
+                            break
+                        yield more
+                    if dec.eof:
+                        break
+                streamed_zstd = True
+            except ImportError:
+                pass
+            if not streamed_zstd:
+                try:
+                    import zstandard as _zstd_pkg  # type: ignore[import-not-found]
+                    dctx = _zstd_pkg.ZstdDecompressor()
+                    with dctx.stream_reader(io.BytesIO(payload), read_across_frames=True) as rdr:
+                        while True:
+                            chunk = rdr.read(step)
+                            if not chunk:
+                                break
+                            yield chunk
+                    streamed_zstd = True
+                except ImportError:
+                    pass
+            if not streamed_zstd:
+                yield decompress_zstd(payload, max_bytes=max_stream_bytes)
         else:
             for off in range(0, len(payload), step):
                 yield payload[off : off + step]

@@ -132,7 +132,9 @@ class SomCorpusTests(unittest.TestCase):
         self.assertEqual(context.base_va, 0x1000)
         self.assertEqual(len(context.func_starts), 4586)
         self.assertEqual(len(context.plt), 91)
-        self.assertEqual(len(context.call_edges), 28661)
+        # Session 123 (v3.7.0) filters intra-function b,l ...,%r0 gotos out of call_edges
+        # (19,603 true calls + named cross-function tail calls vs 9,058 dropped local branches).
+        self.assertEqual(len(context.call_edges), 19603)
         self.assertEqual(context.plt[0x2F8DC], "execlp")
 
     def test_cli(self):
