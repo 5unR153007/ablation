@@ -684,6 +684,66 @@ def parse_ia64_elf(data: bytes, source: str = "<memory>") -> Ia64ElfImage:
                         if stub_va and ((bortext_va <= stub_va < bortext_end) or (text_va <= stub_va < text_end)):
                             plt_map[stub_va] = sname
 
+    # S120-GAP-4B: Resolve HP-UX IA-64 32-byte `.text` import veneers (e.g. ClearCase
+    # libatriasquidcore.so) where bundle0 begins with `addl r15 = imm22, gp` (`r1=15, r3=1`)
+    # computing `plt_slot = gp + imm22` (`gp` read pure-stdlib from `.dynamic` DT_PLTGOT=3).
+    gp_val = 0
+    dyn_sec = sec_by_name.get(".dynamic")
+    dyn_bytes = _sec_bytes(dyn_sec)
+    if dyn_bytes:
+        d_entsz = 16 if is_64 else 8
+        d_fmt = bo + ("QQ" if is_64 else "II")
+        for off in range(0, len(dyn_bytes) - d_entsz + 1, d_entsz):
+            d_tag, d_val = struct.unpack_from(d_fmt, dyn_bytes, off)
+            if d_tag == 0:
+                break
+            if d_tag == 3:  # DT_PLTGOT
+                gp_val = int(d_val)
+                break
+    text_bytes = _sec_bytes(text_sec)
+    if gp_val and plt_map and text_bytes and len(text_bytes) >= 32:
+        addr_mask = 0xFFFFFFFFFFFFFFFF if is_64 else 0xFFFFFFFF
+        for off in range(0, len(text_bytes) - 31, 16):
+            lo0, hi0 = struct.unpack_from("<QQ", text_bytes, off)
+            tmpl0 = lo0 & 0x1F
+            # Slot 0 of M-unit-first bundle (MII/MMI/MFI/MIB/MBB/MFB: tmpl in 0x00..0x17 except 0x04..0x07)
+            if tmpl0 > 0x17 or tmpl0 in (0x04, 0x05, 0x06, 0x07):
+                continue
+            s0 = (lo0 >> 5) & ((1 << 41) - 1)
+            if ((s0 >> 37) & 0xF) != 0x9:  # addl
+                continue
+            if ((s0 >> 6) & 0x7F) != 15 or ((s0 >> 20) & 0x3) != 1:  # r15, gp
+                continue
+            imm22 = (
+                (((s0 >> 36) & 1) << 21)
+                | (((s0 >> 22) & 0x1F) << 16)
+                | (((s0 >> 27) & 0x1FF) << 7)
+                | ((s0 >> 13) & 0x7F)
+            )
+            slot_va = (gp_val + _sign_extend(imm22, 22)) & addr_mask
+            sname = plt_map.get(slot_va)
+            if not sname:
+                continue
+            # Confirm second bundle ends with indirect branch `br b6` (B-slot op=0, x6=0x20)
+            lo1, hi1 = struct.unpack_from("<QQ", text_bytes, off + 16)
+            tmpl1 = lo1 & 0x1F
+            bslots1 = _B_SLOTS_BY_TEMPLATE.get(tmpl1)
+            if not bslots1:
+                continue
+            has_br_b6 = False
+            for sidx in bslots1:
+                if sidx == 0:
+                    sb = (lo1 >> 5) & ((1 << 41) - 1)
+                elif sidx == 1:
+                    sb = ((lo1 >> 46) | ((hi1 & ((1 << 23) - 1)) << 18)) & ((1 << 41) - 1)
+                else:
+                    sb = (hi1 >> 23) & ((1 << 41) - 1)
+                if ((sb >> 37) & 0xF) == 0 and ((sb >> 27) & 0x3F) == 0x20 and ((sb >> 13) & 0x7) == 6:
+                    has_br_b6 = True
+                    break
+            if has_br_b6:
+                plt_map[text_va + off] = sname
+
     # Extract strings from read-only and initialized data sections
     from ablation.analyzers.binary_context import _extract_strings_into
 

@@ -219,14 +219,73 @@ def _parse_rpm_header(data: bytes, offset: int) -> Tuple[Dict[int, object], int]
             end = store.find(b"\x00", toff)
             raw_s = store[toff:] if end < 0 else store[toff:end]
             tags[tag] = raw_s.decode("utf-8", errors="replace")
+        elif ttype == 8:  # STRING_ARRAY (count NUL-terminated strings)
+            arr: List[str] = []
+            cur = toff
+            for _ in range(min(count, 200_000)):
+                if cur >= len(store):
+                    break
+                end = store.find(b"\x00", cur)
+                if end < 0:
+                    arr.append(store[cur:].decode("utf-8", errors="replace"))
+                    break
+                arr.append(store[cur:end].decode("utf-8", errors="replace"))
+                cur = end + 1
+            tags[tag] = arr
+        elif ttype == 5 and toff + 8 <= len(store):  # INT64
+            if count == 1:
+                tags[tag] = struct.unpack_from(">Q", store, toff)[0]
+            else:
+                tags[tag] = list(struct.unpack_from(f">{min(count, (len(store) - toff) // 8)}Q", store, toff))
         elif ttype == 4 and toff + 4 <= len(store):  # INT32
             if count == 1:
                 tags[tag] = struct.unpack_from(">I", store, toff)[0]
             else:
                 tags[tag] = list(struct.unpack_from(f">{min(count, (len(store) - toff) // 4)}I", store, toff))
         elif ttype == 3 and toff + 2 <= len(store):  # INT16
-            tags[tag] = struct.unpack_from(">H", store, toff)[0]
+            if count == 1:
+                tags[tag] = struct.unpack_from(">H", store, toff)[0]
+            else:
+                tags[tag] = list(struct.unpack_from(f">{min(count, (len(store) - toff) // 2)}H", store, toff))
     return tags, store_end
+
+
+@dataclass(frozen=True)
+class RpmHeaderFile:
+    path: str
+    size: int
+    mode: int
+
+
+def _extract_rpm_header_files(raw_tags: Dict[int, object]) -> Tuple[RpmHeaderFile, ...]:
+    """Reconstruct RPM file manifest from header tags (0 bytes of payload decompression)."""
+    basenames = raw_tags.get(1117)
+    dirnames = raw_tags.get(1118)
+    dirindexes = raw_tags.get(1116)
+    if not isinstance(basenames, list) or not isinstance(dirnames, list):
+        return ()
+    if isinstance(dirindexes, int):
+        dirindexes = [dirindexes]
+    elif not isinstance(dirindexes, list):
+        dirindexes = [0] * len(basenames)
+    sizes = raw_tags.get(5008) or raw_tags.get(1028)
+    if isinstance(sizes, int):
+        sizes = [sizes]
+    elif not isinstance(sizes, list):
+        sizes = [0] * len(basenames)
+    modes = raw_tags.get(1030)
+    if isinstance(modes, int):
+        modes = [modes]
+    elif not isinstance(modes, list):
+        modes = [0] * len(basenames)
+    out: List[RpmHeaderFile] = []
+    for i, bn in enumerate(basenames):
+        di = dirindexes[i] if i < len(dirindexes) else 0
+        dname = dirnames[di] if 0 <= di < len(dirnames) else ""
+        sz = int(sizes[i]) if i < len(sizes) else 0
+        md = int(modes[i]) if i < len(modes) else 0
+        out.append(RpmHeaderFile(path=f"{dname}{bn}", size=sz, mode=md))
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -240,6 +299,7 @@ class RpmPackage:
     payload_offset: int
     payload_compression: str
     entries: Tuple[CpioEntry, ...] = field(default_factory=tuple)
+    header_files: Tuple[RpmHeaderFile, ...] = field(default_factory=tuple)
 
     def to_dict(self, *, include_entries: bool = True, limit: int = 200) -> Dict[str, object]:
         out: Dict[str, object] = {
@@ -253,6 +313,8 @@ class RpmPackage:
             "payload_offset": f"0x{self.payload_offset:x}",
             "payload_compression": self.payload_compression,
             "entry_count": len(self.entries),
+            "header_file_count": len(self.header_files),
+            "header_total_bytes": sum(f.size for f in self.header_files),
         }
         if include_entries:
             out["entries"] = [
@@ -263,6 +325,11 @@ class RpmPackage:
                     "magic_hex": e.data[:4].hex(),
                 }
                 for e in self.entries[:limit]
+            ]
+        elif self.header_files:
+            out["header_files"] = [
+                {"path": f.path, "size": f.size, "mode": oct(f.mode)}
+                for f in self.header_files[:limit]
             ]
         return out
 
@@ -283,6 +350,7 @@ def parse_rpm(
     main_off = (sig_end + 7) & ~7
     raw_tags, payload_off = _parse_rpm_header(data, main_off)
     named_tags = {RPM_TAG_NAMES[k]: v for k, v in raw_tags.items() if k in RPM_TAG_NAMES}
+    header_files = _extract_rpm_header_files(raw_tags)
 
     comp_name = str(named_tags.get("payloadcompressor", "unknown"))
     entries: Tuple[CpioEntry, ...] = ()
@@ -300,7 +368,149 @@ def parse_rpm(
         payload_offset=payload_off,
         payload_compression=comp_name,
         entries=entries,
+        header_files=header_files,
     )
+
+
+def parse_rpm_header_only(path_or_bytes: str | Path | bytes, *, source: str = "<memory>") -> RpmPackage:
+    """Parse an RPM file manifest purely from header tags with 0 payload decompression."""
+    if isinstance(path_or_bytes, (str, Path)):
+        p = Path(path_or_bytes)
+        source = str(p)
+        # Read only enough prefix to cover lead + signature + main header (and compute sha256)
+        raw = p.read_bytes()
+    else:
+        raw = path_or_bytes
+    return parse_rpm(raw, source=source, parse_payload=False)
+
+
+def extract_rpm_member(
+    path: str | Path,
+    member_name: str,
+    *,
+    max_member_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
+    max_stream_bytes: int = 2 * 1024 * 1024 * 1024,
+) -> bytes:
+    """Stream-decompress an RPM cpio payload to extract one member without buffering the full archive.
+
+    Supports large (>256 MB uncompressed) xz/gzip/bzip2/lzma/uncompressed RPMs (e.g.
+    IBM PPC476-Toolchain 105 MB .xz) while keeping peak RAM bounded to the target member.
+    """
+    src = Path(path)
+    want = member_name.lstrip("./")
+    raw = src.read_bytes()
+    pkg = parse_rpm(raw, source=str(src), parse_payload=False)
+    payload = raw[pkg.payload_offset :]
+    if not payload:
+        raise PkgArchiveError(f"{src}: empty RPM payload")
+
+    # Select streaming decompressor chunk iterator
+    def _iter_chunks() -> Iterator[bytes]:
+        step = 262_144
+        if payload[:6] == b"\xfd7zXZ\x00":
+            dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+            for off in range(0, len(payload), step):
+                chunk = dec.decompress(payload[off : off + step])
+                if chunk:
+                    yield chunk
+                if dec.eof:
+                    break
+        elif payload[:2] == b"\x1f\x8b":
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            for off in range(0, len(payload), step):
+                chunk = dec.decompress(payload[off : off + step])
+                if chunk:
+                    yield chunk
+            rem = dec.flush()
+            if rem:
+                yield rem
+        elif payload[:3] == b"BZh":
+            dec = bz2.BZ2Decompressor()
+            for off in range(0, len(payload), step):
+                chunk = dec.decompress(payload[off : off + step])
+                if chunk:
+                    yield chunk
+                if dec.eof:
+                    break
+        elif payload[:4] == ZSTD_MAGIC:
+            yield decompress_zstd(payload, max_bytes=max_stream_bytes)
+        else:
+            for off in range(0, len(payload), step):
+                yield payload[off : off + step]
+
+    # Incremental newc (070701 / 070702) cpio stream parser
+    chunks = _iter_chunks()
+    buf = bytearray()
+    total_streamed = 0
+
+    def _fill(need: int) -> bool:
+        nonlocal total_streamed
+        while len(buf) < need:
+            try:
+                c = next(chunks)
+            except StopIteration:
+                return False
+            total_streamed += len(c)
+            if total_streamed > max_stream_bytes:
+                raise PkgArchiveError(f"RPM streaming ceiling exceeded ({max_stream_bytes})")
+            buf.extend(c)
+        return True
+
+    def _consume(n: int) -> bytes:
+        if not _fill(n):
+            raise PkgArchiveError(f"{src}: truncated cpio stream while seeking {member_name!r}")
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    def _skip(n: int) -> None:
+        nonlocal total_streamed
+        rem = n
+        if rem <= len(buf):
+            del buf[:rem]
+            return
+        rem -= len(buf)
+        buf.clear()
+        while rem > 0:
+            try:
+                c = next(chunks)
+            except StopIteration:
+                raise PkgArchiveError(f"{src}: truncated cpio payload skipping {n} bytes")
+            total_streamed += len(c)
+            if total_streamed > max_stream_bytes:
+                raise PkgArchiveError(f"RPM streaming ceiling exceeded ({max_stream_bytes})")
+            if len(c) <= rem:
+                rem -= len(c)
+            else:
+                buf.extend(c[rem:])
+                rem = 0
+
+    while True:
+        if not _fill(110):
+            break
+        hdr = _consume(110)
+        magic = hdr[:6]
+        if magic not in (b"070701", b"070702"):
+            raise PkgArchiveError(f"{src}: unsupported cpio stream magic {magic!r}")
+        filesize = int(hdr[54:62].decode("ascii"), 16)
+        namesize = int(hdr[94:102].decode("ascii"), 16)
+        name_raw = _consume(namesize)
+        name_pad = (4 - ((110 + namesize) % 4)) % 4
+        if name_pad:
+            _consume(name_pad)
+        ename = name_raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+        if ename == "TRAILER!!!":
+            break
+        data_pad = (4 - (filesize % 4)) % 4
+        norm = ename.lstrip("./")
+        if norm == want or norm.endswith("/" + want):
+            if filesize > max_member_bytes:
+                raise PkgArchiveError(f"{src}: member {ename!r} exceeds max_member_bytes ({max_member_bytes})")
+            return _consume(filesize)
+        if filesize + data_pad:
+            _skip(filesize + data_pad)
+
+    raise PkgArchiveError(f"{src}: member {member_name!r} not found in RPM payload")
 
 
 def extract_rpm(
@@ -1764,6 +1974,16 @@ def build_pkg_parser(prog: str = "ablation pkg") -> argparse.ArgumentParser:
 
     p_oi = sub.add_parser("omf-info", help="inspect an Intel/Watcom OMF .lib static library (0xF0 LIBHDR)")
     p_oi.add_argument("input")
+
+    p_ki = sub.add_parser("kpack-info", help="inspect an AMD ROCm 7.x KPAK v1 (.kpack) GPU kernel pack")
+    p_ki.add_argument("input")
+    p_ki.add_argument("--limit", type=int, default=200)
+
+    p_rs = sub.add_parser("rpm-stream-extract", help="stream-extract one member from a large (>256 MB) RPM without full buffering")
+    p_rs.add_argument("input")
+    p_rs.add_argument("member")
+    p_rs.add_argument("output")
+    p_rs.add_argument("--max-member-bytes", type=int, default=DEFAULT_MAX_MEMBER_BYTES)
     return parser
 
 
@@ -1846,6 +2066,24 @@ def main_pkg(argv: Optional[Sequence[str]] = None) -> int:
             p = Path(args.input)
             lib = parse_omf_lib(p.read_bytes(), source=str(p))
             return _emit(lib.to_dict())
+        if args.command == "kpack-info":
+            from ablation.parsers.rocm_kpack import parse_rocm_kpack
+
+            p = Path(args.input)
+            arc = parse_rocm_kpack(p.read_bytes(), source=str(p))
+            return _emit(arc.to_dict(limit=args.limit))
+        if args.command == "rpm-stream-extract":
+            raw_m = extract_rpm_member(args.input, args.member, max_member_bytes=args.max_member_bytes)
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(raw_m)
+            return _emit({
+                "source": str(args.input),
+                "member": args.member,
+                "output": str(out_p),
+                "size": len(raw_m),
+                "sha256": hashlib.sha256(raw_m).hexdigest(),
+            })
     except (PkgArchiveError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

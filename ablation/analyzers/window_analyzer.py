@@ -2280,7 +2280,86 @@ class WindowAnalyzer:
         if not index_to_sym:
             return
 
-        # 2. Get .plt section VA (BSS - no file content)
+        # 2. Scan .text for PPC32 Secure-PLT call stubs (both non-PIC `lis r11; lwz r11; mtctr r11; bctr`
+        # and PIC `-fPIC` `lwz r11, disp(r30); mtctr r11; bctr` resolved via caller `mflr r30; addis; addi`)
+        # before falling back to classic BSS-PLT direct `.plt` slot VAs.
+        secure_hits = 0
+        try:
+            text_sec = binary.get_section('.text')
+            if text_sec is not None and int(text_sec.size) >= 12 and direct_slots:
+                text_data = bytes(text_sec.content)
+                text_va = int(text_sec.virtual_address)
+                n_bytes = len(text_data)
+                r30_stubs: Dict[int, int] = {}
+                r30_inits: List[Tuple[int, int]] = []
+                for i in range(0, n_bytes - 11, 4):
+                    w0, w1, w2 = struct.unpack_from(bo + 'III', text_data, i)
+                    # Non-PIC Secure-PLT: lis r11, HI; lwz r11, LO(r11); mtctr r11; bctr
+                    if (
+                        i + 16 <= n_bytes
+                        and (w0 & 0xFFFF0000) == 0x3D600000
+                        and (w1 & 0xFFFF0000) == 0x816B0000
+                        and w2 == 0x7D6903A6
+                    ):
+                        w3 = struct.unpack_from(bo + 'I', text_data, i + 12)[0]
+                        if w3 == 0x4E800420:
+                            hi = w0 & 0xFFFF
+                            lo = w1 & 0xFFFF
+                            if hi >= 0x8000:
+                                hi -= 0x10000
+                            if lo >= 0x8000:
+                                lo -= 0x10000
+                            slot_va = ((hi << 16) + lo) & 0xFFFFFFFF
+                            sname = direct_slots.get(slot_va)
+                            if sname:
+                                self.plt[text_va + i] = sname
+                                secure_hits += 1
+                    # PIC Secure-PLT: lwz r11, disp16(r30); mtctr r11; bctr
+                    elif (w0 & 0xFFFF0000) == 0x817E0000 and w1 == 0x7D6903A6 and w2 == 0x4E800420:
+                        disp = w0 & 0xFFFF
+                        if disp >= 0x8000:
+                            disp -= 0x10000
+                        r30_stubs[text_va + i] = disp
+                    # Caller PIC r30 setup: mflr r30; addis r30, r30, HI; addi r30, r30, LO
+                    elif w0 == 0x7FC802A6 and (w1 & 0xFFFF0000) == 0x3FDE0000 and (w2 & 0xFFFF0000) == 0x3BDE0000:
+                        hi = w1 & 0xFFFF
+                        lo = w2 & 0xFFFF
+                        if hi >= 0x8000:
+                            hi -= 0x10000
+                        if lo >= 0x8000:
+                            lo -= 0x10000
+                        r30_val = (text_va + i + (hi << 16) + lo) & 0xFFFFFFFF
+                        r30_inits.append((text_va + i, r30_val))
+
+                if r30_stubs and r30_inits:
+                    import bisect as _bisect
+
+                    r30_vas = [p[0] for p in r30_inits]
+                    for i in range(0, n_bytes - 3, 4):
+                        w = struct.unpack_from(bo + 'I', text_data, i)[0]
+                        if (w & 0xFC000003) != 0x48000001:  # BL
+                            continue
+                        li = (w >> 2) & 0xFFFFFF
+                        if li >= 0x800000:
+                            li -= 0x1000000
+                        site_va = text_va + i
+                        tgt_va = (site_va + li * 4) & 0xFFFFFFFF
+                        disp = r30_stubs.get(tgt_va)
+                        if disp is None or tgt_va in self.plt:
+                            continue
+                        idx_r = _bisect.bisect_right(r30_vas, site_va) - 1
+                        if idx_r >= 0:
+                            slot_va = (r30_inits[idx_r][1] + disp) & 0xFFFFFFFF
+                            sname = direct_slots.get(slot_va)
+                            if sname:
+                                self.plt[tgt_va] = sname
+                                secure_hits += 1
+        except Exception:
+            pass
+        if secure_hits:
+            return
+
+        # 3. Classic BSS-PLT fallback: .plt is SHT_NOBITS (stubs written at load time by glibc)
         try:
             plt_sec = binary.get_section('.plt')
         except Exception:
@@ -2372,42 +2451,52 @@ class WindowAnalyzer:
             return
         toc_base = got_sec.virtual_address + 0x8000
 
-        text_sec = binary.get_section('.text')
-        if text_sec is None:
+        code_secs = [s for s in (binary.get_section('.text'), binary.get_section('.init')) if s is not None]
+        if not code_secs:
             return
-        text_data = bytes(text_sec.content)
-        if not text_data:
-            return
-        text_va = text_sec.virtual_address
-        n = len(text_data) // 4
 
-        n = min(n, _MAX_TEXT_SCAN_WORDS)
+        for sec in code_secs:
+            text_data = bytes(sec.content)
+            if not text_data:
+                continue
+            text_va = sec.virtual_address
+            n = min(len(text_data) // 4, _MAX_TEXT_SCAN_WORDS)
 
-        for i in range(1, n):
-            word = struct.unpack_from('<I', text_data, i * 4)[0]
-            # ld r12, OFF(r2): opcode 58 (0x3A), RS=12, RA=2, DS-form, XO=0
-            if (word >> 26) != 58:
-                continue
-            if ((word >> 21) & 0x1F) != 12:
-                continue
-            if ((word >> 16) & 0x1F) != 2:
-                continue
-            if (word & 0x3) != 0:
-                continue
-            # Verify preceding instruction is std r2, 0x18(r1)
-            prev = struct.unpack_from('<I', text_data, (i - 1) * 4)[0]
-            if prev != _STD_R2_SAVE:
-                continue
-            # Compute GOT VA from TOC-relative signed displacement
-            ds_raw = (word >> 2) & 0x3FFF
-            if ds_raw & 0x2000:
-                ds_raw -= 0x4000
-            disp = ds_raw * 4
-            got_va = toc_base + disp
-            sym = got_to_sym.get(got_va)
-            if sym:
-                stub_va = text_va + (i - 1) * 4
-                self.plt[stub_va] = sym
+            for i in range(1, n):
+                word = struct.unpack_from('<I', text_data, i * 4)[0]
+                # ld r12, OFF(r2) [small-TOC] OR ld r12, LO(r12) [medium/large-TOC]:
+                # opcode 58 (0x3A), RT=12, DS-form, XO=0
+                if (word >> 26) != 58 or ((word >> 21) & 0x1F) != 12 or (word & 0x3) != 0:
+                    continue
+                ra = (word >> 16) & 0x1F
+                ds_raw = (word >> 2) & 0x3FFF
+                if ds_raw & 0x2000:
+                    ds_raw -= 0x4000
+                disp = ds_raw * 4
+                if ra == 2:
+                    # 4-instruction small-TOC ELFv2 stub:
+                    #   std r2, 0x18(r1) ; ld r12, OFF(r2) ; mtctr r12 ; bctr
+                    prev = struct.unpack_from('<I', text_data, (i - 1) * 4)[0]
+                    if prev != _STD_R2_SAVE:
+                        continue
+                    got_va = toc_base + disp
+                    sym = got_to_sym.get(got_va)
+                    if sym:
+                        self.plt[text_va + (i - 1) * 4] = sym
+                elif ra == 12 and i >= 2:
+                    # 5-instruction medium/large-TOC ELFv2 stub (e.g. ROCm 7.x ppc64le):
+                    #   std r2, 0x18(r1) ; addis r12, r2, HI ; ld r12, LO(r12) ; mtctr r12 ; bctr
+                    prev1 = struct.unpack_from('<I', text_data, (i - 1) * 4)[0]
+                    prev2 = struct.unpack_from('<I', text_data, (i - 2) * 4)[0]
+                    if prev2 != _STD_R2_SAVE or (prev1 & 0xFFFF0000) != 0x3D820000:
+                        continue
+                    hi = prev1 & 0xFFFF
+                    if hi >= 0x8000:
+                        hi -= 0x10000
+                    got_va = toc_base + (hi << 16) + disp
+                    sym = got_to_sym.get(got_va)
+                    if sym:
+                        self.plt[text_va + (i - 2) * 4] = sym
 
     def _build_plt_ppc64be_elfv1(self, binary) -> None:
         """PLT call-stub & .opd descriptor resolver for PPC64 Big-Endian ELFv1."""

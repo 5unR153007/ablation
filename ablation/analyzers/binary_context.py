@@ -1228,62 +1228,97 @@ class BinaryContext:
         if not got_to_sym:
             return
 
-        # Classic Linux PPC32 BSS-PLT: .plt is SHT_NOBITS (stubs written by ld.so at load time),
-        # and R_PPC_JMP_SLOT r_offset points directly to the PLT stub VA targeted by .text BL insns.
-        try:
-            plt_sec = binary.get_section('.plt')
-            if plt_sec is not None and int(plt_sec.size) > 0:
-                plt_va = int(plt_sec.virtual_address)
-                plt_end = plt_va + int(plt_sec.size)
-                for slot_va, sym_name in jmp_slot_vas.items():
-                    if plt_va <= slot_va < plt_end:
-                        self.plt[slot_va] = sym_name
-        except Exception:
-            pass
-
-        # Scan .text for 4-instruction Secure-PLT call stub pattern:
-        #   lis  r11, HI    (0x3D60xxxx)
-        #   lwz  r11, LO(r11) (0x816Bxxxx)
-        #   mtctr r11       (0x7D6903A6)
-        #   bctr            (0x4E800420)
+        # Scan .text for PPC32 Secure-PLT call stubs FIRST (both non-PIC `lis r11; lwz r11`
+        # and PIC `-fPIC` `lwz r11, disp(r30); mtctr r11; bctr` resolved via caller `mflr r30;
+        # addis r30, r30, HI; addi r30, r30, LO`). Fall back to classic BSS-PLT direct `.plt`
+        # slot VAs only when no `.text` Secure-PLT stubs exist (prevents double-counting PLTs).
         _MTCTR_R11 = 0x7D6903A6
         _BCTR      = 0x4E800420
         _LIS_R11   = 0x3D600000
         _LIS_MASK  = 0xFFFF0000
         _LWZ_R11   = 0x816B0000
         _LWZ_MASK  = 0xFFFF0000
+        secure_hits = 0
         try:
             text_sec = binary.get_section('.text')
-            if not text_sec:
-                return
-            text_data = bytes(text_sec.content)
-            text_va   = int(text_sec.virtual_address)
-            for i in range(0, len(text_data) - 15, 4):
-                w0 = struct.unpack_from('>I', text_data, i)[0]
-                if (w0 & _LIS_MASK) != _LIS_R11:
-                    continue
-                w1 = struct.unpack_from('>I', text_data, i + 4)[0]
-                if (w1 & _LWZ_MASK) != _LWZ_R11:
-                    continue
-                w2 = struct.unpack_from('>I', text_data, i + 8)[0]
-                if w2 != _MTCTR_R11:
-                    continue
-                w3 = struct.unpack_from('>I', text_data, i + 12)[0]
-                if w3 != _BCTR:
-                    continue
-                hi = w0 & 0xFFFF
-                lo = w1 & 0xFFFF
-                # Sign-extend 16-bit fields
-                if hi >= 0x8000:
-                    hi -= 0x10000
-                if lo >= 0x8000:
-                    lo -= 0x10000
-                got_va = (hi << 16) + lo
-                if got_va in got_to_sym:
-                    stub_va = text_va + i
-                    self.plt[stub_va] = got_to_sym[got_va]
+            if text_sec:
+                text_data = bytes(text_sec.content)
+                text_va   = int(text_sec.virtual_address)
+                n_bytes   = len(text_data)
+                r30_stubs: Dict[int, int] = {}
+                r30_inits: List[Tuple[int, int]] = []
+                for i in range(0, n_bytes - 11, 4):
+                    w0, w1, w2 = struct.unpack_from('>III', text_data, i)
+                    if (
+                        i + 16 <= n_bytes
+                        and (w0 & _LIS_MASK) == _LIS_R11
+                        and (w1 & _LWZ_MASK) == _LWZ_R11
+                        and w2 == _MTCTR_R11
+                    ):
+                        w3 = struct.unpack_from('>I', text_data, i + 12)[0]
+                        if w3 == _BCTR:
+                            hi = w0 & 0xFFFF
+                            lo = w1 & 0xFFFF
+                            if hi >= 0x8000:
+                                hi -= 0x10000
+                            if lo >= 0x8000:
+                                lo -= 0x10000
+                            got_va = ((hi << 16) + lo) & 0xFFFFFFFF
+                            if got_va in got_to_sym:
+                                self.plt[text_va + i] = got_to_sym[got_va]
+                                secure_hits += 1
+                    elif (w0 & 0xFFFF0000) == 0x817E0000 and w1 == _MTCTR_R11 and w2 == _BCTR:
+                        disp = w0 & 0xFFFF
+                        if disp >= 0x8000:
+                            disp -= 0x10000
+                        r30_stubs[text_va + i] = disp
+                    elif w0 == 0x7FC802A6 and (w1 & 0xFFFF0000) == 0x3FDE0000 and (w2 & 0xFFFF0000) == 0x3BDE0000:
+                        hi = w1 & 0xFFFF
+                        lo = w2 & 0xFFFF
+                        if hi >= 0x8000:
+                            hi -= 0x10000
+                        if lo >= 0x8000:
+                            lo -= 0x10000
+                        r30_val = (text_va + i + (hi << 16) + lo) & 0xFFFFFFFF
+                        r30_inits.append((text_va + i, r30_val))
+
+                if r30_stubs and r30_inits:
+                    r30_vas = [p[0] for p in r30_inits]
+                    for i in range(0, n_bytes - 3, 4):
+                        w = struct.unpack_from('>I', text_data, i)[0]
+                        if (w & 0xFC000003) != 0x48000001:  # BL
+                            continue
+                        li = (w >> 2) & 0xFFFFFF
+                        if li >= 0x800000:
+                            li -= 0x1000000
+                        site_va = text_va + i
+                        tgt_va = (site_va + li * 4) & 0xFFFFFFFF
+                        disp = r30_stubs.get(tgt_va)
+                        if disp is None or tgt_va in self.plt:
+                            continue
+                        idx_r = bisect.bisect_right(r30_vas, site_va) - 1
+                        if idx_r >= 0:
+                            slot_va = (r30_inits[idx_r][1] + disp) & 0xFFFFFFFF
+                            sname = got_to_sym.get(slot_va)
+                            if sname:
+                                self.plt[tgt_va] = sname
+                                secure_hits += 1
         except Exception:
             pass
+
+        # Classic Linux PPC32 BSS-PLT fallback: .plt is SHT_NOBITS (stubs written by ld.so),
+        # and R_PPC_JMP_SLOT r_offset points directly to the PLT stub VA targeted by .text BL insns.
+        if not secure_hits:
+            try:
+                plt_sec = binary.get_section('.plt')
+                if plt_sec is not None and int(plt_sec.size) > 0:
+                    plt_va = int(plt_sec.virtual_address)
+                    plt_end = plt_va + int(plt_sec.size)
+                    for slot_va, sym_name in jmp_slot_vas.items():
+                        if plt_va <= slot_va < plt_end:
+                            self.plt[slot_va] = sym_name
+            except Exception:
+                pass
 
     def _extract_plt_arm32(self, binary) -> None:
         # Parse .rel.plt (8-byte entries: r_offset:u32 + r_info:u32)
@@ -2111,15 +2146,24 @@ class BinaryContext:
             self._build_call_graph_sequential(data, binary)
             return
 
-        # Unlinked ELF ET_REL object files / Linux kernel modules carry placeholder
+        # Unlinked ELF ET_REL objects/kernel modules AND non-PIC x86_32 ET_DYN DT_TEXTREL
+        # shared libraries (e.g. ViaVoice-SDK audfile.so / libvtbnfc31.so) carry placeholder
         # 0xE8/0xE9 disp32 operands (-4) resolved by .rel.text / .rela.text PC32/PLT32
-        # relocations. Recover those call edges directly from relocations + symtab.
+        # relocations. Recover those call edges directly from relocations + symtab/dynsym.
         try:
             ft_str = str(getattr(binary.header, "file_type", ""))
         except Exception:
             ft_str = ""
-        if ft_str.endswith(".REL") or ft_str == "REL":
-            if self._build_call_graph_et_rel(binary):
+        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
+        has_rel_text = False
+        if not is_et_rel and self.arch == "x86_32":
+            try:
+                rt = binary.get_section(".rel.text")
+                has_rel_text = rt is not None and int(rt.size) >= 8
+            except Exception:
+                has_rel_text = False
+        if is_et_rel or has_rel_text:
+            if self._build_call_graph_et_rel(binary, is_et_rel=is_et_rel):
                 return
 
         text_sec = binary.get_section(".text")
@@ -2188,13 +2232,13 @@ class BinaryContext:
 
         self.call_edges = edges
 
-    def _build_call_graph_et_rel(self, binary) -> bool:
-        """Resolve call edges on unlinked ELF ET_REL objects and kernel modules.
+    def _build_call_graph_et_rel(self, binary, *, is_et_rel: bool = True) -> bool:
+        """Resolve call edges on ELF ET_REL objects AND non-PIC x86_32 ET_DYN DT_TEXTREL libs.
 
         Scans .rel.text / .rela.text PC32/PLT32 relocations whose preceding .text
         opcode is 0xE8 (call rel32) or 0xE9 (tail-call jmp rel32), mapping internal
-        .text targets to their symbol VAs and external undefined symbols to
-        deterministic synthetic PLT entries in ``self.plt``.
+        .text targets to their symbol VAs and external undefined symbols to existing
+        PLT stubs or deterministic synthetic PLT entries in ``self.plt``.
         """
         try:
             text_sec = binary.get_section(".text")
@@ -2210,6 +2254,7 @@ class BinaryContext:
 
         func_starts = self.func_starts
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
+        plt_by_name: Dict[str, int] = {nm: va for va, nm in self.plt.items() if nm}
         is_64 = self.arch in ("x86_64", "arm64", "ppc64", "ppc64le", "s390x", "sparc64", "mips64")
         ext_base = 0xFFFFFFFE00000000 if is_64 else 0xFE000000
         ext_va_by_name: Dict[str, int] = {}
@@ -2222,14 +2267,57 @@ class BinaryContext:
         except Exception:
             rels = []
 
+        # On non-PIC ET_DYN DT_TEXTREL (e.g. ViaVoice-SDK i386 .so), LIEF's
+        # `binary.relocations` may not tag `.rel.text` entries with `rel.section`,
+        # so parse `.rel.text` raw 8-byte Elf32_Rel records directly if needed.
+        raw_rel_pairs: List[Tuple[int, str, Optional[int], bool]] = []
         for rel in rels:
             rsec = getattr(rel, "section", None)
-            if rsec is None or getattr(rsec, "name", "") != ".text":
+            if rsec is not None and getattr(rsec, "name", "") != ".text":
                 continue
             rtype = str(getattr(rel, "type", ""))
             if "PC32" not in rtype and "PLT32" not in rtype:
                 continue
-            rel_off = int(rel.address) - sec_va
+            rel_addr = int(rel.address)
+            if not (sec_va < rel_addr <= sec_va + len(sec_data) - 4):
+                continue
+            sym = getattr(rel, "symbol", None)
+            if sym is None:
+                continue
+            snm = getattr(sym, "name", "") or ""
+            ssec = getattr(sym, "section", None)
+            sval = int(getattr(sym, "value", 0))
+            in_txt = (ssec is not None and getattr(ssec, "name", "") == ".text") or (
+                not is_et_rel and sec_va <= sval < sec_va + len(sec_data)
+            )
+            raw_rel_pairs.append((rel_addr, snm, sval if in_txt else None, in_txt))
+
+        if not raw_rel_pairs and not is_et_rel and self.arch == "x86_32":
+            try:
+                rt = binary.get_section(".rel.text")
+                dyns = list(binary.dynamic_symbols)
+                if rt is not None and dyns:
+                    rb = bytes(rt.content)
+                    for off in range(0, len(rb) - 7, 8):
+                        r_off, r_info = struct.unpack_from("<II", rb, off)
+                        r_type = r_info & 0xFF
+                        r_sym = r_info >> 8
+                        if r_type not in (2, 4):  # R_386_PC32, R_386_PLT32
+                            continue
+                        if not (sec_va < r_off <= sec_va + len(sec_data) - 4):
+                            continue
+                        if not (0 <= r_sym < len(dyns)):
+                            continue
+                        sym = dyns[r_sym]
+                        snm = sym.name or ""
+                        sval = int(sym.value)
+                        in_txt = sec_va <= sval < sec_va + len(sec_data)
+                        raw_rel_pairs.append((r_off, snm, sval if in_txt else None, in_txt))
+            except Exception:
+                pass
+
+        for rel_addr, sym_name, sval, in_txt in raw_rel_pairs:
+            rel_off = rel_addr - sec_va
             if rel_off < 1 or rel_off + 4 > len(sec_data):
                 continue
             if sec_data[rel_off - 1] not in (0xE8, 0xE9):
@@ -2242,16 +2330,11 @@ class BinaryContext:
             else:
                 owner_va = site_va
 
-            sym = getattr(rel, "symbol", None)
-            if sym is None:
-                continue
-            sym_name = getattr(sym, "name", "") or ""
-            sym_sec = getattr(sym, "section", None)
-            if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
-                target_va = sec_va + int(getattr(sym, "value", 0))
+            if in_txt and sval is not None:
+                target_va = (sec_va + sval) if is_et_rel else sval
                 label = sym_name or va_to_export.get(target_va, "")
             elif sym_name:
-                target_va = ext_va_by_name.get(sym_name)
+                target_va = plt_by_name.get(sym_name) or self.exports.get(sym_name) or ext_va_by_name.get(sym_name)
                 if target_va is None:
                     target_va = ext_base + len(ext_va_by_name) * 4
                     ext_va_by_name[sym_name] = target_va
@@ -2266,8 +2349,8 @@ class BinaryContext:
         if not edges:
             return False
 
-        # Preserve any non-relocated intra-.text direct 0xE8 calls (if present).
-        if _NUMPY_OK and func_starts:
+        # Preserve any non-relocated direct 0xE8 calls (to func_starts or PLT stubs).
+        if _NUMPY_OK and (func_starts or self.plt):
             buf = np.frombuffer(sec_data, dtype=np.uint8)
             cand_pos = np.where(buf[:-4] == 0xE8)[0]
             if len(cand_pos):
@@ -2282,13 +2365,19 @@ class BinaryContext:
                 disp_i32 = disp_u32.view(np.int32)
                 site_vas = _va_to_i64(sec_va) + cand_pos.astype(np.int64)
                 target_vas = site_vas + np.int64(5) + disp_i32.astype(np.int64)
-                func_arr = _va_arr_to_i64(func_starts)
-                hi = np.minimum(np.searchsorted(func_arr, target_vas), len(func_arr) - 1)
-                valid = func_arr[hi] == target_vas
+                valid = np.zeros(len(target_vas), dtype=bool)
+                if func_starts:
+                    func_arr = _va_arr_to_i64(func_starts)
+                    hi = np.minimum(np.searchsorted(func_arr, target_vas), len(func_arr) - 1)
+                    valid |= func_arr[hi] == target_vas
+                if self.plt:
+                    plt_arr = _va_arr_to_i64(sorted(self.plt.keys()))
+                    hi = np.minimum(np.searchsorted(plt_arr, target_vas), len(plt_arr) - 1)
+                    valid |= plt_arr[hi] == target_vas
                 for sv, tv in zip(site_vas[valid].tolist(), target_vas[valid].tolist()):
                     if sv in reloc_sites:
                         continue
-                    oi = bisect.bisect_right(func_starts, sv) - 1
+                    oi = bisect.bisect_right(func_starts, sv) - 1 if func_starts else -1
                     owner_va = func_starts[oi] if oi >= 0 else sv
                     label = self.plt.get(tv, "") or va_to_export.get(tv, "")
                     edges.append((int(owner_va), int(tv), label))
@@ -2437,7 +2526,7 @@ class BinaryContext:
 
         # BL: opcode=18 (bits 31:26), AA=0 (bit 1), LK=1 (bit 0)
         bl_idx = np.where(((words >> 26) == 18) & ((words & 3) == 1))[0]
-        if len(bl_idx) == 0:
+        if len(bl_idx) == 0 and not reloc_edges:
             self.call_edges = []
             return
 
@@ -2508,65 +2597,6 @@ class BinaryContext:
         N = len(sec_data)
         if N < 4:
             return
-
-        # S118-GAP-2A: Unlinked PowerPC ELF ET_REL kernel modules (.ko) and RTOS objects (.o)
-        # store call targets in .rela.text R_PPC_REL24 (10) / R_PPC_PLTREL24 (18) /
-        # R_PPC_LOCAL24PC (23) relocations on placeholder `bl .+0` / `b .+0` instructions.
-        try:
-            ft_str = str(getattr(binary.header, "file_type", ""))
-        except Exception:
-            ft_str = ""
-        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
-        reloc_edges: List[Tuple[int, int, str]] = []
-        reloc_sites: Set[int] = set()
-        if is_et_rel:
-            va_to_exp_rel: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
-            ext_base = 0xFFFFFFFE00000000 if self.arch == "ppc64" else 0xFE000000
-            ext_va_by_name: Dict[str, int] = {}
-            is_be = (self.arch == "ppc32") or (
-                hasattr(binary, "header")
-                and getattr(binary.header, "identity", None) is not None
-                and len(binary.header.identity) > 5
-                and binary.header.identity[5] == 2
-            )
-            w_fmt = ">I" if is_be else "<I"
-            try:
-                rels = list(binary.relocations)
-            except Exception:
-                rels = []
-            for rel in rels:
-                rsec = getattr(rel, "section", None)
-                if rsec is None or getattr(rsec, "name", "") != ".text":
-                    continue
-                rtype = str(getattr(rel, "type", ""))
-                if not any(tok in rtype for tok in ("REL24", "PLTREL24", "LOCAL24PC")):
-                    continue
-                rel_off = int(rel.address) - sec_va
-                if rel_off < 0 or rel_off + 4 > N or (rel_off & 3) != 0:
-                    continue
-                word = struct.unpack_from(w_fmt, sec_data, rel_off)[0]
-                if (word >> 26) != 18:  # PowerPC I-form B / BL
-                    continue
-                sym = getattr(rel, "symbol", None)
-                if sym is None:
-                    continue
-                sym_name = getattr(sym, "name", "") or ""
-                sym_sec = getattr(sym, "section", None)
-                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
-                    target_va = sec_va + int(getattr(sym, "value", 0))
-                    label = sym_name or va_to_exp_rel.get(target_va, "")
-                elif sym_name:
-                    target_va = ext_va_by_name.get(sym_name)
-                    if target_va is None:
-                        target_va = ext_base + len(ext_va_by_name) * 4
-                        ext_va_by_name[sym_name] = target_va
-                        self.plt[target_va] = sym_name
-                    label = sym_name
-                else:
-                    continue
-                site_va = sec_va + rel_off
-                reloc_sites.add(site_va)
-                reloc_edges.append((site_va, int(target_va), label))
 
         plt_arr = _va_arr_to_i64(sorted(self.plt.keys())) if self.plt else np.empty(0, np.int64)
         func_arr = _va_arr_to_i64(self.func_starts) if self.func_starts else np.empty(0, np.int64)
@@ -2669,65 +2699,6 @@ class BinaryContext:
         if N < 4:
             return
 
-        # S118-GAP-2A: Unlinked PowerPC ELF ET_REL kernel modules (.ko) and RTOS objects (.o)
-        # store call targets in .rela.text R_PPC_REL24 (10) / R_PPC_PLTREL24 (18) /
-        # R_PPC_LOCAL24PC (23) relocations on placeholder `bl .+0` / `b .+0` instructions.
-        try:
-            ft_str = str(getattr(binary.header, "file_type", ""))
-        except Exception:
-            ft_str = ""
-        is_et_rel = ft_str.endswith(".REL") or ft_str == "REL"
-        reloc_edges: List[Tuple[int, int, str]] = []
-        reloc_sites: Set[int] = set()
-        if is_et_rel:
-            va_to_exp_rel: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
-            ext_base = 0xFFFFFFFE00000000 if self.arch == "ppc64" else 0xFE000000
-            ext_va_by_name: Dict[str, int] = {}
-            is_be = (self.arch == "ppc32") or (
-                hasattr(binary, "header")
-                and getattr(binary.header, "identity", None) is not None
-                and len(binary.header.identity) > 5
-                and binary.header.identity[5] == 2
-            )
-            w_fmt = ">I" if is_be else "<I"
-            try:
-                rels = list(binary.relocations)
-            except Exception:
-                rels = []
-            for rel in rels:
-                rsec = getattr(rel, "section", None)
-                if rsec is None or getattr(rsec, "name", "") != ".text":
-                    continue
-                rtype = str(getattr(rel, "type", ""))
-                if not any(tok in rtype for tok in ("REL24", "PLTREL24", "LOCAL24PC")):
-                    continue
-                rel_off = int(rel.address) - sec_va
-                if rel_off < 0 or rel_off + 4 > N or (rel_off & 3) != 0:
-                    continue
-                word = struct.unpack_from(w_fmt, sec_data, rel_off)[0]
-                if (word >> 26) != 18:  # PowerPC I-form B / BL
-                    continue
-                sym = getattr(rel, "symbol", None)
-                if sym is None:
-                    continue
-                sym_name = getattr(sym, "name", "") or ""
-                sym_sec = getattr(sym, "section", None)
-                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
-                    target_va = sec_va + int(getattr(sym, "value", 0))
-                    label = sym_name or va_to_exp_rel.get(target_va, "")
-                elif sym_name:
-                    target_va = ext_va_by_name.get(sym_name)
-                    if target_va is None:
-                        target_va = ext_base + len(ext_va_by_name) * 4
-                        ext_va_by_name[sym_name] = target_va
-                        self.plt[target_va] = sym_name
-                    label = sym_name
-                else:
-                    continue
-                site_va = sec_va + rel_off
-                reloc_sites.add(site_va)
-                reloc_edges.append((site_va, int(target_va), label))
-
         buf = np.frombuffer(sec_data, dtype=np.uint8)
         word_count = N // 4
         # MSByte of each 4-byte-aligned word (index 3, 7, 11, ...)
@@ -2785,19 +2756,7 @@ class BinaryContext:
 
         va_to_export: Dict[int, str] = {va: nm for nm, va in self.exports.items()}
         edges: List[Tuple[int, int, str]] = []
-        if reloc_edges:
-            for site_va, target_va, label in reloc_edges:
-                if self.func_starts:
-                    oi = bisect.bisect_right(self.func_starts, site_va) - 1
-                    owner_va = self.func_starts[oi] if oi >= 0 else site_va
-                else:
-                    owner_va = site_va
-                edges.append((int(owner_va), int(target_va), label))
-        for site_va, owner_va, target_va in zip(insn_vas.tolist(), owner_vas.tolist(), target_vas.tolist()):
-            if site_va in reloc_sites:
-                continue
-            if is_et_rel and target_va == site_va:
-                continue
+        for owner_va, target_va in zip(owner_vas.tolist(), target_vas.tolist()):
             label = self.plt.get(target_va, "") or va_to_export.get(target_va, "")
             edges.append((int(owner_va), int(target_va), label))
 
