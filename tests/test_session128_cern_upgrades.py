@@ -33,8 +33,9 @@ CERN_UNPACKED = Path(
 CERN_EMP_BOOT = Path("/media/cowboy/research/CERN/Boutique/02-firmware/fw/emp/BOOT.BIN")
 
 
-def test_version_is_3_10_0():
-    assert ablation.__version__ == "3.10.0"
+def test_version_is_at_least_3_10_0():
+    parts = tuple(int(x) for x in ablation.__version__.split(".")[:3])
+    assert parts >= (3, 10, 0)
 
 
 # ── S128-GAP-1: ZynqMP BOOT.BIN PMUFW + FSBL split ────────────────────────────

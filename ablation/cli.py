@@ -389,6 +389,30 @@ def cmd_sfx(args):
     return main_sfx(args.arguments)
 
 
+def cmd_wic(args):
+    from ablation.parsers.wic_ext4 import main_wic
+
+    return main_wic(args.arguments)
+
+
+def cmd_felix_fleet(args):
+    from ablation.analyzers.felix_fleet import main_felix_fleet
+
+    return main_felix_fleet(args.arguments)
+
+
+def cmd_root(args):
+    from ablation.parsers.cern_root import main_root
+
+    return main_root(args.arguments)
+
+
+def cmd_aria2(args):
+    from ablation.parsers.aria2_control import main_aria2
+
+    return main_aria2(args.arguments)
+
+
 def cmd_window(args):
     """Annotated disassembly window around a VA: suitable for any coding agent or LLM."""
     from ablation.analyzers.window_analyzer import WindowAnalyzer
@@ -3122,6 +3146,26 @@ def main():
     p_sfx = sub.add_parser('sfx', help='Unified SFX payload carver, InstallShield ISc(, IBM ZZ0100, and OS/2 PACK/PACK2 analyzer')
     p_sfx.add_argument('arguments', nargs=argparse.REMAINDER, help='carve, iscab-info, iscab-extract, zz-info, or pack2-info arguments')
     p_sfx.set_defaults(func=cmd_sfx)
+
+    # wic (Zero-mount MBR/GPT + FAT32 + ext2/3/4 disk image analyzer)
+    p_wic = sub.add_parser('wic', help='Zero-mount MBR/GPT + FAT32 + ext2/ext3/ext4 .wic/.wic.gz static disk image analyzer')
+    p_wic.add_argument('arguments', nargs=argparse.REMAINDER, help='audit, ls, or cat arguments')
+    p_wic.set_defaults(func=cmd_wic)
+
+    # felix-fleet (Zero-unpack CERN FELIX FPGA release fleet analyzer)
+    p_ff = sub.add_parser('felix-fleet', help='Zero-unpack streaming analyzer for CERN FELIX FLX712/FLX182/FLX155 FPGA release fleets')
+    p_ff.add_argument('arguments', nargs=argparse.REMAINDER, help='directory or .tar.gz path')
+    p_ff.set_defaults(func=cmd_felix_fleet)
+
+    # root (CERN ROOT TFile binary container parser)
+    p_root = sub.add_parser('root', help='Pure-stdlib CERN ROOT TFile (.root) binary histogram/tree container parser')
+    p_root.add_argument('arguments', nargs=argparse.REMAINDER, help='path and optional --summary-only')
+    p_root.set_defaults(func=cmd_root)
+
+    # aria2 (aria2 control file & partial download analyzer)
+    p_aria2 = sub.add_parser('aria2', help='Pure-stdlib .aria2 control-file bitfield and partial-archive boundary analyzer')
+    p_aria2.add_argument('arguments', nargs=argparse.REMAINDER, help='path to .aria2 control file')
+    p_aria2.set_defaults(func=cmd_aria2)
 
     # prc (PalmOS 68k Resource Database)
     p_prc = sub.add_parser('prc', help='PalmOS 68k .prc resource database analyzer and Motorola 68000 code disassembler')
