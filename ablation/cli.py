@@ -3120,7 +3120,7 @@ def main():
 
     # sfx
     p_sfx = sub.add_parser('sfx', help='Unified SFX payload carver, InstallShield ISc(, IBM ZZ0100, and OS/2 PACK/PACK2 analyzer')
-    p_sfx.add_argument('arguments', nargs=argparse.REMAINDER, help='carve, iscab-info, zz-info, or pack2-info arguments')
+    p_sfx.add_argument('arguments', nargs=argparse.REMAINDER, help='carve, iscab-info, iscab-extract, zz-info, or pack2-info arguments')
     p_sfx.set_defaults(func=cmd_sfx)
 
     # prc (PalmOS 68k Resource Database)

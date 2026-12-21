@@ -309,8 +309,9 @@ def parse_aix_bff_stream(
             dsize = struct.unpack_from("<I", hdr, 56)[0]
             name = hdr[64:].split(b"\x00", 1)[0].decode("ascii", errors="replace")
 
+            ftype = mode & 0xF000
             data_off = pos + hdr_bytes
-            if rtype == FS_NAME_X:
+            if rtype == FS_NAME_X and ftype != stat.S_IFLNK:
                 if data_off + 12 > file_size:
                     break
                 fh.seek(data_off)
@@ -329,7 +330,6 @@ def parse_aix_bff_stream(
                         )
                     data_off += (blk_len + 7) & ~7
 
-            ftype = mode & 0xF000
             packed = rmagic == BFF_MAGIC_PACKED
             if ftype in (stat.S_IFREG, stat.S_IFLNK):
                 data_len = dsize if packed else size

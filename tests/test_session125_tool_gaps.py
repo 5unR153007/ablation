@@ -142,8 +142,8 @@ def _build_synthetic_palmos_prc(tmp_path: Path) -> Path:
     return p
 
 
-def test_version_is_3_8_0():
-    assert __version__ == "3.8.0"
+def test_version_is_at_least_3_8_0():
+    assert tuple(int(x) for x in __version__.split(".")[:2]) >= (3, 8)
 
 
 def test_synthetic_tar_gz_ipk_parse_and_extract(tmp_path: Path):

@@ -2053,6 +2053,7 @@ class BinaryContext:
         self.func_starts = sorted(starts)
 
     def _extract_strings(self, binary) -> None:
+        seen_names: Set[str] = set()
         for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1", ".data"):
             try:
                 sec = binary.get_section(sec_name)
@@ -2060,6 +2061,7 @@ class BinaryContext:
                 sec = None
             if not sec:
                 continue
+            seen_names.add(sec_name)
             if sec_name == ".data":
                 # Keep .rodata/.rdata entries intact on ET_REL objects where both
                 # sections report virtual_address == 0, while matching WindowAnalyzer
@@ -2070,6 +2072,19 @@ class BinaryContext:
                     self.strings.setdefault(va, text)
             else:
                 _extract_strings_into(bytes(sec.content), sec.virtual_address, self.strings)
+        # S127: Also scan mergeable string sections (.rodata.str1.4, .rodata.str1.1, .sdata*)
+        # commonly emitted by GCC/Wind River VxWorks in ET_REL objects.
+        try:
+            for sec in binary.sections:
+                sname = getattr(sec, "name", "") or ""
+                if sname not in seen_names and (sname.startswith(".rodata.") or sname.startswith(".sdata")):
+                    seen_names.add(sname)
+                    tmp_s: Dict[int, str] = {}
+                    _extract_strings_into(bytes(sec.content), sec.virtual_address, tmp_s)
+                    for va, text in tmp_s.items():
+                        self.strings.setdefault(va, text)
+        except Exception:
+            pass
         # Fallback: scan readable LOAD segments when section names are unavailable
         # (e.g. PS3 SELF→ELF where shstrtab is zeroed by scetool).
         if not self.strings and _LIEF_OK:
@@ -2683,6 +2698,86 @@ class BinaryContext:
                 else:
                     continue
                 site_va = sec_va + rel_off
+                reloc_sites.add(site_va)
+                reloc_edges.append((site_va, int(target_va), label))
+
+            # S127 (S126-GAP-5): Wind River VxWorks / GCC -mlongcall PPC32/PPC64 ET_REL
+            # call edges: `lis rD, sym@ha` (PPC_ADDR16_HA) + `addi/ori rD, rD, sym@l`
+            # (PPC_ADDR16_LO) followed within <=16 insns by `mtctr rD` + `bctrl`
+            # (or `mtlr rD` + `blrl`).
+            ha_relocs: List[Tuple[int, str, object]] = []
+            for rel in rels:
+                rsec = getattr(rel, "section", None)
+                if rsec is None or getattr(rsec, "name", "") != ".text":
+                    continue
+                rtype = str(getattr(rel, "type", ""))
+                if "ADDR16_HA" not in rtype and "ADDR16_HI" not in rtype:
+                    continue
+                sym = getattr(rel, "symbol", None)
+                if sym is None:
+                    continue
+                sym_name = getattr(sym, "name", "") or ""
+                if not sym_name:
+                    continue
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") != ".text":
+                    continue
+                insn_off = (int(rel.address) - sec_va) & ~3
+                if 0 <= insn_off <= N - 4:
+                    ha_relocs.append((insn_off, sym_name, sym))
+
+            seen_longcalls: Set[Tuple[int, str]] = set()
+            for insn_off, sym_name, sym in ha_relocs:
+                w0 = struct.unpack_from(w_fmt, sec_data, insn_off)[0]
+                # lis rD, imm  == addis rD, 0, imm: opcode=15, rA=0
+                if (w0 >> 26) != 15 or ((w0 >> 16) & 0x1F) != 0:
+                    continue
+                reg = (w0 >> 21) & 0x1F
+                call_off: Optional[int] = None
+                loaded_ctr = False
+                loaded_lr = False
+                max_scan = min(N - 4, insn_off + 16 * 4)
+                for scan_off in range(insn_off + 4, max_scan + 1, 4):
+                    sw = struct.unpack_from(w_fmt, sec_data, scan_off)[0]
+                    if sw == 0x4E800020:  # blr
+                        break
+                    # mtctr rS: 0x7C0903A6 with rS in bits 25:21
+                    if (sw & 0xFC1FFFFF) == 0x7C0903A6 and ((sw >> 21) & 0x1F) == reg:
+                        loaded_ctr = True
+                        continue
+                    # mtlr rS: 0x7C0803A6 with rS in bits 25:21
+                    if (sw & 0xFC1FFFFF) == 0x7C0803A6 and ((sw >> 21) & 0x1F) == reg:
+                        loaded_lr = True
+                        continue
+                    # bctrl (0x4E800421) or tail-call bctr (0x4E800420)
+                    if loaded_ctr and sw in (0x4E800421, 0x4E800420):
+                        call_off = scan_off
+                        break
+                    # blrl (0x4E800021)
+                    if loaded_lr and sw == 0x4E800021:
+                        call_off = scan_off
+                        break
+                    # Stop if another lis overwrites reg before mtctr/mtlr
+                    if not (loaded_ctr or loaded_lr) and (sw >> 26) == 15 and ((sw >> 21) & 0x1F) == reg:
+                        break
+                if call_off is None:
+                    continue
+                key = (sec_va + call_off, sym_name)
+                if key in seen_longcalls:
+                    continue
+                seen_longcalls.add(key)
+                sym_sec = getattr(sym, "section", None)
+                if sym_sec is not None and getattr(sym_sec, "name", "") == ".text":
+                    target_va = sec_va + int(getattr(sym, "value", 0))
+                    label = sym_name or va_to_exp_rel.get(target_va, "")
+                else:
+                    target_va = ext_va_by_name.get(sym_name)
+                    if target_va is None:
+                        target_va = ext_base + len(ext_va_by_name) * 4
+                        ext_va_by_name[sym_name] = target_va
+                        self.plt[target_va] = sym_name
+                    label = sym_name
+                site_va = sec_va + call_off
                 reloc_sites.add(site_va)
                 reloc_edges.append((site_va, int(target_va), label))
 
@@ -4152,19 +4247,29 @@ class BinaryContext:
         sym_code_starts: Set[int] = set()
         sym_va_to_name: Dict[int, str] = {}
         for sym in image.symbols:
-            if (
-                sym.name
-                and sym.va
-                and not sym.name.startswith('$')
-                and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG')
-            ):
+            if not (sym.name and sym.va):
+                continue
+            if sym.type_name in ('STUB', 'MILLICODE'):
+                # S127 (S126-GAP-4): HP-UX SOM STUB/MILLICODE entries are the 24-byte
+                # import/export call trampolines in $CODE$; register them in ctx.plt so
+                # BinaryContext and WindowAnalyzer share exact PLT parity.
+                ctx.plt.setdefault(sym.va, sym.name)
+                sym_va_to_name.setdefault(sym.va, sym.name)
+            elif not sym.name.startswith('$') and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG'):
                 ctx.exports.setdefault(sym.name, sym.va)
                 sym_va_to_name.setdefault(sym.va, sym.name)
                 sym_code_starts.add(sym.va)
         # Primary PLT pass: standard HP-UX SOM external shlib imports (reserved2 != 0xFFFF).
         for item in image.plt:
             symbol = image.import_for_plt(item)
-            if item.proc_addr and symbol is not None and symbol.type == 3 and symbol.external and symbol.name:
+            if (
+                item.proc_addr
+                and item.proc_addr < 0xFFFFFF00
+                and symbol is not None
+                and symbol.type == 3
+                and symbol.external
+                and symbol.name
+            ):
                 ctx.plt[item.proc_addr] = symbol.name
         # Fallback for unpinned-shlib HP-UX PA-RISC 1.1 executables (e.g. ld -B / archive_shared)
         # where all external shlib imports carry reserved2 == 0xFFFF (external == False):
@@ -4172,11 +4277,13 @@ class BinaryContext:
         unpinned_mode = not ctx.plt
         for item in image.plt:
             symbol = image.import_for_plt(item)
-            if not (item.proc_addr and symbol is not None and symbol.name):
+            if not (item.proc_addr and item.proc_addr < 0xFFFFFF00 and symbol is not None and symbol.name):
                 continue
             if item.proc_addr in ctx.plt:
                 continue
             if unpinned_mode and symbol.type == 3 and symbol.name not in export_names:
+                ctx.plt[item.proc_addr] = symbol.name
+            elif symbol.type == 3 and ctx.exports.get(symbol.name) != item.proc_addr:
                 ctx.plt[item.proc_addr] = symbol.name
             elif symbol.type in (0, 3, 10, 12, 13):
                 # Internal function PLABEL (address-taken internal/exported procedure)

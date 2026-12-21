@@ -20,7 +20,9 @@ import json
 import re
 import struct
 import sys
+import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -167,8 +169,13 @@ def parse_iscab_header(data: bytes, source: str = "<memory>") -> IsCabHeader:
         raise SfxContainerError(f"{source}: not an InstallShield ISc( cabinet/header")
     sha = hashlib.sha256(data).hexdigest()
     _sig, ver, vol, cab_off, cab_sz = struct.unpack_from("<4sIIII", data, 0)
-    # InstallShield version encoding: bits 12..15 or high word encode major (5/6/7+)
-    major = ((ver >> 12) & 0xF) if (ver & 0x0F000000) else ((ver >> 16) & 0xFF)
+    # InstallShield version encoding:
+    #   IS5 (0x01000004): bits 12..15 are 0, low byte encodes format version (4/5)
+    #   IS6+ (0x02006xxx): bits 12..15 encode major (6/7/8+)
+    if ver & 0x0F000000:
+        major = ((ver >> 12) & 0xF) or (ver & 0xFF)
+    else:
+        major = ((ver >> 16) & 0xFF) or (ver & 0xFF)
     is_hdr = cab_sz > 0 and cab_off + cab_sz <= len(data)
     region = data[cab_off:cab_off + min(cab_sz, 65536)] if is_hdr else data[:4096]
     strs = tuple(
@@ -189,6 +196,110 @@ def parse_iscab_header(data: bytes, source: str = "<memory>") -> IsCabHeader:
         is_header_file=is_hdr,
         strings_preview=strs,
     )
+
+
+def extract_iscab(
+    data: bytes,
+    out_dir: Optional[Path] = None,
+    source: str = "<memory>",
+) -> Dict[str, object]:
+    """Pure-stdlib extractor for single-volume InstallShield 4/5 ``ISc(`` cabinets.
+
+    Parses the ``CAB_DESCRIPTOR`` + ``FILE_TABLE`` offsets and inflates each
+    chunked raw-deflate (``zlib.decompress(chunk, -15)``) or stored member.
+    """
+    hdr = parse_iscab_header(data, source=source)
+    cab_off = hdr.cab_descriptor_offset
+    if not hdr.is_header_file or cab_off + 0x30 > len(data):
+        raise SfxContainerError(f"{source}: missing or truncated ISc( CAB_DESCRIPTOR")
+
+    ofs_ft = struct.unpack_from("<I", data, cab_off + 0x0C)[0]
+    num_dirs = struct.unpack_from("<I", data, cab_off + 0x1C)[0]
+    num_files = struct.unpack_from("<I", data, cab_off + 0x28)[0]
+    ft_base = cab_off + ofs_ft
+    if num_files == 0 or num_files > 65536 or num_dirs > 16384:
+        raise SfxContainerError(f"{source}: invalid ISc( counts dirs={num_dirs} files={num_files}")
+    if ft_base + (num_dirs + num_files) * 4 > len(data):
+        raise SfxContainerError(f"{source}: truncated ISc( file table")
+
+    ptrs = struct.unpack_from(f"<{num_dirs + num_files}I", data, ft_base)
+    dirs: List[str] = []
+    for i in range(num_dirs):
+        s_off = ft_base + ptrs[i]
+        s_end = data.find(b"\x00", s_off)
+        dirs.append(data[s_off:s_end].decode("ascii", errors="replace") if s_end >= s_off else "")
+
+    out_root = Path(out_dir).resolve() if out_dir is not None else None
+    if out_root is not None:
+        out_root.mkdir(parents=True, exist_ok=True)
+
+    extracted: List[Dict[str, object]] = []
+    for i in range(num_files):
+        f_off = ft_base + ptrs[num_dirs + i]
+        if f_off + 42 > len(data):
+            continue
+        name_off, dir_idx, flags, exp_sz, comp_sz = struct.unpack_from("<IIHII", data, f_off)
+        data_off = struct.unpack_from("<I", data, f_off + 38)[0]
+        n_start = ft_base + name_off
+        n_end = data.find(b"\x00", n_start)
+        fname = data[n_start:n_end].decode("ascii", errors="replace") if n_end >= n_start else f"file_{i}"
+        dname = dirs[dir_idx] if 0 <= dir_idx < len(dirs) else ""
+        rel_name = f"{dname.replace(chr(92), '/').strip('/')}/{fname}" if dname else fname
+
+        buf = bytearray()
+        ok = False
+        if flags & 0x04:
+            pos = data_off
+            end_pos = min(len(data), data_off + comp_sz)
+            try:
+                while pos + 2 <= end_pos:
+                    clen = struct.unpack_from("<H", data, pos)[0]
+                    pos += 2
+                    if clen == 0 or pos + clen > end_pos:
+                        break
+                    buf.extend(zlib.decompress(data[pos:pos + clen], -15))
+                    pos += clen
+                ok = len(buf) == exp_sz
+            except zlib.error:
+                ok = False
+        else:
+            if data_off + exp_sz <= len(data):
+                buf.extend(data[data_off:data_off + exp_sz])
+                ok = len(buf) == exp_sz
+
+        written_path: Optional[str] = None
+        if out_root is not None and ok:
+            safe_parts = [p for p in Path(rel_name).parts if p not in ("", ".", "..", "/")]
+            if safe_parts:
+                dest = (out_root / Path(*safe_parts)).resolve()
+                if out_root == dest or out_root in dest.parents:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(bytes(buf))
+                    written_path = str(dest)
+
+        extracted.append({
+            "index": i,
+            "name": rel_name,
+            "flags": f"0x{flags:x}",
+            "expanded_size": exp_sz,
+            "compressed_size": comp_sz,
+            "extracted_size": len(buf),
+            "ok": ok,
+            "sha256": hashlib.sha256(bytes(buf)).hexdigest() if ok else "",
+            "written_path": written_path,
+        })
+
+    return {
+        "source": source,
+        "format": "installshield_iscab_extract",
+        "version_raw": f"0x{hdr.version_raw:08x}",
+        "major_version": hdr.major_version,
+        "directory_count": num_dirs,
+        "file_count": len(extracted),
+        "extracted_ok": sum(1 for item in extracted if item["ok"]),
+        "out_dir": str(out_root) if out_root is not None else None,
+        "files": extracted,
+    }
 
 
 # ── IBM OS/2 PACK (A5 96 00 14) & PACK2 (A5 96 FF FF) parser ─────────────────
@@ -338,6 +449,8 @@ def carve_sfx_payloads(data: bytes, source: str = "<memory>") -> Dict[str, objec
                 wrapper = "dos_mz_sfx"
         else:
             wrapper = "dos_mz_sfx"
+    elif data.startswith(b"#!"):
+        wrapper = "shell_sfx"
 
     found: List[CarvedPayload] = []
 
@@ -475,6 +588,30 @@ def carve_sfx_payloads(data: bytes, source: str = "<memory>") -> Dict[str, objec
             except SfxContainerError:
                 pass
 
+    # 9. Validated POSIX shell-SFX embedded gzip tar archive (e.g. IBM SolidDB .bin)
+    if wrapper == "shell_sfx" or data.startswith(b"#!"):
+        gz_pos = data.find(b"\x1f\x8b\x08")
+        if gz_pos > 0:
+            try:
+                with tarfile.open(fileobj=io.BytesIO(data[gz_pos:]), mode="r:gz") as tf:
+                    members = tf.getmembers()
+                    if members:
+                        found.append(
+                            CarvedPayload(
+                                kind="gzip_tar",
+                                offset=gz_pos,
+                                size=len(data) - gz_pos,
+                                summary={
+                                    "member_count": len(members),
+                                    "file_count": sum(1 for m in members if m.isfile()),
+                                    "total_uncompressed": sum(m.size for m in members if m.isfile()),
+                                    "sample_files": [m.name for m in members if m.isfile()][:8],
+                                },
+                            )
+                        )
+            except (tarfile.TarError, OSError, EOFError, zlib.error):
+                pass
+
     return {
         "source": source,
         "format": "sfx_carve_report",
@@ -507,6 +644,10 @@ def build_sfx_parser(prog: str = "ablation sfx") -> argparse.ArgumentParser:
     p_is = sub.add_parser("iscab-info", help="inspect an InstallShield 5/6 ISc( .hdr or .cab file")
     p_is.add_argument("input")
 
+    p_ise = sub.add_parser("iscab-extract", help="extract files from an InstallShield 4/5 ISc( cabinet")
+    p_ise.add_argument("input")
+    p_ise.add_argument("--out-dir", default=None, help="optional directory to write extracted files")
+
     p_zz = sub.add_parser("zz-info", help="inspect an IBM ViaVoice ZZ\\x01\\x00 speech container")
     p_zz.add_argument("input")
 
@@ -525,6 +666,9 @@ def main_sfx(argv: Optional[Sequence[str]] = None) -> int:
             return _emit(carve_sfx_payloads(data, source=str(p)))
         if args.command == "iscab-info":
             return _emit(parse_iscab_header(data, source=str(p)).to_dict())
+        if args.command == "iscab-extract":
+            out_dir = Path(args.out_dir) if args.out_dir else None
+            return _emit(extract_iscab(data, out_dir=out_dir, source=str(p)))
         if args.command == "zz-info":
             return _emit(parse_ibm_zz(data, source=str(p)).to_dict())
         if args.command == "pack2-info":

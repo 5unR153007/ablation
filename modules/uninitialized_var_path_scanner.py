@@ -48,23 +48,52 @@ from typing import List, Optional
 
 # ── Stack slot representation ──────────────────────────────────────────────────
 
-def _parse_stack_slot(op_str: str) -> Optional[str]:
+def _parse_stack_slot(op_str: str, arch: str = '') -> Optional[str]:
     """
     Extract a normalized stack slot key from a memory operand string.
-    Returns None if the operand does not reference rsp/rbp/sp/fp.
+    Uses word-boundary matching and architecture-appropriate frame registers so
+    PowerPC hex offsets such as ``0x30(r1)`` are never misread as ARM64 ``x30``,
+    and excludes caller-saved frame slots (``ebp+0x0``, ``rbp+0x0``, ``esp+0x0``).
     """
+    import re
     op = op_str.lower()
-    for base in ('rsp', 'rbp', 'esp', 'ebp', 'sp', 'fp', 'x29', 'x30'):
-        if base in op:
-            # Normalize: extract the offset portion only
-            # e.g. "[rsp + 0x10]" → "rsp+0x10", "[rbp - 8]" → "rbp-0x8"
-            import re
-            m = re.search(r'(' + re.escape(base) + r')\s*([+-])\s*(0x[\da-f]+|\d+)', op)
-            if m:
-                offset = int(m.group(3), 16 if m.group(3).startswith('0x') else 10)
-                sign = '+' if m.group(2) == '+' else '-'
-                return f'{base}{sign}0x{offset:x}'
-            # Base register alone (offset 0)
+    if arch in ('ppc32', 'ppc64', 'ppc64le'):
+        # PowerPC local stack slots use positive disp(r1) above the ABI linkage/parameter area.
+        # Negative disp(r1) offsets are red-zone callee-saved register save/restore slots,
+        # and r31 is commonly a general-purpose pointer register on AIX PPC64.
+        m = re.search(r'(-?0x[\da-f]+|-?\d+)\s*\(\s*r1\s*\)', op)
+        if not m:
+            return None
+        raw_off = int(m.group(1), 0)
+        if raw_off <= 48:
+            return None
+        return f'r1+0x{raw_off:x}'
+    if arch in ('arm64', 'aarch64'):
+        bases = ('sp', 'x29', 'fp')
+    elif arch in ('arm32', 'arm', 'thumb'):
+        bases = ('sp', 'fp', 'r11')
+    elif arch in ('x86_64', 'amd64'):
+        bases = ('rsp', 'rbp')
+    elif arch in ('x86_32', 'x86', 'i386'):
+        bases = ('esp', 'ebp')
+    else:
+        bases = ('rsp', 'rbp', 'esp', 'ebp', 'sp', 'fp', 'x29')
+
+    for base in bases:
+        m = re.search(r'(?<![a-z0-9_])' + re.escape(base) + r'(?![a-z0-9_])\s*([+-])\s*(0x[\da-f]+|\d+)', op)
+        if m:
+            offset = int(m.group(2), 16 if m.group(2).startswith('0x') else 10)
+            sign = '+' if m.group(1) == '+' else '-'
+            # Exclude incoming arguments & saved return address (ebp+N / rbp+N / esp+0)
+            if base in ('ebp', 'rbp') and sign == '+':
+                return None
+            if base in ('esp', 'rsp') and offset == 0:
+                return None
+            return f'{base}{sign}0x{offset:x}'
+        if re.search(r'\[\s*' + re.escape(base) + r'\s*\]', op):
+            # Exclude [ebp], [rbp], [esp], [rsp] (saved frame pointer / return address)
+            if base in ('ebp', 'rbp', 'esp', 'rsp'):
+                return None
             return f'{base}+0x0'
     return None
 
@@ -185,47 +214,60 @@ class UninitializedVarPathScanner:
 
         return preds
 
-    def _block_stack_stores(self, block: list) -> set[str]:
+    def _block_stack_stores(self, block: list, arch: str = '') -> set[str]:
         """Return the set of stack slots stored to within this block."""
         _STORE_MN = frozenset({
             'mov', 'movl', 'movq', 'movb', 'movw', 'str', 'stp',
             'sw', 'sd', 'sb', 'sh',  # MIPS stores
+            'stw', 'stwu', 'std', 'stdu', 'stb', 'stbu', 'sth', 'sthu',  # PPC stores
         })
+        is_x86 = not arch or arch in ('x86', 'x86_32', 'x86_64', 'i386', 'amd64')
         slots: set[str] = set()
         for insn in block:
             mn = insn.mnemonic.lower()
             if mn not in _STORE_MN:
                 continue
-            # The destination is the first operand for x86 (mov dst, src)
-            # For ARM str: "str x0, [sp, #8]" — second operand is the slot
             parts = insn.op_str.split(',', 2)
-            # Check all parts for a stack slot reference
-            for part in parts:
-                slot = _parse_stack_slot(part.strip())
+            # x86 Intel syntax: mov dst, src -> memory slot written is parts[0]
+            # ARM/MIPS/PPC: str/sw/stw src, mem -> memory slot written is parts[1:]
+            cand_parts = parts[:1] if (is_x86 and mn.startswith('mov')) else (parts[1:] or parts)
+            for part in cand_parts:
+                slot = _parse_stack_slot(part.strip(), arch=arch)
                 if slot:
                     slots.add(slot)
         return slots
 
-    def _block_stack_loads(self, block: list) -> set[str]:
+    def _block_stack_loads(self, block: list, arch: str = '') -> set[str]:
         """Return the set of stack slots loaded from within this block."""
         _LOAD_MN = frozenset({
             'mov', 'movl', 'movq', 'movb', 'movw', 'ldr', 'ldp',
             'lw', 'ld', 'lb', 'lh',  # MIPS loads
+            'lwz', 'lwzu', 'ldu', 'lbz', 'lbzu', 'lhz', 'lhzu', 'lha', 'lhau',  # PPC loads
         })
+        is_x86 = not arch or arch in ('x86', 'x86_32', 'x86_64', 'i386', 'amd64')
         slots: set[str] = set()
         for insn in block:
             mn = insn.mnemonic.lower()
             if mn not in _LOAD_MN:
                 continue
             parts = insn.op_str.split(',', 2)
-            for part in parts:
-                slot = _parse_stack_slot(part.strip())
+            # x86 Intel syntax: mov dst, src -> memory slot read is parts[1:]
+            # ARM/MIPS/PPC: ldr/lw/lwz dst, mem -> memory slot read is parts[1:]
+            # Skip callee-saved register restore loads on PPC (epilogue ld/lwz r14..r31, N(r1))
+            if arch in ('ppc32', 'ppc64', 'ppc64le') and parts:
+                dst_reg = parts[0].strip().lower()
+                if dst_reg.startswith('r') and dst_reg[1:].isdigit() and int(dst_reg[1:]) >= 14:
+                    continue
+            cand_parts = parts[1:] if len(parts) > 1 else parts
+            for part in cand_parts:
+                slot = _parse_stack_slot(part.strip(), arch=arch)
                 if slot:
                     slots.add(slot)
         return slots
 
     def scan(self) -> List[UninitFinding]:
         ctx = self._load_ctx()
+        arch = getattr(ctx, 'arch', '') or ''
         findings: list[UninitFinding] = []
 
         for func_va in ctx.func_starts:
@@ -238,6 +280,8 @@ class UninitializedVarPathScanner:
                 continue
 
             preds = self._block_predecessors(blocks)
+            entry_va = min(blocks.keys())
+            entry_stores = self._block_stack_stores(blocks[entry_va], arch=arch)
 
             # Find merge points: blocks with 2+ predecessors
             for block_va, pred_list in preds.items():
@@ -248,8 +292,8 @@ class UninitializedVarPathScanner:
                 if not block:
                     continue
 
-                # Slots loaded in the merge block
-                loaded_slots = self._block_stack_loads(block)
+                # Slots loaded in the merge block (excluding slots already initialized in entry)
+                loaded_slots = self._block_stack_loads(block, arch=arch) - entry_stores
                 if not loaded_slots:
                     continue
 
@@ -258,15 +302,19 @@ class UninitializedVarPathScanner:
                     missing_preds = []
                     for pred_va in pred_list:
                         pred_block = blocks.get(pred_va, [])
-                        stores = self._block_stack_stores(pred_block)
+                        stores = self._block_stack_stores(pred_block, arch=arch)
                         if slot not in stores:
                             missing_preds.append(pred_va)
 
                     if not missing_preds:
                         continue  # all predecessors initialize the slot
+                    # Require at least one predecessor to store to this local slot
+                    # (partial-path initialization) so prologue/caller-owned slots aren't flagged
+                    # as false HIGH findings across non-adjacent merge blocks.
+                    if len(missing_preds) == len(pred_list):
+                        continue
 
-                    # At least one predecessor does not initialize the slot
-                    confidence = 'HIGH' if len(missing_preds) == len(pred_list) else 'MEDIUM'
+                    confidence = 'MEDIUM'
                     findings.append(UninitFinding(
                         func_va=func_va,
                         func_name=ctx.name(func_va),

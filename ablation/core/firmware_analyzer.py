@@ -223,6 +223,14 @@ def scan_firmware_signatures(data: bytes) -> list:
     seen_offsets: set[int] = set()
     limit = len(data)
     is_elf = data[:4] == b'\x7fELF'
+    is_xcoff = len(data) >= 2 and data[:2] in (b'\x01\xdf', b'\x01\xf7')
+    is_pe = False
+    if len(data) >= 0x40 and data[:2] == b'MZ':
+        try:
+            _pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+            is_pe = _pe_off + 4 <= len(data) and data[_pe_off:_pe_off + 4] == b'PE\x00\x00'
+        except struct.error:
+            is_pe = False
     non_fs_merged: list[tuple[int, int]] = []
     non_fs_starts: list[int] = []
     all_elf_merged: list[tuple[int, int]] = []
@@ -250,6 +258,8 @@ def scan_firmware_signatures(data: bytes) -> list:
                 if is_elf and magic in _JFFS1_LEGACY_MAGICS:
                     if _offset_in_ranges(offset, all_elf_merged, all_elf_starts):
                         continue
+                if (is_xcoff or is_pe) and magic in _JFFS1_LEGACY_MAGICS:
+                    continue
                 if is_elf and fs_type in _EXTRACTABLE_FS:
                     if _offset_in_ranges(offset, non_fs_merged, non_fs_starts):
                         continue

@@ -92,11 +92,14 @@ _PATTERNS: list[tuple[str, re.Pattern, str, int]] = [
      re.compile(r'(?i)(?:aws[_\-]?secret|secret[_\-]?access[_\-]?key)\s*[=:]\s*([A-Za-z0-9/+=]{40})', re.ASCII),
      'HIGH', 1),
 
-    # Private key material indicators (non-PEM)
+    # Private key material indicators (require PEM delimiters, not bare parser format names)
     ('PRIVATE_KEY_DER',
-     re.compile(r'(PRIVATE KEY|private_key_pem|-----BEGIN CERTIFICATE-----)', re.ASCII),
+     re.compile(r'(-----BEGIN (?:RSA |EC |DSA |ENCRYPTED |OPENSSH )?PRIVATE KEY-----|private_key_pem|-----BEGIN CERTIFICATE-----)', re.ASCII),
      'MEDIUM', 1),
 ]
+
+# AIX XCOFF / GCC STABS debug type descriptors (e.g. pw_passwd:3,32,32;pw_uid:6,64,32;)
+_STABS_FIELD_RE = re.compile(r'^(?:[A-Za-z0-9_]*=)?[a-zA-Z]?\d*[,:]\d+,\d+(?:;|$)|:[0-9]+,[0-9]+,[0-9]+;')
 
 
 # ── Scanner ────────────────────────────────────────────────────────────────────
@@ -118,7 +121,8 @@ class HardcodedCredentialScanner:
     def _get_strings(self) -> list[tuple[int, str]]:
         """Return (va, string) pairs from the binary string table."""
         if self._ctx is not None and hasattr(self._ctx, 'strings'):
-            return list(self._ctx.strings())
+            st = self._ctx.strings
+            return list(st.items()) if isinstance(st, dict) else list(st())
         # Fallback: extract printable strings from binary directly
         data = Path(self._path).read_bytes()
         results: list[tuple[int, str]] = []
@@ -148,6 +152,9 @@ class HardcodedCredentialScanner:
                     # Skip obvious placeholders
                     if value.lower() in {'password', 'secret', 'changeme', 'your-secret', 'placeholder',
                                          'example', 'xxxx', 'test', 'sample', 'dummy', 'none', 'null', ''}:
+                        continue
+                    # Skip compiler STABS debug struct descriptors (e.g. pw_passwd:3,32,32;gr_gid:7,64,32;)
+                    if kind == 'PASSWORD_LITERAL' and (_STABS_FIELD_RE.search(value) or _STABS_FIELD_RE.search(s)):
                         continue
                     key = (kind, value[:40])
                     if key in seen:

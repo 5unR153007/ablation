@@ -278,8 +278,13 @@ class PPC32TaintTracker:
         self._func_r30: Dict[int, int] = {}
         # got2_va -> symbol_name (populated from raw dynsym when LIEF PLT is empty)
         self._got2_va_to_name: Dict[int, str] = {}
+        # Optional symbol names populated for non-ELF PPC32 formats (AIX XCOFF32)
+        self._xcoff_names: Dict[int, str] = {}
 
-        self._load_elf()
+        if len(self._data) >= 2 and self._data[:2] == b'\x01\xdf':
+            self._load_xcoff()
+        else:
+            self._load_elf()
 
     @classmethod
     def from_path(cls, path: str, endian: str = 'big', **kwargs) -> 'PPC32TaintTracker':
@@ -292,6 +297,34 @@ class PPC32TaintTracker:
     # ------------------------------------------------------------------
     # ELF loading
     # ------------------------------------------------------------------
+
+    def _load_xcoff(self) -> None:
+        """Load AIX XCOFF32 PowerPC binary (.text, glink PLT stubs, and exports)."""
+        try:
+            from ablation.core.xcoff_parser import parse as xcoff_parse, resolve_glink_plt
+            xb = xcoff_parse(self.binary_path, self._data)
+        except Exception:
+            return
+        if xb.text is not None:
+            self._text_va = xb.text.vaddr
+            self._text_off = xb.text.offset
+            self._text_size = xb.text.size
+            self._load_segs.append((xb.text.vaddr, xb.text.offset, xb.text.size))
+        for glink_va, imp_name in resolve_glink_plt(xb).items():
+            self._plt[glink_va] = imp_name
+        starts: Set[int] = set()
+        for sym in xb.exports:
+            va = sym.code_va if sym.code_va else sym.va
+            if va and self._text_va <= va < self._text_va + self._text_size:
+                starts.add(va)
+                if sym.name:
+                    self._xcoff_names.setdefault(va, sym.name)
+                    if sym.name in self._sinks or sym.name in _SOURCES:
+                        self._plt.setdefault(va, sym.name)
+        for glink_va in self._plt:
+            if self._text_va <= glink_va < self._text_va + self._text_size:
+                starts.add(glink_va)
+        self._func_starts = sorted(starts)
 
     def _load_elf(self) -> None:
         if _HAS_LIEF:
@@ -628,6 +661,8 @@ class PPC32TaintTracker:
     def _get_func_starts(self) -> List[int]:
         if self._ctx is not None:
             return self._ctx.func_starts
+        if self._xcoff_names and self._func_starts:
+            return self._func_starts
         # Only trust lief/pyelf symbol list when it's symbol-rich (>= 50 entries).
         # Stripped binaries yield 0-2 symbols; fall through to prologue scan in that case.
         if len(self._func_starts) >= 50:
@@ -669,7 +704,7 @@ class PPC32TaintTracker:
     def _func_name(self, va: int) -> str:
         if self._ctx is not None:
             return self._ctx.name(va)
-        return self._plt.get(va, f'0x{va:x}')
+        return self._xcoff_names.get(va) or self._plt.get(va, f'0x{va:x}')
 
     def _resolve_bctrl_name(self, prev2, prev1, func_r30: int = 0, prev3=None) -> str:
         """
@@ -840,8 +875,94 @@ class PPC32TaintTracker:
         prev3 = None
         prev2 = None
         prev1 = None
+        # Track network-tainted stack slots and unsigned length subtraction underflow
+        # (e.g., IBM Expedite cfer_aix: recv(fd, sp+0x104, 3) -> cmplwi <= 0x400 (no >= 3)
+        #  -> addi r5, r4, -3 -> recv(fd, sp+0x108, r5)).
+        stack_addr_regs: Dict[str, int] = {}
+        tainted_stack_slots: Set[int] = set()
+        # reg -> (slot_off, underflow_k, lower_checked)
+        len_reg_state: Dict[str, Tuple[int, int, bool]] = {}
+        # slot_off -> max lower-bound immediate checked on values loaded from this slot
+        slot_lower_checked: Dict[int, int] = {}
+        _LEN_UNDERFLOW_SINKS = frozenset({
+            'recv', 'recvfrom', 'read', 'pread', 'memcpy', 'memmove', 'strncpy', 'bcopy',
+            'recv@plt', 'recvfrom@plt', 'read@plt',
+        })
         for insn in all_insns:
             ops = insn.operands
+            mn = insn.mnemonic.lower()
+
+            # Track addi rX, r1, disp (stack buffer pointer computation)
+            if insn.id == PPC_INS_ADDI and len(ops) == 3:
+                dst_r = insn.reg_name(ops[0].reg).lower() if ops[0].type == PPC_OP_REG else ''
+                src_r = insn.reg_name(ops[1].reg).lower() if ops[1].type == PPC_OP_REG else ''
+                imm = int(ops[2].imm) if ops[2].type == PPC_OP_IMM else 0
+                if src_r == 'r1' and dst_r:
+                    stack_addr_regs[dst_r] = imm
+                elif dst_r:
+                    stack_addr_regs.pop(dst_r, None)
+                    if src_r in len_reg_state and imm < 0:
+                        slot_off, _, lchk = len_reg_state[src_r]
+                        sub_k = -imm
+                        lbound_ok = lchk or (slot_lower_checked.get(slot_off, 0) >= sub_k)
+                        len_reg_state[dst_r] = (slot_off, sub_k, lbound_ok)
+                    else:
+                        len_reg_state.pop(dst_r, None)
+
+            # Track lhz/lwz/lbz from a network-tainted stack slot (header length load)
+            elif insn.id in (PPC_INS_LHZ, PPC_INS_LWZ, PPC_INS_LBZ, PPC_INS_LHA) and len(ops) >= 2:
+                dst_r = insn.reg_name(ops[0].reg).lower() if ops[0].type == PPC_OP_REG else ''
+                if dst_r and ops[1].type == PPC_OP_MEM:
+                    base_r = insn.reg_name(ops[1].mem.base).lower()
+                    disp = int(ops[1].mem.disp)
+                    stack_addr_regs.pop(dst_r, None)
+                    if base_r == 'r1' and disp in tainted_stack_slots:
+                        len_reg_state[dst_r] = (disp, 0, False)
+                    else:
+                        len_reg_state.pop(dst_r, None)
+
+            # Propagate network-tainted registers stored back into stack slots (sth/stw/stb)
+            elif insn.id in (PPC_INS_STH, PPC_INS_STW, PPC_INS_STB) and len(ops) >= 2:
+                src_r = insn.reg_name(ops[0].reg).lower() if ops[0].type == PPC_OP_REG else ''
+                if src_r and ops[1].type == PPC_OP_MEM:
+                    base_r = insn.reg_name(ops[1].mem.base).lower()
+                    disp = int(ops[1].mem.disp)
+                    if base_r == 'r1':
+                        if src_r in len_reg_state or tainted.get(src_r):
+                            tainted_stack_slots.add(disp)
+                        else:
+                            tainted_stack_slots.discard(disp)
+
+            # Preserve len_reg_state across shifts/masks/adds used to assemble network integers
+            elif insn.id in (PPC_INS_RLWINM, PPC_INS_SLW, PPC_INS_SRW, PPC_INS_ADD, PPC_INS_OR, PPC_INS_ORI, PPC_INS_MR) and len(ops) >= 2:
+                dst_r = insn.reg_name(ops[0].reg).lower() if ops[0].type == PPC_OP_REG else ''
+                src1 = insn.reg_name(ops[1].reg).lower() if ops[1].type == PPC_OP_REG else ''
+                src2 = insn.reg_name(ops[2].reg).lower() if (len(ops) >= 3 and ops[2].type == PPC_OP_REG) else ''
+                if dst_r:
+                    stack_addr_regs.pop(dst_r, None)
+                    if src1 in len_reg_state:
+                        len_reg_state[dst_r] = len_reg_state[src1]
+                    elif src2 in len_reg_state:
+                        len_reg_state[dst_r] = len_reg_state[src2]
+                    else:
+                        len_reg_state.pop(dst_r, None)
+
+            # Track small lower-bound comparisons (e.g. cmplwi r3, 3 or cmpwi r3, 8)
+            elif mn in ('cmplwi', 'cmpwi') and len(ops) >= 2:
+                cmp_r = ''
+                cmp_imm = None
+                for op in ops:
+                    if op.type == PPC_OP_REG and not cmp_r:
+                        rname = insn.reg_name(op.reg).lower()
+                        if not rname.startswith('cr'):
+                            cmp_r = rname
+                    elif op.type == PPC_OP_IMM:
+                        cmp_imm = int(op.imm)
+                if cmp_r in len_reg_state and cmp_imm is not None and 1 <= cmp_imm <= 32:
+                    slot_off, k, _ = len_reg_state[cmp_r]
+                    if cmp_imm > slot_lower_checked.get(slot_off, 0):
+                        slot_lower_checked[slot_off] = cmp_imm
+                    len_reg_state[cmp_r] = (slot_off, k, True)
 
             # -- Calls: bl/bla/bctrl --
             if insn.id in _CALL_IDS:
@@ -852,6 +973,20 @@ class PPC32TaintTracker:
                 elif insn.id == PPC_INS_BCTRL and (self._got_offset_to_name or self._got2_va_to_name):
                     target_name = self._resolve_bctrl_name(prev2, prev1, func_r30, prev3)
 
+                # Check network-length subtraction underflow feeding r5 (size arg)
+                if target_name in _LEN_UNDERFLOW_SINKS and 'r5' in len_reg_state:
+                    slot_off, sub_k, lbound_ok = len_reg_state['r5']
+                    if sub_k > 0 and not lbound_ok and slot_lower_checked.get(slot_off, 0) < sub_k:
+                        findings.append(TaintFindingPPC32(
+                            binary=self.binary_path,
+                            func_va=func_va,
+                            func_name=self._xcoff_names.get(func_va, func_name),
+                            sink_va=insn.address,
+                            sink_name=f'{target_name}[len_underflow]',
+                            tainted_args=[2],
+                            source_name=f'recv->sp+0x{slot_off:x}(addi -{sub_k})',
+                        ))
+
                 if target_name in _SOURCES:
                     # Seed the buffer argument register, not r3.
                     # recv/read return the byte count in r3 (not attacker-controlled
@@ -859,6 +994,10 @@ class PPC32TaintTracker:
                     # fgets/gets/fread write into *r3 and also return r3.
                     buf_reg = _BUFFER_ARG_REG.get(target_name, 'r4')
                     tainted[buf_reg] = True
+                    if buf_reg in stack_addr_regs:
+                        base_off = stack_addr_regs[buf_reg]
+                        for off_b in range(base_off, base_off + 64):
+                            tainted_stack_slots.add(off_b)
 
                 elif target_name in self._sinks:
                     hit_args = []
@@ -869,7 +1008,7 @@ class PPC32TaintTracker:
                         findings.append(TaintFindingPPC32(
                             binary=self.binary_path,
                             func_va=func_va,
-                            func_name=func_name,
+                            func_name=self._xcoff_names.get(func_va, func_name),
                             sink_va=insn.address,
                             sink_name=target_name,
                             tainted_args=hit_args,
@@ -879,6 +1018,8 @@ class PPC32TaintTracker:
                 # Clobber all caller-saved after call, then restore buffer taint.
                 for r in _CALLER_SAVED:
                     tainted[r] = False
+                    stack_addr_regs.pop(r, None)
+                    len_reg_state.pop(r, None)
                 if target_name in _SOURCES:
                     buf_reg = _BUFFER_ARG_REG.get(target_name, 'r4')
                     tainted[buf_reg] = True

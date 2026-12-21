@@ -131,7 +131,9 @@ class SomCorpusTests(unittest.TestCase):
         self.assertEqual(context.arch, "pa-risc")
         self.assertEqual(context.base_va, 0x1000)
         self.assertEqual(len(context.func_starts), 4586)
-        self.assertEqual(len(context.plt), 91)
+        # Session 127 (v3.9.0) includes SOM STUB/MILLICODE trampoline symbols in ctx.plt
+        # so BinaryContext.plt and WindowAnalyzer.plt achieve exact parity (91 -> 92).
+        self.assertEqual(len(context.plt), 92)
         # Session 123 (v3.7.0) filters intra-function b,l ...,%r0 gotos out of call_edges
         # (19,603 true calls + named cross-function tail calls vs 9,058 dropped local branches).
         self.assertEqual(len(context.call_edges), 19603)

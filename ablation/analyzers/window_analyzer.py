@@ -978,19 +978,26 @@ class WindowAnalyzer:
         ]
         self._func_starts = {item.start for item in self._som.unwind} | {self._som.entry}
         export_names = {e.name for e in self._som.exports if e.name}
+        export_vas: Dict[str, int] = {e.name: e.value for e in self._som.exports if e.name and e.type == 3}
         for sym in self._som.symbols:
-            if (
-                sym.name
-                and sym.va
-                and not sym.name.startswith('$')
-                and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG')
-            ):
-                self._func_starts.add(sym.va)
+            if not (sym.name and sym.va):
+                continue
+            if sym.type_name in ('STUB', 'MILLICODE'):
                 self.plt.setdefault(sym.va, sym.name)
+            elif not sym.name.startswith('$') and sym.type_name in ('CODE', 'ENTRY', 'PRI_PROG', 'SEC_PROG'):
+                self._func_starts.add(sym.va)
+                self._sym_names.setdefault(sym.va, sym.name)
         ext_hits = 0
         for item in self._som.plt:
             symbol = self._som.import_for_plt(item)
-            if item.proc_addr and symbol is not None and symbol.type == 3 and symbol.external and symbol.name:
+            if (
+                item.proc_addr
+                and item.proc_addr < 0xFFFFFF00
+                and symbol is not None
+                and symbol.type == 3
+                and symbol.external
+                and symbol.name
+            ):
                 self.plt[item.proc_addr] = symbol.name
                 ext_hits += 1
         if ext_hits == 0:
@@ -998,12 +1005,25 @@ class WindowAnalyzer:
                 symbol = self._som.import_for_plt(item)
                 if (
                     item.proc_addr
+                    and item.proc_addr < 0xFFFFFF00
                     and symbol is not None
                     and symbol.name
                     and symbol.type == 3
                     and symbol.name not in export_names
                 ):
                     self.plt[item.proc_addr] = symbol.name
+        for item in self._som.plt:
+            symbol = self._som.import_for_plt(item)
+            if (
+                item.proc_addr
+                and item.proc_addr < 0xFFFFFF00
+                and symbol is not None
+                and symbol.name
+                and symbol.type == 3
+                and item.proc_addr not in self.plt
+                and export_vas.get(symbol.name) != item.proc_addr
+            ):
+                self.plt[item.proc_addr] = symbol.name
         for section in self._som.subspaces:
             if section.name in ('$LIT$', '$DATA$', '$STATICDATA$', '$SHORTDATA$', '$SHORTSTATICDATA$') and section.initialized_size:
                 _extract_strings_into(self.data[section.file_offset:section.file_offset + section.initialized_size], section.va, self.strings)
@@ -1831,7 +1851,7 @@ class WindowAnalyzer:
         for sym in xb.exports:
             va = sym.code_va if sym.code_va else sym.va
             if sym.name:
-                self.plt.setdefault(va, sym.name)
+                self._sym_names.setdefault(va, sym.name)
 
         # Strings from .data, .rodata/.rdata, and embedded XCOFF .text string pools
         from ablation.analyzers.binary_context import (
@@ -2735,13 +2755,25 @@ class WindowAnalyzer:
                 self.plt[text_va + off] = sym
 
     def _build_strings(self, binary) -> None:
+        seen_sec_names = set()
+        sec_candidates = []
         for sec_name in (".rodata", ".rodata1", ".rdata", ".data.rel.ro", ".data1", ".data"):
             try:
                 sec = binary.get_section(sec_name)
             except Exception:
                 sec = None
-            if not sec:
-                continue
+            if sec is not None:
+                seen_sec_names.add(sec_name)
+                sec_candidates.append(sec)
+        try:
+            for sec in binary.sections:
+                sname = getattr(sec, "name", "") or ""
+                if sname not in seen_sec_names and (sname.startswith(".rodata.") or sname.startswith(".sdata")):
+                    seen_sec_names.add(sname)
+                    sec_candidates.append(sec)
+        except Exception:
+            pass
+        for sec in sec_candidates:
             sec_data = bytes(sec.content)
             sec_va = sec.virtual_address
             i = 0
@@ -3019,9 +3051,11 @@ class WindowAnalyzer:
                     except ValueError:
                         target = None
                 if target is not None:
-                    self._direct_calls.append((addr, target, self.plt.get(target, '')))
+                    self._direct_calls.append((addr, target, self.plt.get(target, '') or self._sym_names.get(target, '')))
                     if target in self.plt:
                         annotations.append(f"PLT -> {self.plt[target]}")
+                    elif target in self._sym_names:
+                        annotations.append(f"-> {self._sym_names[target]}")
                     elif target in self.strings:
                         annotations.append(f"-> {self.strings[target]!r}")
 

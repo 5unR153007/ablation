@@ -65,60 +65,80 @@ class ELFAnomalyScanner:
 
         findings: list[ELFAnomalyFinding] = []
         try:
+            import warnings
             import lief
-            elf = lief.parse(self._path)
+            try:
+                lief.logging.disable()
+            except Exception:
+                pass
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', category=RuntimeWarning)
+                elf = lief.parse(self._path)
             if elf is None:
                 return []
 
             filesize = len(raw)
-            load_segs = [s for s in elf.segments if s.type == lief.ELF.Segment.TYPE.LOAD]
-            exec_segs = [s for s in load_segs if s.flags & lief.ELF.Segment.FLAGS.X]
-            interp_segs = [s for s in elf.segments if s.type == lief.ELF.Segment.TYPE.INTERP]
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', category=RuntimeWarning)
+                load_segs = [s for s in elf.segments if s.type == lief.ELF.Segment.TYPE.LOAD]
+                exec_segs = [s for s in load_segs if s.flags & lief.ELF.Segment.FLAGS.X]
+                interp_segs = [s for s in elf.segments if s.type == lief.ELF.Segment.TYPE.INTERP]
 
-            # Check 1: section extends past file end
-            for sec in elf.sections:
-                if sec.offset == 0 and sec.size == 0:
-                    continue
-                if sec.offset + sec.size > filesize:
+                # Check 1: section extends past file end (skip SHT_NOBITS which occupies 0 file bytes)
+                _nobits_type = getattr(lief.ELF.Section.TYPE, 'NOBITS', None)
+                def _is_nobits(sec) -> bool:
+                    return (_nobits_type is not None and sec.type == _nobits_type) or sec.name == '.bss'
+
+                for sec in elf.sections:
+                    if sec.offset == 0 and sec.size == 0:
+                        continue
+                    if _is_nobits(sec):
+                        continue
+                    if sec.offset + sec.size > filesize:
+                        findings.append(ELFAnomalyFinding(
+                            'section_past_eof',
+                            f'section {sec.name!r} at 0x{sec.offset:x} + 0x{sec.size:x} > filesize 0x{filesize:x}',
+                            'HIGH',
+                        ))
+
+                # Check 2: zero-size executable PT_LOAD (LIEF 0.17+ uses physical_size; older uses file_size)
+                for seg in exec_segs:
+                    seg_filesz = getattr(seg, 'physical_size', getattr(seg, 'file_size', None))
+                    if seg_filesz == 0:
+                        findings.append(ELFAnomalyFinding(
+                            'zero_size_exec_load',
+                            f'PT_LOAD+X segment at 0x{seg.virtual_address:x} has filesz=0 (shellcode stub)',
+                            'HIGH',
+                        ))
+
+                # Check 3: entry point outside all PT_LOAD segments
+                ep = elf.header.entrypoint
+                if ep != 0:
+                    ep_in_load = any(
+                        seg.virtual_address <= ep < seg.virtual_address + seg.virtual_size
+                        for seg in load_segs
+                    )
+                    if not ep_in_load and load_segs:
+                        findings.append(ELFAnomalyFinding(
+                            'ep_outside_load',
+                            f'entrypoint 0x{ep:x} is not inside any PT_LOAD segment',
+                            'HIGH',
+                        ))
+
+                # Check 4: multiple PT_INTERP segments
+                if len(interp_segs) > 1:
                     findings.append(ELFAnomalyFinding(
-                        'section_past_eof',
-                        f'section {sec.name!r} at 0x{sec.offset:x} + 0x{sec.size:x} > filesize 0x{filesize:x}',
-                        'HIGH',
+                        'multiple_pt_interp',
+                        f'{len(interp_segs)} PT_INTERP segments (normally 0 or 1)',
+                        'MEDIUM',
                     ))
 
-            # Check 2: zero-size executable PT_LOAD
-            for seg in exec_segs:
-                if seg.file_size == 0:
-                    findings.append(ELFAnomalyFinding(
-                        'zero_size_exec_load',
-                        f'PT_LOAD+X segment at 0x{seg.virtual_address:x} has filesz=0 (shellcode stub)',
-                        'HIGH',
-                    ))
-
-            # Check 3: entry point outside all PT_LOAD segments
-            ep = elf.header.entrypoint
-            if ep != 0:
-                ep_in_load = any(
-                    seg.virtual_address <= ep < seg.virtual_address + seg.virtual_size
-                    for seg in load_segs
-                )
-                if not ep_in_load and load_segs:
-                    findings.append(ELFAnomalyFinding(
-                        'ep_outside_load',
-                        f'entrypoint 0x{ep:x} is not inside any PT_LOAD segment',
-                        'HIGH',
-                    ))
-
-            # Check 4: multiple PT_INTERP segments
-            if len(interp_segs) > 1:
-                findings.append(ELFAnomalyFinding(
-                    'multiple_pt_interp',
-                    f'{len(interp_segs)} PT_INTERP segments (normally 0 or 1)',
-                    'MEDIUM',
-                ))
-
-            # Check 5: overlapping sections
-            secs = [(s.offset, s.size, s.name) for s in elf.sections if s.size > 0 and s.offset > 0]
+                # Check 5: overlapping sections (exclude SHT_NOBITS such as .bss which occupy 0 bytes on disk)
+                secs = [
+                    (s.offset, s.size, s.name)
+                    for s in elf.sections
+                    if s.size > 0 and s.offset > 0 and not _is_nobits(s)
+                ]
             secs.sort(key=lambda x: x[0])
             for i in range(len(secs) - 1):
                 off_a, sz_a, name_a = secs[i]
