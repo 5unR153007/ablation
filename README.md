@@ -36,12 +36,20 @@ Zoe+Ablation RE: true (x86_64) analyzed=1 local_commits=0 escalations=0 merkle=5
 
 ## Zoe Operational Metacognition in ABL∀TION
 
-Reverse-engineering tools normally either run blind heuristics or send raw disassembly dumps to expensive cloud models. ABL∀TION embeds **[Zoe's](https://github.com/Nicholas-Michael-Kloster/Zoe)** white-box math engine directly into the analysis loop (`ablation zoe-re`):
+ABL∀TION installs and runs completely standalone (no separate Zoe install is required; if both are installed on the same machine, they connect automatically). Reverse-engineering tools normally either run blind heuristics or send raw disassembly dumps to expensive cloud models. ABL∀TION embeds **[Zoe's](https://github.com/Nicholas-Michael-Kloster/Zoe)** white-box math engine directly into the analysis loop (`ablation zoe-re`):
 
 - **Edmonds-Karp CFG Crux Slicing:** Cuts boilerplate blocks out of stripped functions before a model ever sees them (`72.79%` mean slice compression).
 - **Zero-Log Local Confidence Gate:** Measures Accessible Volume $A_\tau(p)$ and quartic sharpness $\Phi_4(p) = M_4^{1/4}$ on your free local model so routine functions commit locally at `$0` (`80.0%` zero-paid-call rate across 30 stripped-binary tasks).
-- **Targeted Escalation & Cross-Family Verification:** Only ambiguous slices (`A_tau != 1` or high Theorem 15 Brier disagreement $D_K$) escalate upstream, reducing paid token usage by **`91.26%`** (`16,255 -> 1,217`).
+- **Targeted Escalation & Cross-Family Verification:** Only ambiguous slices (`A_tau != 1` or high Theorem 15 Brier disagreement $D_K$) escalate upstream, reducing paid token usage by **`91.26%`** (`16,255 -> 1,217`, and up to `96.28%` with the 8-Book Inverse Spine).
 - **Cryptographic Evidence Receipts:** Every analysis run records verifiable SHA-384 Merkle receipts and deterministic offline artifacts (`advisory_only=True`).
+
+## Why This Is Different
+
+1. **Fixes Shannon entropy failure on large vocabularies:** On 150,000+ token vocabularies, tiny tail-dust probabilities make a confident `65%` winner read `4.26x` more uncertain than a 3-way tie. Accessible Volume $A_\tau(p)$ and zero-`log` quartic sharpness $M_4^{1/4}$ suppress tail dust at $O(N^{-3})$, raising routing accuracy from `31.20%` to `93.20%` and cutting unsafe blind commits from `42.20%` to `4.00%` across `3,000` trials.
+2. **Pre-commit gating without clone voting:** Majority voting across three copies of the same model amplifies systematic blind spots (`Theorem 4`: `70.0% -> 78.4%` error). Inspecting `top_logprobs=16` before commit gives exact $A_{0.16}$ via pigeonhole bounds ($p_{17} \le 0.0625 < 0.16$), groups synonyms in `< 1 ms` (`EQ-15`), catches unsupported citations in `0.06 ms` (`EQ-16`), and cross-checks two independent model families (`THM-15`).
+3. **Measured token and cost reductions:** Local resolution rises from `17.0%` to `79.0%` on general prompts (`74.7%` fewer cloud calls), and `ablation zoe-re` cuts paid reverse-engineering tokens by `91.26%` (`16,255 -> 1,217`, and `96.28%` with the 8-Book Inverse Spine).
+4. **Commodity hardware and local privacy:** The same control math compiles to zero-heap `C99`, `C++17`, and `Rust` kernels under `45 MiB` RAM (`< 1e-12` Python parity) and pairs with 39+ ISA offline binary dissection so proprietary firmware and binaries never leave your machine.
+5. **Machine-checked verification:** Anyone can clone the repos and verify `46/46` zero-residual SymPy proofs, `646/646` cyber-physical tests, `108` SHA-384-sealed evidence suites (including preserved negative controls), and `41` papers offline in seconds.
 
 ## Capabilities
 
