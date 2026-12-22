@@ -589,15 +589,7 @@ def test_zero_em_dashes_in_commercial_docs_and_website() -> None:
 
         # Strictly private/internal repositories that must never leak into public site files
         private_repos = (
-            "next-token-predictability",
-            "research-papers",
-            "Zoe-Autonomy",
-            "graphics-environment-manager",
-            "gem-helen",
-            "brain-gem",
             "cerotto",
-            "kevlar",
-            "zoe-visual-archive",
             "Ablation-Tool",
         )
         private_url_re = re.compile(

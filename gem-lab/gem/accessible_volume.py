@@ -53,6 +53,140 @@ def complementary_volume(probabilities, thresholds=THRESHOLDS):
     return {name: len(probabilities) - count for name, count in counts.items()}
 
 
+def quartic_sharpness_phi4(probabilities):
+    """Compute exact zero-log quartic spectral sharpness Phi_4(p) = (sum_i p_i^4)^(1/4)."""
+    probs = [float(v) for v in probabilities]
+    if not probs:
+        raise ValueError("probabilities must be non-empty")
+    if any(not math.isfinite(v) or v < 0.0 for v in probs):
+        raise ValueError("probabilities must be finite and non-negative")
+    return math.fsum(p * p * p * p for p in probs) ** 0.25
+
+
+def sorted_knot_k_phi(probabilities, phi=None):
+    """Evaluate layer-cake integral K_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau) via exact sorted-knot quadrature."""
+    probs = [float(v) for v in probabilities]
+    if not probs:
+        return 0.0
+    if any(not math.isfinite(v) or v < 0.0 for v in probs):
+        raise ValueError("probabilities must be finite and non-negative")
+    fn = (lambda t: t) if phi is None else phi
+    pos = sorted((p for p in probs if p > 0.0), reverse=True)
+    if not pos:
+        return 0.0
+    phi_zero = float(fn(0.0))
+    total = 0.0
+    for idx, p_cur in enumerate(pos):
+        p_next = pos[idx + 1] if idx + 1 < len(pos) else 0.0
+        if p_cur > p_next:
+            count_above = idx + 1
+            val_cur = float(fn(p_cur)) - phi_zero
+            val_next = (float(fn(p_next)) - phi_zero) if p_next > 0.0 else 0.0
+            total += count_above * (val_cur - val_next)
+    return float(total)
+
+
+def topk_schur_bounds(top_k_probs, vocab_size=151_936, tau=0.16, reference_probs=None):
+    """Compute exact zero-log Top-K Pigeonhole A_tau bounds, Schur-convex Phi_4 bounds, and 1-Lipschitz D_K bounds."""
+    vals = sorted((float(v) for v in top_k_probs), reverse=True)
+    if any(not math.isfinite(v) or v < 0.0 for v in vals):
+        raise ValueError("top_k_probs must be finite and non-negative")
+    k_obs = len(vals)
+    vocab_n = max(int(vocab_size), k_obs, 1)
+    tau_f = float(tau)
+
+    head_sum = math.fsum(vals)
+    if head_sum > 1.0 and head_sum > 0.0:
+        vals = [v / head_sum for v in vals]
+        head_sum = 1.0
+    p_tail = 0.0 if k_obs >= vocab_n else max(0.0, 1.0 - head_sum)
+    tail_slots = max(0, vocab_n - k_obs)
+    p_k = vals[-1] if k_obs > 0 else 1.0
+    cap = min(p_k, p_tail)
+
+    # 1. Accessible Volume A_tau(p) bounds (strict p > tau + Pigeonhole ceiling)
+    if tau_f < 0.0:
+        a_min, a_max, tail_exact = vocab_n, vocab_n, True
+    elif tau_f >= 1.0:
+        a_min, a_max, tail_exact = 0, 0, True
+    else:
+        obs = sum(1 for p in vals if p > tau_f)
+        if tail_slots == 0 or p_tail <= tau_f or cap <= tau_f:
+            a_min, a_max, tail_exact = obs, obs, True
+        elif tau_f == 0.0:
+            a_min = obs + (1 if p_tail > 0.0 else 0)
+            a_max = obs + tail_slots
+            tail_exact = False
+        else:
+            max_extra = min(tail_slots, max(0, math.ceil((p_tail / tau_f) - 1e-15) - 1))
+            a_min, a_max, tail_exact = obs, obs + max_extra, max_extra == 0
+
+    # 2. Zero-log Schur-convex Quartic Sharpness Phi_4 bounds
+    head_q4 = math.fsum(p * p * p * p for p in vals)
+    if tail_slots == 0 or p_tail <= 0.0:
+        phi4_min = phi4_max = head_q4 ** 0.25
+    else:
+        unif = p_tail / float(tail_slots)
+        min_q4 = head_q4 + float(tail_slots) * (unif ** 4)
+        if cap <= 0.0:
+            max_q4 = min_q4
+        else:
+            full_blocks = min(tail_slots, int(p_tail // cap))
+            rem = max(0.0, p_tail - full_blocks * cap)
+            if full_blocks >= tail_slots:
+                max_q4 = min_q4
+            else:
+                max_q4 = head_q4 + float(full_blocks) * (cap ** 4) + (rem ** 4)
+        phi4_min = min_q4 ** 0.25
+        phi4_max = max(phi4_min, max_q4 ** 0.25)
+
+    # 3. 1-Lipschitz Normalized Brier Divergence D_K bounds
+    if tail_slots == 0 or p_tail <= 0.0:
+        tail_min_sq, tail_max_sq = 0.0, 0.0
+    else:
+        tail_min_sq = (p_tail * p_tail) / float(tail_slots)
+        if cap <= 0.0:
+            tail_max_sq = tail_min_sq
+        else:
+            fb = min(tail_slots, int(p_tail // cap))
+            rem2 = max(0.0, p_tail - fb * cap)
+            tail_max_sq = tail_min_sq if fb >= tail_slots else (float(fb) * (cap * cap) + rem2 * rem2)
+            tail_max_sq = max(tail_min_sq, tail_max_sq)
+
+    if reference_probs is None:
+        if k_obs == 0:
+            raw_min, raw_max = 1.0 + tail_min_sq, 1.0 + tail_max_sq
+        else:
+            p1 = vals[0]
+            h_sq = (1.0 - p1) ** 2 + math.fsum(p * p for p in vals[1:])
+            raw_min, raw_max = h_sq + tail_min_sq, h_sq + tail_max_sq
+    else:
+        refs = [max(0.0, float(r)) for r in reference_probs]
+        if len(refs) != k_obs:
+            raise ValueError("reference_probs length must match top_k_probs length")
+        ref_tail = max(0.0, 1.0 - min(1.0, math.fsum(refs)))
+        h_sq = math.fsum((p - r) ** 2 for p, r in zip(vals, refs))
+        if ref_tail <= 1e-9:
+            raw_min, raw_max = h_sq + tail_min_sq, h_sq + tail_max_sq
+        else:
+            cross_max = min(p_tail * ref_tail, math.sqrt(tail_max_sq) * ref_tail)
+            raw_min = max(0.0, h_sq + tail_min_sq - 2.0 * cross_max)
+            raw_max = h_sq + tail_max_sq + ref_tail * ref_tail
+
+    return {
+        "a_tau_min": a_min,
+        "a_tau_max": a_max,
+        "tail_exact_at_tau": tail_exact,
+        "phi4_min": phi4_min,
+        "phi4_max": phi4_max,
+        "d_k_min": 0.5 * raw_min,
+        "d_k_max": 0.5 * raw_max,
+        "p_tail": p_tail,
+        "k_observed": k_obs,
+        "vocab_size": vocab_n,
+    }
+
+
 def accessible_momentum(current_counts, previous_counts):
     return {
         name: current_counts[name] - previous_counts[name]

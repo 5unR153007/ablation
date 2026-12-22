@@ -442,6 +442,7 @@ class EntropyMapper:
         z_thr_single = ctrl.stopping_z_threshold(1)
         reclassified_count = 0
         final_verdict: Optional[Dict[str, Any]] = None
+        fresh_ctrl = True
 
         for offset, h in _entropy_numpy(data, self.window_size, self.step_size):
             chunk = data[offset: offset + self.window_size]
@@ -450,7 +451,12 @@ class EntropyMapper:
             cls_name = _classify_window(h, self.window_size, stats, z_thr_single, self.use_kloster)
             if cls_name == 'ENCRYPTED' and base_cls != 'ENCRYPTED':
                 reclassified_count += 1
-            verdict = ctrl.observe_batch(list(chunk))
+            if fresh_ctrl or self.step_size >= self.window_size:
+                stream_slice = chunk
+                fresh_ctrl = False
+            else:
+                stream_slice = data[offset + self.window_size - self.step_size : offset + self.window_size]
+            verdict = ctrl.observe_batch(list(stream_slice))
             final_verdict = verdict
             # Reset controller after terminal decision so each region streams cleanly
             if verdict["action"] != "GATHER_MORE":
@@ -459,6 +465,7 @@ class EntropyMapper:
                     delta=0.005,
                     max_samples=max(512, self.window_size),
                 )
+                fresh_ctrl = True
             windows.append(EntropyWindow(
                 offset=offset,
                 size=self.window_size,

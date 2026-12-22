@@ -16,7 +16,7 @@ import venv
 from zipfile import BadZipFile, ZipFile
 
 
-BASE_URL = "https://github.com/Ablation-Tool/ablation/releases/latest/download"
+BASE_URL = "https://github.com/Nicholas-Michael-Kloster/ablation/releases/latest/download"
 
 
 def platform_package(system=None, machine=None):

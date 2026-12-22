@@ -393,7 +393,7 @@ def find_complete_mediation_gaps(cfg: 'CFG', auth_block_vas: set) -> list[int]:
     dom = cfg.dominator_tree()
     gaps: list[int] = []
     for block_va in cfg.blocks:
-        if block_va == cfg.entry():
+        if block_va == cfg.entry or block_va not in dom or block_va in auth_block_vas:
             continue
         # Walk dominator chain: if no ancestor is an auth block, this block
         # is reachable without passing through any auth check.

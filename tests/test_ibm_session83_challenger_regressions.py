@@ -56,7 +56,7 @@ def _build_savf(n_records: int = 2, *, with_global: bool = True) -> bytes:
         backup = b"\xde\xad\xbe\xef" * 4
         stream[0x40:0x50] = backup
         stream[-16:] = backup
-        stream[-16:] = global_checksum(bytes(stream), zero_backup_slot=True)
+        stream[-16:] = global_checksum(bytes(stream), zero_backup_slot=False)
     out = bytearray()
     for index in range(n_records):
         payload = bytes(stream[index * 512:(index + 1) * 512])

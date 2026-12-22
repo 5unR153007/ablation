@@ -17,9 +17,12 @@ GEM_LAB_ROOT = ROOT / "gem-lab"
 
 class PackagingAndLazyImportTests(unittest.TestCase):
     def test_version_and_pyproject_metadata(self):
+        import ablation
+
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject["project"]
-        self.assertEqual(project["version"], "3.0.0")
+        self.assertEqual(project["version"], ablation.__version__)
+        self.assertEqual(ablation.__version__, "3.12.0")
 
         deps = project["dependencies"]
         self.assertTrue(any(dep.startswith("pydantic>=2.0.0") for dep in deps))
@@ -42,7 +45,7 @@ class PackagingAndLazyImportTests(unittest.TestCase):
         self.assertTrue((ROOT / "LICENSES-AND-ATTRIBUTIONS.md").is_file())
 
         init_py = (ROOT / "ablation" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('__version__ = "3.0.0"', init_py)
+        self.assertIn('__version__ = "3.12.0"', init_py)
 
     def test_lazy_analyzers_import_avoids_heavy_modules_and_preserves_exports(self):
         script = f"""

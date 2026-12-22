@@ -445,6 +445,44 @@ def _clamp_confidence(value: float) -> float:
     return round(max(0.0, min(0.72, float(value))), 4)
 
 
+_ELIZA_CALL_INSN_RE = re.compile(
+    r"^\s*(?:\+[0-9a-fA-F]+\s+|0x[0-9a-fA-F]+:?\s+)?"
+    r"(?:callq?|blx?|blr|jalr?|bal|bsr|jsr|basr?|brasl?|calls|callg|jsb|br\.call|brl\.call)\b(.*)$",
+    re.IGNORECASE,
+)
+_ELIZA_QUOTED_COMMENT_RE = re.compile(r';\s*"[^"]*"')
+_API_ONLY_ROLES = frozenset({"TIMER", "FILE_IO", "STRUCT_INIT", "PLT_LIBC"})
+
+
+def _extract_call_target_symbols(imports: Sequence[str], disasm: str) -> set[str]:
+    """Extract normalized symbol identifiers strictly from imports/callees and call instructions."""
+    syms: set[str] = set()
+
+    def _ingest(raw: str) -> None:
+        cleaned = str(raw or "").split("@", 1)[0].strip()
+        for prefix in ("imp.", "sym.imp.", "sym.", "plt.", "j_", "__imp_"):
+            if cleaned.lower().startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned):
+            syms.add(tok.lower())
+            stripped = tok.lower().lstrip("_")
+            if stripped:
+                syms.add(stripped)
+
+    for imp in imports:
+        _ingest(imp)
+    for raw_line in str(disasm or "").splitlines():
+        no_str = _ELIZA_QUOTED_COMMENT_RE.sub("", raw_line)
+        mc = _ELIZA_CALL_INSN_RE.match(no_str)
+        if mc:
+            _ingest(mc.group(1))
+        elif "->" in no_str and ";" in no_str:
+            annot = no_str.split(";", 1)[1]
+            if "->" in annot:
+                _ingest(annot.split("->", 1)[1])
+    return syms
+
+
 def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]:
     """Deterministic heuristic function classifier for AgentLoop gear1_eliza mode.
 
@@ -459,16 +497,19 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
     cfg_summary = str(context.get("cfg_summary") or "")
     prior = context.get("prior_findings") or []
 
-    corpus_parts = [
+    disasm_no_quotes = _ELIZA_QUOTED_COMMENT_RE.sub("", disasm)
+    call_Target_syms = _extract_call_target_symbols(imports, disasm)
+    if task == "patch_analysis":
+        call_Target_syms |= _extract_call_target_symbols((), str(context.get("disasm_v1") or ""))
+        call_Target_syms |= _extract_call_target_symbols((), str(context.get("disasm_v2") or ""))
+
+    protocol_corpus_parts = [
         " ".join(strings),
         " ".join(imports),
-        disasm,
         cfg_summary,
     ]
-    if task == "patch_analysis":
-        corpus_parts.append(str(context.get("disasm_v1") or ""))
-        corpus_parts.append(str(context.get("disasm_v2") or ""))
-    corpus_low = " ".join(corpus_parts).lower()
+    corpus_low = " ".join(protocol_corpus_parts).lower()
+    code_low = disasm_no_quotes.lower()
 
     chosen_role = "UNKNOWN"
     chosen_name = f"sub_{func_addr:x}" if func_addr else "unknown_func"
@@ -486,8 +527,18 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
         if first and first.get("role") in ABLATION_ROLE_TAXONOMY:
             chosen_role = str(first["role"])
 
+    imports_and_code_low = (" ".join(imports) + " " + code_low).lower()
     for role, default_name, keywords, base_conf in _ROLE_PATTERNS:
-        hits = [kw for kw in keywords if kw in corpus_low]
+        if role in _API_ONLY_ROLES:
+            hits = [
+                kw for kw in keywords
+                if kw.lower() in call_Target_syms or kw.lower() in imports_and_code_low
+            ]
+        else:
+            hits = [
+                kw for kw in keywords
+                if kw.lower() in call_Target_syms or kw.lower() in corpus_low or kw.lower() in imports_and_code_low
+            ]
         if hits:
             chosen_role = role
             if chosen_name.startswith("sub_") or chosen_name == "unknown_func":
@@ -500,9 +551,9 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
     if chosen_role == "UNKNOWN" and disasm:
         offset_accesses = re.findall(
             r"\[(?:r[a-z0-9]+|e[a-z]{2}|sp|fp|rip|x\d+|w\d+)\s*(?:[+*+-]\s*(?:r[a-z0-9]+\*\d+|0x[0-9a-f]+|\d+))?\]",
-            corpus_low,
+            code_low,
         )
-        has_calls = bool(re.search(r"\b(?:call|bl|blr|jal|jalr)\b", corpus_low))
+        has_calls = bool(re.search(r"\b(?:call|bl|blr|jal|jalr)\b", code_low))
         if len(offset_accesses) >= 3 or (len(offset_accesses) >= 1 and not imports and not has_calls):
             chosen_role = "STRUCT_ACCESSOR"
             chosen_name = "access_struct_fields"
@@ -510,9 +561,9 @@ def analyze_function_deterministic(context: Mapping[str, Any]) -> Dict[str, Any]
             signals.append(f"leaf_mem_offsets={len(offset_accesses)}")
 
     vuln_items: List[str] = []
-    imp_set = {imp.lower() for imp in imports}
     for sink_kw, note in _SINK_RISKS:
-        if sink_kw in imp_set or re.search(rf"\b{re.escape(sink_kw)}\b", corpus_low):
+        sk = sink_kw.lower()
+        if sk in call_Target_syms or sk.lstrip("_") in call_Target_syms:
             vuln_items.append(note)
 
     if task == "patch_analysis":

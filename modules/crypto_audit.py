@@ -4694,6 +4694,33 @@ def detect_protocol_downgrade_surface(
     return findings
 
 
+def audit_protocol_spdl_and_diffusion(
+    *,
+    spdl_text: str = "",
+    declared_primitives=(),
+    type_env=None,
+    encryption_terms=(),
+    round_outputs=None,
+    z_threshold: float = 4.0,
+) -> dict:
+    """Paper #41 Galois-kinded SPDL & Theorem 13 cipher diffusion cliff audit wrapper."""
+    from ablation.analyzers.protocol_spdl_verifier import (
+        audit_protocol_spdl_and_diffusion as _run_spdl_audit,
+    )
+
+    return _run_spdl_audit(
+        spdl_text=spdl_text,
+        declared_primitives=declared_primitives,
+        type_env=type_env,
+        encryption_terms=encryption_terms,
+        round_outputs=round_outputs,
+        z_threshold=z_threshold,
+    )
+
+
+CryptoAudit.audit_protocol_spdl_and_diffusion = staticmethod(audit_protocol_spdl_and_diffusion)
+
+
 if __name__ == "__main__":
     import sys
 

@@ -6,23 +6,25 @@
 
 **Offline static and symbolic binary analyzer across 39+ CPU, ECU, and VM architectures, powered by Zoe Operational Metacognition.**
 
-[Quickstart](#quickstart) · [Zoe + ABL∀TION](#zoe-operational-metacognition-in-ablation) · [Capabilities](#capabilities) · [Zoe Repository](https://github.com/Nicholas-Michael-Kloster/Zoe) · [Website](https://www.nuclide-research.com/ablation)
+[Quickstart](#quickstart) · [Downloads (`v3.12.0`)](https://github.com/Nicholas-Michael-Kloster/ablation/releases) · [Zoe + ABL∀TION](#zoe-operational-metacognition-in-ablation) · [Capabilities](#capabilities) · [Zoe Repository](https://github.com/Nicholas-Michael-Kloster/Zoe) · [Website](https://www.nuclide-research.com/ablation)
 
 ![GEM native workbench demo](assets/demos/gem-workbench-demo.gif)
 
 ## Quickstart
 
-Requires **Python 3.10+**. Runs fully offline on Linux, macOS, and Windows.
+Requires **Python 3.10+**. Runs fully offline on Linux, macOS, and Windows (standalone cross-platform `GEM-Linux.zip`, `GEM-macOS.zip`, `GEM-Windows-Native.zip`, `forall.py`, and Python wheel are available on [GitHub Releases](https://github.com/Nicholas-Michael-Kloster/ablation/releases)).
 
 ```bash
-# 1. Install ABLATION from source
+# 1. Install ABLATION (from release wheel / ./install.sh, or cross-platform forall.py)
 git clone https://github.com/Nicholas-Michael-Kloster/ablation.git && cd ablation
-python3 -m pip install -e .
+./install.sh
 
-# 2. Analyze a binary with Zoe white-box gating and Edmonds-Karp CFG crux slicing
+# 2. Analyze a binary with bundled 8-Book Inverse Spine, Edmonds-Karp min-cut, and Zoe gate
+ablation --version
 ablation zoe-re /usr/bin/true --offline --max-functions 1 --no-color
 
-# 3. Run taint tracking or open the native GEM desktop workbench
+# 3. Verify cryptographic protocols (Paper #41 Galois-Kinded SPDL), run taint tracking, or open GEM
+ablation verify-protocol --demo
 ablation taint /path/to/target.bin
 ablation app
 ```

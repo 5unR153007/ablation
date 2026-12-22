@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ablation-tool"
-version = "3.11.0"
+version = "3.12.0"
 description = "ABLATION + GEM binary reverse-engineering, decompilation, and formal verification platform with 37+ ISA engines, Z3 symbolic path solving, GEM Spatial IR, and Zoe local AI."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -102,3 +102,5 @@ exclude = ["re*", "zoe*", "zoe.components.cerotto*", "zoe/components/cerotto*"]
 "*" = ["py.typed"]
 "ablation" = ["profiles/*.yaml", "profiles/*.yml"]
 "ablation.data" = ["*.json", "*.md", "*.txt"]
+"ablation.zoe_stem" = ["data/*.json"]
+"ablation.zoe_stem.data" = ["*.json"]

@@ -11,11 +11,14 @@ Zero-dependency stdlib implementation of:
 
 from __future__ import annotations
 
+import bisect
 from collections import deque
 from dataclasses import asdict, dataclass
 import hashlib
+import hmac
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any, Callable, Mapping, Sequence
 
@@ -104,10 +107,115 @@ class WhiteBoxGateVerdict:
     anchor_token: str
     crux_slice: dict[str, Any] | None = None
     receipt_sha384: str = ""
+    calibrated_confidence: float = 0.0
+    formatting_mass_quotiented: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-serializable telemetry dictionary."""
         return asdict(self)
+
+
+_CALIBRATION_CACHE: dict[str, Any] | None = None
+_BB_HEX_RE = re.compile(r"^(?:bb_)?(?:0x)?([0-9a-fA-F]+)$")
+_DISASM_VA_RE = re.compile(r"^\s*(?:0x([0-9a-fA-F]+):|\+([0-9a-fA-F]+)\b)")
+_LABEL_HEADER_RE = re.compile(r"^\s*([A-Za-z_.][A-Za-z0-9_.$]*):\s*(?:;.*)?$")
+
+
+def _load_bundled_metacog_calibrator() -> dict[str, Any] | None:
+    """Load and SHA-256-verify bundled data/metacog_calibration.v1.json once."""
+    global _CALIBRATION_CACHE
+    if _CALIBRATION_CACHE is not None:
+        return _CALIBRATION_CACHE
+    cal_path = Path(__file__).resolve().parent / "data" / "metacog_calibration.v1.json"
+    if not cal_path.is_file():
+        return None
+    try:
+        payload = json.loads(cal_path.read_text(encoding="utf-8"))
+        if payload.get("schema") != "zoe-metacog-calibration/v1":
+            return None
+        declared = str(payload.get("payload_sha256", "")).lower()
+        body = {k: v for k, v in payload.items() if k != "payload_sha256"}
+        computed = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        if len(declared) != 64 or not hmac.compare_digest(declared, computed):
+            return None
+        mean = tuple(float(x) for x in payload["feature_mean"])
+        inv_scale = tuple(1.0 / float(x) for x in payload["feature_scale"])
+        rbf = payload["rbf_svm"]
+        neg_gamma = -float(rbf["gamma"])
+        bias = float(rbf["bias"])
+        sv_terms = tuple(
+            (float(e["alpha"]) * float(e["y"]), tuple(float(v) for v in e["sv"]))
+            for e in rbf["support_vectors"]
+        )
+        platt = payload["platt"]
+        knots = payload["isotonic_knots"]
+        _CALIBRATION_CACHE = {
+            "mean": mean,
+            "inv_scale": inv_scale,
+            "neg_gamma": neg_gamma,
+            "bias": bias,
+            "sv_terms": sv_terms,
+            "platt_a": float(platt["a"]),
+            "platt_b": float(platt["b"]),
+            "knot_xs": tuple(float(p[0]) for p in knots),
+            "knot_ys": tuple(float(p[1]) for p in knots),
+            "payload_sha256": computed,
+        }
+        return _CALIBRATION_CACHE
+    except Exception:
+        return None
+
+
+def evaluate_calibrated_metacog_confidence(
+    simplex: SimplexSlice,
+    *,
+    a_max: int,
+    tail_exact: bool,
+    phi4_min: float,
+    dk_max: float,
+) -> float:
+    """Evaluate RBF-SVM + Platt + PAVA isotonic calibrated confidence from metacog_calibration.v1.json."""
+    cal = _load_bundled_metacog_calibrator()
+    if cal is None or simplex.k_observed == 0:
+        return round(float(simplex.probs[0]) if simplex.k_observed > 0 else 0.0, 6)
+    fok = max(0.0, min(1.0, float(simplex.probs[0])))
+    jol = max(0.0, min(1.0, 1.0 - float(dk_max)))
+    a_tilde = max(0.0, min(1.0, float(a_max) / float(max(simplex.k_observed, 1))))
+    m4_root = max(0.0, min(1.0, float(phi4_min)))
+    c_k = 1.0 if (a_max == 1 and tail_exact) else max(0.0, min(1.0, 1.0 - 0.35 * float(max(0, a_max - 1))))
+    raw_vec = (fok, jol, a_tilde, m4_root, c_k)
+    mean = cal["mean"]
+    inv_scale = cal["inv_scale"]
+    z_vec = tuple((raw_vec[i] - mean[i]) * inv_scale[i] for i in range(5))
+    neg_gamma = cal["neg_gamma"]
+    margin = float(cal["bias"])
+    for coef, sv in cal["sv_terms"]:
+        sq = sum((z_vec[i] - sv[i]) ** 2 for i in range(5))
+        margin += coef * math.exp(neg_gamma * sq)
+    logit = cal["platt_a"] * margin + cal["platt_b"]
+    if logit >= 35.0:
+        p_platt = 1.0 / (1.0 + math.exp(-35.0))
+    elif logit <= -35.0:
+        p_platt = 1.0 / (1.0 + math.exp(35.0))
+    elif logit >= 0.0:
+        p_platt = 1.0 / (1.0 + math.exp(-logit))
+    else:
+        ex = math.exp(logit)
+        p_platt = ex / (1.0 + ex)
+    xs = cal["knot_xs"]
+    ys = cal["knot_ys"]
+    if p_platt <= xs[0]:
+        return round(ys[0], 6)
+    if p_platt >= xs[-1]:
+        return round(ys[-1], 6)
+    idx = bisect.bisect_right(xs, p_platt)
+    x0, x1 = xs[idx - 1], xs[idx]
+    y0, y1 = ys[idx - 1], ys[idx]
+    span = x1 - x0
+    val = y1 if span <= 1e-15 else (y0 + ((p_platt - x0) / span) * (y1 - y0))
+    return round(max(0.0, min(1.0, val)), 6)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -124,7 +232,7 @@ def reconstruct_topk_simplex(
     inputs_are_probs: bool = False,
 ) -> SimplexSlice:
     """Reconstruct sorted top-K probabilities p_i = exp(ell_i) and residual mass p_tail."""
-    parsed: list[tuple[str, float]] = []
+    raw_items: list[tuple[str, float, bool]] = []
     for idx, item in enumerate(top_entries):
         tok = f"tok_{idx}"
         val = 0.0
@@ -144,8 +252,24 @@ def reconstruct_topk_simplex(
             val = float(item[1])
         else:
             val = float(item)  # type: ignore[arg-type]
+        raw_items.append((tok, val, is_prob))
 
-        prob = val if is_prob else (math.exp(val) if val > -745.0 else 0.0)
+    finite_lps = [val for _, val, ip in raw_items if (not ip) and math.isfinite(val)]
+    max_lp = max(finite_lps) if finite_lps else 0.0
+    shift = max(0.0, max_lp)
+    has_pos_inf_lp = any((not ip) and val == float("inf") for _, val, ip in raw_items)
+
+    parsed: list[tuple[str, float]] = []
+    for tok, val, is_prob in raw_items:
+        if math.isnan(val):
+            prob = 0.0
+        elif is_prob:
+            prob = val if (math.isfinite(val) and val > 0.0) else 0.0
+        elif has_pos_inf_lp:
+            prob = 1.0 if val == float("inf") else 0.0
+        else:
+            shifted = val - shift
+            prob = math.exp(shifted) if shifted > -745.0 else 0.0
         if prob < 0.0 or math.isnan(prob):
             prob = 0.0
         parsed.append((tok, prob))
@@ -459,13 +583,55 @@ def edmonds_karp_crux_slice(context: Mapping[str, Any] | None) -> CruxSliceResul
     if not retained:
         retained = [entry, sink] if entry != sink else [entry]
     pruned = [n for n in nodes_order if n not in retained]
+    pruned_set = set(pruned)
+    known_nodes_set = set(nodes_order)
+
+    # Map bb_<hex_va> (or 0x<hex_va>) block leaders across sorted address spans so
+    # instructions belonging to pruned_blocks are filtered out of compressed_disasm.
+    bb_leaders: list[tuple[int, str]] = []
+    for n in nodes_order:
+        if n.startswith("bb_") or n.startswith("0x"):
+            m_bb = _BB_HEX_RE.match(n)
+            if m_bb:
+                bb_leaders.append((int(m_bb.group(1), 16), n))
+    bb_leaders.sort(key=lambda pair: pair[0])
+    leader_vas = [pair[0] for pair in bb_leaders]
+    leader_names = [pair[1] for pair in bb_leaders]
 
     kept_lines: list[str] = []
     nop_run = 0
+    pruned_insn_count = 0
+    current_explicit_block: str | None = None
+
     for line in raw_disasm.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
+
+        m_lbl = _LABEL_HEADER_RE.match(stripped)
+        if m_lbl:
+            lbl = m_lbl.group(1)
+            if lbl in known_nodes_set or lbl.lstrip(".") in known_nodes_set:
+                current_explicit_block = lbl if lbl in known_nodes_set else lbl.lstrip(".")
+                if current_explicit_block in pruned_set:
+                    pruned_insn_count += 1
+                    continue
+
+        if current_explicit_block is not None and current_explicit_block in pruned_set:
+            pruned_insn_count += 1
+            continue
+
+        if leader_vas and pruned_set:
+            m_va = _DISASM_VA_RE.match(stripped)
+            if m_va:
+                hex_s = m_va.group(1) or m_va.group(2)
+                if hex_s:
+                    insn_va = int(hex_s, 16)
+                    b_idx = bisect.bisect_right(leader_vas, insn_va) - 1
+                    if b_idx >= 0 and leader_names[b_idx] in pruned_set:
+                        pruned_insn_count += 1
+                        continue
+
         if _NOP_RE.match(stripped):
             nop_run += 1
             continue
@@ -477,11 +643,17 @@ def edmonds_karp_crux_slice(context: Mapping[str, Any] | None) -> CruxSliceResul
         kept_lines.append(f"; [elided {nop_run} padding/nop instruction(s)]")
 
     header = (
-        f"[CRUX SLICE func={func_addr} entry={entry}->sink={sink} "
-        f"max_flow={max_flow:.1f} cut={min_cut_edges} blocks={retained} imports={imports}]"
+        f"[CRUX SLICE func={func_addr} {entry}->{sink} "
+        f"flow={max_flow:.1f} cut={min_cut_edges[:4]} kept={len(retained)}/{max(len(nodes_order), 1)}]"
     )
     compressed_disasm = header + ("\n" + "\n".join(kept_lines) if kept_lines else "")
-    crux_tokens = min(raw_tokens, _estimate_tokens(compressed_disasm))
+    est_comp = _estimate_tokens(compressed_disasm)
+    if pruned_insn_count > 0 and est_comp >= raw_tokens and raw_tokens > 1:
+        # Strip verbose inline comment tails on retained instructions when header metadata offsets small block pruning
+        compact_lines = [ln.split(";", 1)[0].rstrip() if not ln.startswith(";") else ln for ln in kept_lines]
+        compressed_disasm = header + ("\n" + "\n".join(compact_lines) if compact_lines else "")
+        est_comp = _estimate_tokens(compressed_disasm)
+    crux_tokens = min(raw_tokens, est_comp)
     savings = max(0.0, 1.0 - (float(crux_tokens) / float(max(raw_tokens, 1))))
 
     return CruxSliceResult(
@@ -525,9 +697,19 @@ def extract_answer_token_distributions(
     return extracted
 
 
+def _is_formatting_only_bpe_token(token: str) -> bool:
+    """Return True when a BPE token contains zero alphanumeric content (e.g. '**', '`', whitespace, ':')."""
+    s = str(token or "")
+    s = s.replace("\u2581", " ").replace("\u0120", " ").replace("\u010a", "\n")
+    return not any(ch.isalnum() for ch in s)
+
+
 def _find_anchor_step(
     steps: Sequence[tuple[str, list[Mapping[str, Any]]]],
 ) -> tuple[str, list[Mapping[str, Any]]]:
+    for tok, top_list in steps:
+        if tok.strip() and not _is_formatting_only_bpe_token(tok):
+            return (tok, top_list)
     for tok, top_list in steps:
         if tok.strip():
             return (tok, top_list)
@@ -604,6 +786,17 @@ def aggregate_bpe_label_distribution(
     unmatched_mass = 0.0
 
     for tok, prob in zip(simplex.tokens, simplex.probs):
+        if _is_formatting_only_bpe_token(tok):
+            token_mappings.append(
+                {
+                    "token": tok,
+                    "normalized": "",
+                    "prob": round(prob, 8),
+                    "mapped_label": None,
+                    "match_kind": "formatting_quotiented",
+                }
+            )
+            continue
         norm = _clean_bpe_token(tok)
         matched_label: str | None = None
         match_kind = "unmatched"
@@ -721,12 +914,96 @@ def cross_family_label_divergence(
     }
 
 
+def quotient_bpe_formatting_simplex(
+    active_top: Sequence[Any],
+    *,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    inputs_are_probs: bool = False,
+    taxonomy_labels: Sequence[str] | None = None,
+    predicted_label: str | None = None,
+) -> tuple[SimplexSlice, float]:
+    """Paper #40 / EQ-15 cluster-quotiented simplex stripping formatting-only BPE prefix mass ('**', '`', whitespace)."""
+    raw_simplex = reconstruct_topk_simplex(
+        active_top,
+        vocab_size=vocab_size,
+        inputs_are_probs=inputs_are_probs,
+    )
+    if raw_simplex.k_observed == 0:
+        return (raw_simplex, 0.0)
+
+    fmt_mass = sum(
+        p for t, p in zip(raw_simplex.tokens, raw_simplex.probs) if _is_formatting_only_bpe_token(t)
+    )
+    kept_pairs: list[tuple[str, float]] = [
+        (t, p) for t, p in zip(raw_simplex.tokens, raw_simplex.probs) if not _is_formatting_only_bpe_token(t)
+    ]
+    if not kept_pairs or fmt_mass >= 0.999999:
+        return (raw_simplex, round(fmt_mass, 8))
+
+    if taxonomy_labels:
+        canon_labels = [str(lbl).strip().upper() for lbl in taxonomy_labels if str(lbl).strip()]
+        alias_map: dict[str, set[str]] = {lbl: set(DEFAULT_RE_LABEL_PREFIXES.get(lbl, ())) for lbl in canon_labels}
+        clustered: dict[str, float] = {}
+        unclustered: list[tuple[str, float]] = []
+        for tok, prob in kept_pairs:
+            norm = _clean_bpe_token(tok)
+            matched: str | None = None
+            if norm in alias_map:
+                matched = norm
+            elif len(norm) >= 2:
+                ph = [lbl for lbl in canon_labels if lbl.startswith(norm)]
+                if len(ph) == 1:
+                    matched = ph[0]
+                else:
+                    ah = [
+                        lbl for lbl in canon_labels
+                        if norm in alias_map[lbl]
+                        or any(a.startswith(norm) or norm.startswith(a) for a in alias_map[lbl] if len(a) >= 2)
+                    ]
+                    if len(ah) == 1:
+                        matched = ah[0]
+            elif len(norm) == 1 and norm.isalpha():
+                oh = [lbl for lbl in canon_labels if lbl.startswith(norm)]
+                if len(oh) == 1:
+                    matched = oh[0]
+            if matched is None and predicted_label:
+                pu = str(predicted_label).strip().upper()
+                if pu in alias_map and norm and (pu.startswith(norm) or norm in alias_map[pu]):
+                    matched = pu
+            if matched is not None:
+                clustered[matched] = clustered.get(matched, 0.0) + prob
+            else:
+                unclustered.append((tok, prob))
+        kept_pairs = list(clustered.items()) + unclustered
+
+    denom = max(1e-12, 1.0 - fmt_mass)
+    scaled = sorted(((t, p / denom) for t, p in kept_pairs), key=lambda pair: pair[1], reverse=True)
+    head_sum = min(1.0, sum(p for _, p in scaled))
+    p_tail = max(0.0, min(1.0 - head_sum, raw_simplex.p_tail / denom))
+    eff_vocab = max(vocab_size, len(scaled), 1)
+    return (
+        SimplexSlice(
+            tokens=tuple(t for t, _ in scaled),
+            probs=tuple(p for _, p in scaled),
+            p_tail=p_tail,
+            vocab_size=eff_vocab,
+            k_observed=len(scaled),
+            top_k_mass=head_sum,
+        ),
+        round(fmt_mass, 8),
+    )
+
+
 def evaluate_whitebox_gate(
     top_logprobs_or_steps: Sequence[Any],
     config: WhiteBoxGateConfig | None = None,
     reference_probs: Mapping[str, float] | None = None,
     context: Mapping[str, Any] | None = None,
     inputs_are_probs: bool = False,
+    *,
+    quotient_formatting: bool = False,
+    taxonomy_labels: Sequence[str] | None = None,
+    predicted_label: str | None = None,
 ) -> WhiteBoxGateVerdict:
     """Evaluate the deterministic 3-invariant zero-cost gate on live top-K token distributions."""
     cfg = config or WhiteBoxGateConfig()
@@ -749,15 +1026,35 @@ def evaluate_whitebox_gate(
         if active_top and isinstance(active_top[0], Mapping):
             anchor_token = str(active_top[0].get("token", "tok_0"))
 
-    simplex = reconstruct_topk_simplex(
-        active_top[: cfg.top_k] if cfg.top_k > 0 else active_top,
-        vocab_size=cfg.vocab_size,
-        inputs_are_probs=inputs_are_probs,
-    )
+    sliced_top = active_top[: cfg.top_k] if cfg.top_k > 0 else active_top
+    fmt_mass = 0.0
+    if quotient_formatting:
+        simplex, fmt_mass = quotient_bpe_formatting_simplex(
+            sliced_top,
+            vocab_size=cfg.vocab_size,
+            inputs_are_probs=inputs_are_probs,
+            taxonomy_labels=taxonomy_labels,
+            predicted_label=predicted_label,
+        )
+        if simplex.k_observed > 0 and _is_formatting_only_bpe_token(anchor_token):
+            anchor_token = simplex.tokens[0]
+    else:
+        simplex = reconstruct_topk_simplex(
+            sliced_top,
+            vocab_size=cfg.vocab_size,
+            inputs_are_probs=inputs_are_probs,
+        )
     a_min, a_max, tail_exact = accessible_volume_bounds(simplex, tau=cfg.tau)
     phi4_min, phi4_max = quartic_sharpness_bounds(simplex)
     dk_min, dk_max, raw_b_min, raw_b_max = brier_divergence_bounds(simplex, reference_probs=reference_probs)
     h_min, h_max = shannon_entropy_bounds_nats(simplex)
+    cal_conf = evaluate_calibrated_metacog_confidence(
+        simplex,
+        a_max=a_max,
+        tail_exact=tail_exact,
+        phi4_min=phi4_min,
+        dk_max=dk_max,
+    )
 
     vol_ok = (a_min == cfg.require_unimodal_volume and a_max == cfg.require_unimodal_volume)
     sharp_ok = (phi4_min >= cfg.phi4_threshold)
@@ -835,4 +1132,6 @@ def evaluate_whitebox_gate(
         anchor_token=anchor_token,
         crux_slice=crux_dict,
         receipt_sha384=receipt,
+        calibrated_confidence=cal_conf,
+        formatting_mass_quotiented=fmt_mass,
     )

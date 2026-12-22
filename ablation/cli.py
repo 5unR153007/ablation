@@ -1990,6 +1990,77 @@ def cmd_prc(args):
     return 0
 
 
+def cmd_verify_protocol(args):
+    from ablation.analyzers.protocol_spdl_verifier import (
+        audit_protocol_spdl_and_diffusion,
+        run_protocol_spdl_and_diffusion_demo,
+    )
+
+    if args.demo or (not args.spdl_cipher and not args.rounds_hex):
+        payload = run_protocol_spdl_and_diffusion_demo()
+    else:
+        spdl_text = ""
+        round_outputs = None
+        if args.spdl_cipher:
+            cand_path = Path(args.spdl_cipher)
+            if cand_path.is_file():
+                raw = cand_path.read_text(encoding="utf-8", errors="replace")
+                if cand_path.suffix.lower() == ".json":
+                    spec = json.loads(raw)
+                    spdl_text = str(spec.get("spdl_text") or "")
+                    if spec.get("rounds_hex"):
+                        round_outputs = [bytes.fromhex(h) for h in spec["rounds_hex"]]
+                    payload = audit_protocol_spdl_and_diffusion(
+                        spdl_text=spdl_text,
+                        declared_primitives=spec.get("declared_primitives") or (),
+                        type_env=spec.get("type_env"),
+                        encryption_terms=spec.get("encryption_terms") or (),
+                        round_outputs=round_outputs,
+                    )
+                    if args.json:
+                        print(json.dumps(payload, indent=2))
+                    else:
+                        print(
+                            f"Protocol SPDL Audit: passed={payload['passed']} "
+                            f"allow_lowering={payload['allow_spdl_lowering']} "
+                            f"findings={len(payload['findings'])} "
+                            f"receipt={payload['receipt_sha384'][:16]}..."
+                        )
+                    return 0
+                spdl_text = raw
+            else:
+                spdl_text = str(args.spdl_cipher)
+        if args.rounds_hex:
+            round_outputs = [bytes.fromhex(chunk.strip()) for chunk in args.rounds_hex.split(",") if chunk.strip()]
+        payload = audit_protocol_spdl_and_diffusion(
+            spdl_text=spdl_text,
+            round_outputs=round_outputs,
+        )
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        if "cipher_diffusion_cliff" in payload:
+            cliff = payload["cipher_diffusion_cliff"]
+            dh = payload["dolev_yao_dh_soundness"]
+            print(
+                f"Protocol SPDL + Diffusion Cliff Demo: "
+                f"yahalom_kinded={payload['yahalom_session_key']['repaired_galois_kinded']} "
+                f"dh_mitm_caught={dh['equational_dh_exposes_mitm']} "
+                f"allow_spdl={dh['allow_spdl_lowering']} "
+                f"cliff_round={cliff['cliff_round']}"
+            )
+        else:
+            cliff = payload.get("diffusion_cliff") or {}
+            print(
+                f"Protocol SPDL Audit: passed={payload['passed']} "
+                f"allow_lowering={payload['allow_spdl_lowering']} "
+                f"cliff_round={cliff.get('cliff_round')} "
+                f"findings={len(payload['findings'])}"
+            )
+    return 0
+
+
 def cmd_zoe_re(args):
     from ablation.zoe_stem.re_pipeline import ZoeReConfig, triage_binary, triage_function
 
@@ -2903,10 +2974,13 @@ def main():
     a11y_sub.add_argument('--no-color', action='store_true', default=argparse.SUPPRESS,
                           help='suppress ANSI color codes (also honors NO_COLOR, CLICOLOR=0, TERM=dumb)')
 
+    from ablation import __version__
+
     parser = argparse.ArgumentParser(
         prog='ablation',
         description='Semantic firmware analysis for vulnerability researchers.',
     )
+    parser.add_argument('-V', '--version', action='version', version=f'ablation {__version__}')
     parser.add_argument('--accessible', action='store_true', default=False,
                         help='screen-reader-friendly plain text output without ANSI escapes')
     parser.add_argument('--no-color', action='store_true', default=False,
@@ -3244,6 +3318,17 @@ def main():
     p_crypto = sub.add_parser('crypto', help='entropy scan and crypto key detection')
     p_crypto.add_argument('binary')
     p_crypto.set_defaults(func=cmd_crypto)
+
+    # verify-protocol (Paper #41 Galois-kinded SPDL + Theorem 13 Cipher Diffusion Cliff)
+    p_vprot = sub.add_parser(
+        'verify-protocol',
+        help='Paper #41 Galois-kinded SPDL soundness gate and Theorem 13 cipher diffusion cliff verifier',
+    )
+    p_vprot.add_argument('--demo', action='store_true', help='run built-in Yahalom/DH/ARX-diffusion verification suite')
+    p_vprot.add_argument('--spdl-cipher', default=None, help='SPDL specification file, JSON spec path, or inline SPDL text')
+    p_vprot.add_argument('--rounds-hex', default=None, help='comma-separated hex byte samples per cipher round')
+    p_vprot.add_argument('--json', action='store_true', help='emit structured JSON output')
+    p_vprot.set_defaults(func=cmd_verify_protocol)
 
     # corpus
     p_corpus = sub.add_parser('corpus', help='build semantic function corpus')

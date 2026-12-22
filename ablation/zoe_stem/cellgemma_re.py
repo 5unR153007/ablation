@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
 
 from .router import constitutional_flags
@@ -203,7 +204,7 @@ def filter_re_noise_callees(
 _SYMBOL_TO_PRIMITIVE: Tuple[Tuple[Tuple[str, ...], str, float], ...] = (
     (("strcpy", "strcat", "sprintf", "vsprintf", "gets", "memcpy", "bcopy"), "STACK_COPY_SINK", 0.92),
     (("system", "popen", "execve", "execl", "execvp", "shellexecute", "createprocess"), "CMD_EXEC_SINK", 0.96),
-    (("printf", "fprintf", "syslog", "vprintf", "snprintf"), "FORMAT_STRING_SINK", 0.78),
+    (("printf", "fprintf", "sprintf", "vsprintf", "syslog", "vprintf", "snprintf"), "FORMAT_STRING_SINK", 0.78),
     (("mmio", "ioremap", "writel", "outb", "devmem", "mmap"), "UNAUTH_MMIO_SINK", 0.88),
     (("ioctl", "deviceiocontrol", "irp_mj_device_control", "probeforread"), "IOCTL_RAW_POINTER", 0.86),
     (("dma_map", "dma_alloc", "scatterlist"), "UNBOUNDED_DMA_WRITE", 0.84),
@@ -369,6 +370,71 @@ class CFGMinCutDominatorEngine:
         }
 
 
+_DISASM_CALL_LINE_RE = re.compile(
+    r"^\s*(?:\+[0-9a-fA-F]+\s+|0x[0-9a-fA-F]+:?\s+)?"
+    r"(?:callq?|blx?|blr|jalr?|bal|bsr|jsr|basr?|brasl?|calls|callg|jsb|br\.call|brl\.call)\b(.*)$",
+    re.IGNORECASE,
+)
+_INLINE_QUOTED_COMMENT_RE = re.compile(r';\s*"[^"]*"')
+_SYM_TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+
+
+def _normalize_call_symbols(
+    callees: Sequence[str] = (),
+    imports: Sequence[str] = (),
+    disasm: str = "",
+) -> Tuple[Set[str], List[str]]:
+    """Extract normalized API/callee symbol names from callees, imports, and call instructions ONLY.
+
+    Never inspects .rodata prose strings so English words like 'system' or 'free' in
+    help/copyright banners cannot trigger false-positive sink primitives.
+    """
+    exact_syms: Set[str] = set()
+    ordered_syms: List[str] = []
+
+    def _add_raw_sym(raw_sym: str) -> None:
+        s = str(raw_sym or "").strip()
+        if not s:
+            return
+        s = s.split("@", 1)[0].strip()
+        for prefix in ("imp.", "sym.imp.", "sym.", "plt.", "j_", "__imp_"):
+            if s.lower().startswith(prefix):
+                s = s[len(prefix):]
+        for tok in _SYM_TOKEN_RE.findall(s):
+            norm = tok.lower().lstrip("_")
+            if norm:
+                if norm not in exact_syms:
+                    ordered_syms.append(norm)
+                exact_syms.add(norm)
+                if norm.endswith("_chk") and len(norm) > 4:
+                    base_chk = norm[:-4]
+                    if base_chk not in exact_syms:
+                        ordered_syms.append(base_chk)
+                    exact_syms.add(base_chk)
+            low_full = tok.lower()
+            if low_full and low_full not in exact_syms:
+                ordered_syms.append(low_full)
+                exact_syms.add(low_full)
+
+    for item in callees:
+        _add_raw_sym(str(item))
+    for item in imports:
+        _add_raw_sym(str(item))
+
+    if disasm:
+        for raw_line in str(disasm).splitlines():
+            clean_line = _INLINE_QUOTED_COMMENT_RE.sub("", raw_line)
+            m_call = _DISASM_CALL_LINE_RE.match(clean_line)
+            if m_call:
+                _add_raw_sym(m_call.group(1))
+            elif "->" in clean_line and ";" in clean_line:
+                annot = clean_line.split(";", 1)[1]
+                if "->" in annot:
+                    _add_raw_sym(annot.split("->", 1)[1])
+
+    return exact_syms, ordered_syms
+
+
 class CellGemmaResidualAnalyzer:
     """Stage-0 runtime mean-shift boilerplate subtraction for stripped binaries & firmware."""
 
@@ -383,16 +449,25 @@ class CellGemmaResidualAnalyzer:
         strings: Sequence[str] = (),
         disasm: str = "",
     ) -> Dict[str, float]:
-        """Project raw binary artifacts onto whole-primitive scores (eliminating subword fragmentation)."""
-        haystack = " ".join(
-            [str(x) for x in callees] + [str(x) for x in imports] + [str(x) for x in strings] + [str(disasm or "")]
-        ).lower()
+        """Project binary call/import targets onto whole-primitive scores without .rodata prose pollution."""
+        _ = strings  # Strictly excluded from API/sink matching to prevent .rodata prose false positives
+        sym_set, sym_list = _normalize_call_symbols(callees=callees, imports=imports, disasm=disasm)
         profile: Dict[str, float] = {
             "CRT_PROLOGUE": 0.90,
             "CRT_EPILOGUE": 0.90,
         }
         for needles, primitive, weight in _SYMBOL_TO_PRIMITIVE:
-            hits = sum(1 for needle in needles if needle in haystack)
+            hits = 0
+            for needle in needles:
+                nd = needle.lower().strip("_")
+                if not nd:
+                    continue
+                if needle.endswith("_") or nd in ("evp_digestverify", "pthread_mutex", "dma_map", "dma_alloc"):
+                    pref = needle.lower()
+                    if any(s == nd or s.startswith(pref) or s.startswith(nd) for s in sym_list):
+                        hits += 1
+                elif nd in sym_set or needle.lower() in sym_set:
+                    hits += 1
             if hits > 0:
                 profile[primitive] = min(1.0, weight + 0.04 * (hits - 1))
         return profile

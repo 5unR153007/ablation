@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -32,8 +33,10 @@ from .cellgemma_re import (
     is_cpp_boilerplate_symbol,
 )
 from .eliza_gear1 import Gear1ElizaEngine
-from .partition_wrapper import build_residual_slice_packet
+from .metacognition import normalize_backbone_family, theorem4_clone_amplification_delta
+from .partition_wrapper import build_residual_slice_packet, preprocess_cfg_inverse_spine
 from .router import ALLOWED_LOOPBACK_HOSTS, constitutional_flags
+from .spine import ComputationTreeNode, shapiro_divide_and_query
 from .whitebox_control import (
     WhiteBoxGateConfig,
     aggregate_bpe_label_distribution,
@@ -734,6 +737,59 @@ def build_intra_function_cfg(
     return edges, entry_bb, sink_bb
 
 
+def _run_shapiro_cfg_crux_bisection(
+    cfg_edges: Sequence[Tuple[str, str, float]],
+    entry_bb: str,
+    sink_bb: str,
+    retained_blocks: Sequence[str],
+    pred_label: str,
+    peer_label: str,
+) -> Dict[str, Any]:
+    """Use Shapiro Divide-and-Query O(log |V|) bisection to isolate the minimal diverging CFG crux block."""
+    succ: Dict[str, List[str]] = {}
+    all_nodes: List[str] = [entry_bb]
+    for edge in cfg_edges:
+        u, v = str(edge[0]), str(edge[1])
+        if u not in all_nodes:
+            all_nodes.append(u)
+        if v not in all_nodes:
+            all_nodes.append(v)
+        if u != v and v not in succ.get(u, ()):
+            succ.setdefault(u, []).append(v)
+
+    visited: set[str] = set()
+
+    def _build_tree(node_id: str) -> ComputationTreeNode:
+        visited.add(node_id)
+        children: List[ComputationTreeNode] = []
+        for ch in succ.get(node_id, ()):
+            if ch not in visited:
+                children.append(_build_tree(ch))
+        return ComputationTreeNode(node_id=node_id, claim=f"{pred_label}!={peer_label}@{node_id}", children=children)
+
+    root = _build_tree(entry_bb)
+    retained_set = set(retained_blocks) or {sink_bb}
+    crux_focus = sink_bb if sink_bb in visited else (retained_blocks[-1] if retained_blocks else entry_bb)
+
+    def _subtree_contains_crux(n: ComputationTreeNode) -> bool:
+        if n.node_id == crux_focus:
+            return True
+        return any(_subtree_contains_crux(c) for c in n.children)
+
+    faulty_bb, queries_used = shapiro_divide_and_query(
+        root,
+        oracle_is_valid=lambda n: (not _subtree_contains_crux(n)) and (n.node_id not in {crux_focus}),
+    )
+    total_blocks = max(len(visited), 1)
+    return {
+        "isolated_crux_block": faulty_bb,
+        "queries_used": int(queries_used),
+        "query_ceiling_log2": int(math.ceil(math.log2(max(total_blocks, 2)))),
+        "total_cfg_blocks": total_blocks,
+        "retained_crux_blocks": len(retained_set),
+        "primary_label": pred_label,
+        "peer_label": peer_label,
+    }
 def _extract_label_from_text(text: str, taxonomy: Sequence[str]) -> str:
     upper = str(text or "").upper()
     for lbl in taxonomy:
@@ -862,32 +918,35 @@ def triage_function(
         + (1 if fmt_enrich.get("source_file") else 0)
     )
     sparse_evidence = semantic_anchors_count == 0
+    func_imports = raw_callees if raw_callees else (list(ctx.plt.values())[:64] if len(ctx.func_starts) <= 1 else [])
     cellgemma = CellGemmaResidualAnalyzer().analyze_binary_context(
         callees=raw_callees,
-        imports=list(ctx.plt.values())[:64],
+        imports=func_imports[:64],
         strings=func_strings[:32],
         disasm=raw_disasm,
         suppress_enterprise_traces=True,
     )
 
     cfg_edges, entry_bb, sink_bb = build_intra_function_cfg(raw_lines, extra_edges=extra_cfg_edges)
-    crux_res = edmonds_karp_crux_slice(
-        {
-            "func_addr": f"0x{target_va:x}",
-            "disasm": raw_disasm,
-            "cfg_edges": cfg_edges,
-            "entry_block": entry_bb,
-            "sink_block": sink_bb,
-            "imports": domain_callees[:16],
-        }
-    )
+    spine_ctx = {
+        "func_addr": f"0x{target_va:x}",
+        "disasm": raw_disasm,
+        "cfg_edges": [(u, v) for u, v, _w in cfg_edges],
+        "entry_block": entry_bb,
+        "sink_block": sink_bb,
+        "imports": domain_callees[:16],
+        "callees": domain_callees[:16],
+    }
+    inverse_spine = preprocess_cfg_inverse_spine(spine_ctx)
+    crux_res = edmonds_karp_crux_slice(spine_ctx)
 
     eliza_ctx = {
+        "func_addr": f"0x{target_va:x}",
         "arch": ctx.arch,
         "func_name": func_name,
         "callees": domain_callees[:20],
         "strings": func_strings[:20],
-        "imports": list(ctx.plt.values())[:20],
+        "imports": domain_callees[:20],
         "disasm": crux_res.compressed_disasm,
     }
     eliza_res = Gear1ElizaEngine().respond(
@@ -898,7 +957,7 @@ def triage_function(
     slice_text, raw_slice_est, compact_slice_est = build_residual_slice_packet(
         f"Classify static role of {Path(bpath).name}::{func_name} ({ctx.arch})",
         context=eliza_ctx,
-        local_draft=str(eliza_res.get("response", ""))[:240],
+        local_draft=str(eliza_res.get("text", ""))[:240],
         hypotheses=[("static_comprehension", float(cellgemma["phi4_residual_signal"]))],
         residual_sinks=residual_sinks,
         a_tau=int(cellgemma["autonomy_volume_A_S"]),
@@ -931,6 +990,8 @@ def triage_function(
         "sparse_evidence_guard_triggered": False,
         "position_bias_detected": False,
         "permutation_label": None,
+        "clone_amplification_warning": False,
+        "shapiro_crux_bisection": None,
     }
 
     if not cfg.offline:
@@ -946,6 +1007,11 @@ def triage_function(
                 if fmt_enrich.get("modules")
                 else ""
             )
+            pos_res_tokens = [
+                t["token"]
+                for t in cellgemma["signed_residual_tokens"]
+                if isinstance(t, Mapping) and t.get("sign") == "+"
+            ][:6]
             return (
                 f"Classify this {ctx.arch} function into EXACTLY ONE label from [{labels_csv}]. "
                 f"If no named callees, strings, or symbol hints exist, reply AMBIGUOUS_STRIPPED. "
@@ -955,7 +1021,7 @@ def triage_function(
                 f"Domain callees: {', '.join(domain_callees[:12]) or '(none)'}\n"
                 f"Suppressed trace callees: {len(suppressed_traces)}\n"
                 f"Strings: {', '.join(repr(s[:64]) for s in func_strings[:8]) or '(none)'}\n"
-                f"Residual tokens: {[t['token'] for t in cellgemma['signed_residual_tokens'][:6]]}\n"
+                f"Residual tokens: {pos_res_tokens}\n"
                 f"Crux blocks: {len(crux_res.retained_blocks)}/{len(crux_res.retained_blocks) + len(crux_res.pruned_blocks)}"
             )
 
@@ -981,6 +1047,11 @@ def triage_function(
             msg_text = str(choice.get("message", {}).get("content", "")).strip()
             pred_label = _extract_label_from_text(msg_text, cfg.taxonomy)
             lp_content = (choice.get("logprobs") or {}).get("content") or []
+            bpe_dist = aggregate_bpe_label_distribution(
+                lp_content,
+                cfg.taxonomy,
+                predicted_label=pred_label,
+            )
             gate = evaluate_whitebox_gate(
                 lp_content,
                 config=WhiteBoxGateConfig(
@@ -997,10 +1068,8 @@ def triage_function(
                     "sink_block": sink_bb,
                     "imports": domain_callees[:16],
                 },
-            )
-            bpe_dist = aggregate_bpe_label_distribution(
-                lp_content,
-                cfg.taxonomy,
+                quotient_formatting=True,
+                taxonomy_labels=cfg.taxonomy,
                 predicted_label=pred_label,
             )
             neural_verdict.update(
@@ -1057,6 +1126,18 @@ def triage_function(
                 timeout_s=cfg.timeout_s,
             )
             neural_verdict["peer_model"] = active_peer_model
+            qwen_fam = normalize_backbone_family(cfg.qwen_model)
+            peer_fam = normalize_backbone_family(active_peer_model)
+            same_backbone_clone = bool(qwen_fam != "unknown" and qwen_fam == peer_fam)
+            neural_verdict["primary_backbone_family"] = qwen_fam
+            neural_verdict["peer_backbone_family"] = peer_fam
+            if same_backbone_clone:
+                neural_verdict["clone_amplification_warning"] = True
+                neural_verdict["clone_amplification_delta"] = round(
+                    theorem4_clone_amplification_delta(float(bpe_dist.get("top_prob", 0.5)), n_clones=3),
+                    6,
+                )
+
             if ollama_resp and isinstance(ollama_resp.get("message"), Mapping):
                 peer_text = str(ollama_resp["message"].get("content", "")).strip()
                 peer_label = _extract_label_from_text(peer_text, cfg.taxonomy)
@@ -1068,10 +1149,24 @@ def triage_function(
                 neural_verdict["ollama_online"] = True
                 neural_verdict["peer_label"] = peer_label
                 neural_verdict["cross_family_dk"] = cf_dk
-                if gate.commit_local_zero_cost and cf_dk["agree"] and cf_dk["d_k"] <= cfg.dk_threshold:
+                if not cf_dk["agree"]:
+                    neural_verdict["shapiro_crux_bisection"] = _run_shapiro_cfg_crux_bisection(
+                        cfg_edges,
+                        entry_bb,
+                        sink_bb,
+                        crux_res.retained_blocks,
+                        pred_label,
+                        peer_label,
+                    )
+                if same_backbone_clone:
+                    # Paper #40 Theorem 4: refuse unverified homogeneous clone consensus
+                    neural_verdict["action"] = "ESCALATE_CRUX"
+                elif gate.commit_local_zero_cost and cf_dk["agree"] and cf_dk["d_k"] <= cfg.dk_threshold:
                     neural_verdict["action"] = "LOCAL_COMMIT"
                 else:
                     neural_verdict["action"] = "ESCALATE_CRUX"
+            elif same_backbone_clone:
+                neural_verdict["action"] = "ESCALATE_CRUX"
 
             # Gap #4 Guard A: Sparse-evidence abstention (refuse blind non-ambiguous local commit)
             if (
@@ -1150,6 +1245,7 @@ def triage_function(
         "strings_sample": func_strings[:16],
         "cellgemma_residual": cellgemma,
         "crux_slice": asdict(crux_res),
+        "inverse_spine": inverse_spine,
         "gear1_eliza": eliza_res,
         "sister_council": council,
         "neural_verdict": neural_verdict,

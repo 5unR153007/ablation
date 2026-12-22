@@ -320,12 +320,12 @@ class ConstraintIntegrity:
 
 
 def kloster_breadth(probabilities: Sequence[float] | Mapping[str, float], tau: float = DEFAULT_TAU) -> int:
-    """Compute Kloster option breadth A_tau(p) = |{i : p_i >= tau}|."""
+    """Compute Kloster option breadth A_tau(p) = |{i : p_i > tau}|."""
     probability(tau, "tau")
     vals = list(probabilities.values()) if isinstance(probabilities, Mapping) else list(probabilities)
     if not vals:
         return 0
-    return sum(1 for p in vals if float(p) >= float(tau))
+    return sum(1 for p in vals if float(p) > float(tau))
 
 
 def sorted_knot_layer_cake(
@@ -592,7 +592,7 @@ class OperationalMetacognition:
         if represented_count is not None:
             if isinstance(represented_count, bool) or not isinstance(represented_count, int) or not 0 <= represented_count <= len(options_t):
                 raise ValueError("represented_count must be an integer within the choice set")
-        accessible = sum(1 for option in options_t if option.probability >= resolved.tau)
+        accessible = sum(1 for option in options_t if option.probability > resolved.tau)
         boxed = represented_count is not None and represented_count < accessible
         return OptionBreadth(resolved.domain, resolved.tau, accessible, represented_count, options_t, boxed)
 
@@ -772,21 +772,160 @@ def _sanitize_distributions(
     return normed, [x / w_sum for x in scaled_w], zero_indices
 
 
+def theorem4_clone_amplification_delta(p: float, n_clones: int = 3) -> float:
+    """Paper #40 Theorem 4 homogeneous clone-amplification shift Delta_clone(p, n_clones).
+
+    For n_clones = 3 identical/correlated clones sharing probability p in [0, 1]:
+        P_maj3(p) - p = (3*p^2 - 2*p^3) - p = p * (1 - p) * (2*p - 1).
+    When p < 0.5 (shared backbone blind spot), Delta_clone < 0, amplifying correlated
+    family errors while producing deceptive zero-disagreement consensus.
+    """
+    pf = probability(p, "p")
+    if isinstance(n_clones, bool) or not isinstance(n_clones, int) or n_clones < 1:
+        raise ValueError("n_clones must be a non-bool integer >= 1")
+    if n_clones == 1:
+        return 0.0
+    if n_clones == 3:
+        return float(pf * (1.0 - pf) * (2.0 * pf - 1.0))
+    half = n_clones // 2
+    maj_prob = 0.0
+    q = 1.0 - pf
+    for k in range(half + 1, n_clones + 1):
+        maj_prob += math.comb(n_clones, k) * (pf ** k) * (q ** (n_clones - k))
+    if n_clones % 2 == 0:
+        maj_prob += 0.5 * math.comb(n_clones, half) * (pf ** half) * (q ** half)
+    return float(maj_prob - pf)
+
+
+def normalize_backbone_family(model_or_family: str) -> str:
+    """Normalize a model identifier or tag to its canonical backbone family."""
+    raw = str(model_or_family or "").strip().lower()
+    if not raw:
+        return "unknown"
+    base = raw.split("/")[-1]
+    for family, markers in (
+        ("qwen", ("qwen", "alibaba", "qwq")),
+        ("gemma", ("gemma",)),
+        ("gemini", ("gemini",)),
+        ("llama", ("llama", "meta-llama", "codellama")),
+        ("claude", ("claude", "anthropic")),
+        ("openai", ("gpt-", "gpt4", "o1", "o3", "o4", "codex", "openai")),
+        ("deepseek", ("deepseek",)),
+        ("mistral", ("mistral", "mixtral", "codestral", "ministral")),
+        ("phi", ("phi-", "phi3", "phi4")),
+        ("smollm", ("smollm",)),
+        ("falcon", ("falcon",)),
+        ("yi", ("yi-",)),
+    ):
+        if any(m in raw or m in base for m in markers):
+            return family
+    stem = re.split(r"[:@_\-0-9.]", base, maxsplit=1)[0].strip()
+    return stem or base
+
+
+def deduplicate_backbone_families(
+    dists: Sequence[Sequence[float]],
+    backbone_families: Sequence[str],
+    weights: Sequence[float] | None = None,
+) -> Dict[str, Any]:
+    """Pool homogeneous backbone-family clones and cap family weight <= 1 / K_distinct_families."""
+    normed, w, zero_indices = _sanitize_distributions(dists, weights)
+    k_agents = len(normed)
+    if len(backbone_families) != k_agents:
+        raise ValueError("backbone_families length must match len(dists)")
+    if k_agents == 0:
+        return {
+            "distinct_families": [],
+            "k_distinct_families": 0,
+            "family_weight_cap": 0.0,
+            "clone_amplification_detected": False,
+            "family_distributions": [],
+            "family_weights": [],
+            "normalized_families": [],
+        }
+    n_dim = len(normed[0])
+    zero_set = set(zero_indices)
+    norm_fams = [normalize_backbone_family(f) for f in backbone_families]
+    fam_order: list[str] = []
+    fam_members: dict[str, list[int]] = {}
+    for idx, fam in enumerate(norm_fams):
+        if idx in zero_set or w[idx] <= 0.0:
+            continue
+        if fam not in fam_members:
+            fam_order.append(fam)
+            fam_members[fam] = []
+        fam_members[fam].append(idx)
+    if not fam_order:
+        for idx, fam in enumerate(norm_fams):
+            if fam not in fam_members:
+                fam_order.append(fam)
+                fam_members[fam] = []
+            fam_members[fam].append(idx)
+
+    k_fam = len(fam_order)
+    tau_max_cap = 1.0 / float(max(k_fam, 1))
+    fam_dists: list[list[float]] = []
+    raw_fam_weights: list[float] = []
+    for fam in fam_order:
+        idxs = fam_members[fam]
+        sub_w_sum = math.fsum(w[i] for i in idxs)
+        if sub_w_sum > 0.0:
+            rep = [
+                math.fsum((w[i] / sub_w_sum) * normed[i][j] for i in idxs)
+                for j in range(n_dim)
+            ]
+        else:
+            rep = [
+                math.fsum(normed[i][j] for i in idxs) / float(len(idxs))
+                for j in range(n_dim)
+            ]
+        fam_dists.append(rep)
+        # Enforce tau_max <= 1 / K_distinct_families per backbone family
+        raw_fam_weights.append(min(max(sub_w_sum, 1e-12), tau_max_cap))
+
+    cap_sum = math.fsum(raw_fam_weights)
+    # After capping each family <= 1/K_distinct_families, equalized cap assigns exact 1/K_fam when all hit cap
+    if cap_sum > 0.0:
+        # Preserve tau_max <= 1 / K_distinct_families strictly (up to 1e-12) by equalizing across active families
+        if any((rw / cap_sum) > tau_max_cap + 1e-12 for rw in raw_fam_weights):
+            fam_weights = [tau_max_cap] * k_fam
+        else:
+            fam_weights = [rw / cap_sum for rw in raw_fam_weights]
+    else:
+        fam_weights = [tau_max_cap] * k_fam
+
+    active_agents = sum(1 for i in range(k_agents) if i not in zero_set and w[i] > 0.0)
+    clone_detected = active_agents > k_fam
+    return {
+        "distinct_families": fam_order,
+        "k_distinct_families": k_fam,
+        "family_weight_cap": round(tau_max_cap, 8),
+        "clone_amplification_detected": clone_detected,
+        "family_distributions": fam_dists,
+        "family_weights": fam_weights,
+        "normalized_families": norm_fams,
+    }
+
+
 def arbitrate_consensus(
     dists: Sequence[Sequence[float]],
     weights: Sequence[float] | None = None,
     *,
+    backbone_families: Sequence[str] | None = None,
     coherence_min: float = 0.45,
     echo_dk_tol: float = 1e-9,
     uniform_tol: float = 1e-9,
     min_agents: int = 2,
     tau: float = DEFAULT_TAU,
 ) -> Dict[str, Any]:
-    """Evaluate Theorem 15 consensus arbitration with echo-chamber and low-coherence guards."""
+    """Evaluate Theorem 15 consensus arbitration with echo-chamber, low-coherence, and Theorem 4 clone guards."""
     coherence_min, echo_dk_tol, uniform_tol, min_agents, tau = _validate_arbitration_params(
         coherence_min, echo_dk_tol, uniform_tol, min_agents, tau
     )
     normed, w, zero_indices = _sanitize_distributions(dists, weights)
+    fam_dedup: Dict[str, Any] | None = None
+    if backbone_families is not None:
+        fam_dedup = deduplicate_backbone_families(dists, backbone_families, weights=weights)
     k_agents = len(normed)
     n_dim = len(normed[0]) if k_agents > 0 else 0
     if k_agents == 0 or len(zero_indices) == k_agents:
@@ -810,6 +949,10 @@ def arbitrate_consensus(
             "echo_chamber_detected": False,
             "rogue_node_detected": False,
             "bluff_detected": True,
+            "clone_amplification_detected": False,
+            "distinct_backbone_families": fam_dedup["distinct_families"] if fam_dedup else None,
+            "k_distinct_families": fam_dedup["k_distinct_families"] if fam_dedup else None,
+            "family_weight_cap_tau_max": fam_dedup["family_weight_cap"] if fam_dedup else None,
             "abstained": True,
             "zero_vector_agents": zero_indices,
             "rogue_agent_indices": [],
@@ -817,24 +960,38 @@ def arbitrate_consensus(
             "consensus_p_bar": p_list,
             "consensus_argmax": 0 if n_dim > 0 else -1,
             "consensus_confidence": round(1.0 / n_dim, 6) if n_dim > 0 else 0.0,
-            "a_tau_pool": sum(1 for x in p_list if x >= float(tau)),
+            "a_tau_pool": sum(1 for x in p_list if x > float(tau)),
             "tau": float(tau),
         }
 
     zero_set = set(zero_indices)
     effective_k = sum(1 for i in range(k_agents) if i not in zero_set and w[i] > 0.0)
-    p_bar = [math.fsum(w[i] * normed[i][j] for i in range(k_agents)) for j in range(n_dim)]
-    m2_mean = math.fsum(w[i] * math.fsum(x * x for x in normed[i]) for i in range(k_agents))
+    if fam_dedup is not None and fam_dedup["k_distinct_families"] > 0:
+        pool_dists = fam_dedup["family_distributions"]
+        pool_w = fam_dedup["family_weights"]
+        k_pool = len(pool_dists)
+        p_bar = [math.fsum(pool_w[i] * pool_dists[i][j] for i in range(k_pool)) for j in range(n_dim)]
+        m2_mean = math.fsum(pool_w[i] * math.fsum(x * x for x in pool_dists[i]) for i in range(k_pool))
+        h_each_pool = [-math.fsum(x * math.log(x) for x in r if x > 0.0) for r in pool_dists]
+        effective_quorum = fam_dedup["k_distinct_families"]
+    else:
+        p_bar = [math.fsum(w[i] * normed[i][j] for i in range(k_agents)) for j in range(n_dim)]
+        m2_mean = math.fsum(w[i] * math.fsum(x * x for x in normed[i]) for i in range(k_agents))
+        h_each_pool = [-math.fsum(x * math.log(x) for x in r if x > 0.0) for r in normed]
+        pool_w = w
+        k_pool = k_agents
+        effective_quorum = effective_k
+
     m2_pool = math.fsum(x * x for x in p_bar)
     d_k = max(0.0, m2_mean - m2_pool)
     agent_divs = [round(math.fsum((normed[i][j] - p_bar[j]) ** 2 for j in range(n_dim)), 8) for i in range(k_agents)]
-    h_each = [-math.fsum(x * math.log(x) for x in r if x > 0.0) for r in normed]
     h_pool = -math.fsum(x * math.log(x) for x in p_bar if x > 0.0)
-    jsd = max(0.0, h_pool - math.fsum(w[i] * h_each[i] for i in range(k_agents)))
+    jsd = max(0.0, h_pool - math.fsum(pool_w[i] * h_each_pool[i] for i in range(k_pool)))
     denom = m2_mean - (1.0 / n_dim)
     coherence_c_k = 1.0 if denom <= 1e-12 else min(1.0, max(0.0, (m2_pool - 1.0 / n_dim) / denom))
     excess_mean = max(0.0, m2_mean - (1.0 / n_dim))
     excess_pool = max(0.0, m2_pool - (1.0 / n_dim))
+    clone_det = bool(fam_dedup["clone_amplification_detected"]) if fam_dedup is not None else False
 
     if n_dim == 1:
         verdict, reason, abstained, echo_det, rogue_det, bluff_det = (
@@ -844,7 +1001,12 @@ def arbitrate_consensus(
         verdict, reason, abstained, echo_det, rogue_det, bluff_det = (
             "ABSTAIN", "uniform_uninformative_consensus", True, False, False, True
         )
-    elif effective_k < min_agents:
+    elif fam_dedup is not None and effective_quorum < min_agents and effective_k >= min_agents:
+        verdict, reason, abstained, echo_det, rogue_det, bluff_det = (
+            "ABSTAIN", "homogeneous_backbone_clone_amplification", True, True, False, False
+        )
+        clone_det = True
+    elif effective_quorum < min_agents:
         verdict, reason, abstained, echo_det, rogue_det, bluff_det = (
             "ABSTAIN", "insufficient_quorum", True, False, False, False
         )
@@ -870,7 +1032,7 @@ def arbitrate_consensus(
         "contract": "zoe-kloster-theorem15/v1",
         "verdict": verdict,
         "reason": reason,
-        "quorum_met": effective_k >= min_agents,
+        "quorum_met": effective_quorum >= min_agents,
         "k_agents": k_agents,
         "effective_agents": effective_k,
         "n_dim": n_dim,
@@ -884,6 +1046,10 @@ def arbitrate_consensus(
         "echo_chamber_detected": echo_det,
         "rogue_node_detected": rogue_det,
         "bluff_detected": bluff_det,
+        "clone_amplification_detected": clone_det,
+        "distinct_backbone_families": fam_dedup["distinct_families"] if fam_dedup else None,
+        "k_distinct_families": fam_dedup["k_distinct_families"] if fam_dedup else None,
+        "family_weight_cap_tau_max": fam_dedup["family_weight_cap"] if fam_dedup else None,
         "abstained": abstained,
         "zero_vector_agents": zero_indices,
         "rogue_agent_indices": rogue_indices,
@@ -891,7 +1057,7 @@ def arbitrate_consensus(
         "consensus_p_bar": [round(x, 8) for x in p_bar],
         "consensus_argmax": int(top_idx),
         "consensus_confidence": round(p_bar[top_idx], 6),
-        "a_tau_pool": sum(1 for x in p_bar if x >= float(tau)),
+        "a_tau_pool": sum(1 for x in p_bar if x > float(tau)),
         "tau": float(tau),
     }
 
@@ -913,9 +1079,11 @@ __all__ = [
     "Threshold",
     "WeightedOption",
     "arbitrate_consensus",
+    "deduplicate_backbone_families",
     "directive_violation",
     "k_phi_integral",
     "kloster_breadth",
+    "normalize_backbone_family",
     "normalized_brier_divergence_bounds",
     "normalize_firewall_text",
     "options_from_probabilities",
@@ -923,6 +1091,7 @@ __all__ = [
     "pigeonhole_top_k_exact",
     "probability",
     "sorted_knot_layer_cake",
+    "theorem4_clone_amplification_delta",
     "top_k_accessible_volume_bounds",
     "topk_tail_safe_phi4_bounds",
 ]
