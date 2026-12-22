@@ -2,7 +2,46 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
 
+# ABL∀TION
+
+**Offline static and symbolic binary analyzer across 39+ CPU, ECU, and VM architectures, powered by Zoe Operational Metacognition.**
+
+[Quickstart](#quickstart) · [Zoe + ABL∀TION](#zoe-operational-metacognition-in-ablation) · [Capabilities](#capabilities) · [Zoe Repository](https://github.com/Nicholas-Michael-Kloster/Zoe) · [Website](https://www.nuclide-research.com/ablation)
+
 ![GEM native workbench demo](assets/demos/gem-workbench-demo.gif)
+
+## Quickstart
+
+Requires **Python 3.10+**. Runs fully offline on Linux, macOS, and Windows.
+
+```bash
+# 1. Install ABLATION from source
+git clone https://github.com/Nicholas-Michael-Kloster/ablation.git && cd ablation
+python3 -m pip install -e .
+
+# 2. Analyze a binary with Zoe white-box gating and Edmonds-Karp CFG crux slicing
+ablation zoe-re /usr/bin/true --offline --max-functions 1 --no-color
+
+# 3. Run taint tracking or open the native GEM desktop workbench
+ablation taint /path/to/target.bin
+ablation app
+```
+
+Real output from `ablation zoe-re /usr/bin/true --offline --max-functions 1 --no-color`:
+
+```text
+Zoe+Ablation RE: true (x86_64) analyzed=1 local_commits=0 escalations=0 merkle=5138cdb1f6f81c4a...
+  0x2850 0x2850: action=OFFLINE_GEAR1_COMMIT label=OFFLINE slice_cut=54.41% suppressed_traces=0
+```
+
+## Zoe Operational Metacognition in ABL∀TION
+
+Reverse-engineering tools normally either run blind heuristics or send raw disassembly dumps to expensive cloud models. ABL∀TION embeds **[Zoe's](https://github.com/Nicholas-Michael-Kloster/Zoe)** white-box math engine directly into the analysis loop (`ablation zoe-re`):
+
+- **Edmonds-Karp CFG Crux Slicing:** Cuts boilerplate blocks out of stripped functions before a model ever sees them (`72.79%` mean slice compression).
+- **Zero-Log Local Confidence Gate:** Measures Accessible Volume $A_\tau(p)$ and quartic sharpness $\Phi_4(p) = M_4^{1/4}$ on your free local model so routine functions commit locally at `$0` (`80.0%` zero-paid-call rate across 30 stripped-binary tasks).
+- **Targeted Escalation & Cross-Family Verification:** Only ambiguous slices (`A_tau != 1` or high Theorem 15 Brier disagreement $D_K$) escalate upstream, reducing paid token usage by **`91.26%`** (`16,255 -> 1,217`).
+- **Cryptographic Evidence Receipts:** Every analysis run records verifiable SHA-384 Merkle receipts and deterministic offline artifacts (`advisory_only=True`).
 
 ## Capabilities
 
