@@ -839,6 +839,48 @@ class FuncMatcher:
             removed_callees=removed_callees,
         )
 
+    def find_homolog_conformal(
+        self,
+        seed: FuncFeatures,
+        target_functions: list[FuncFeatures],
+        calibrator,
+        *,
+        alpha_sem: float = 0.55,
+    ):
+        """Three-stage structural -> Jaccard -> BERT matcher emitting a calibrated conformal set.
+
+        Instead of forcing one top-1 homolog guess, returns all candidates clearing the
+        finite-sample conformal cutoff tau_conformal (SHARP_SINGLETON | AMBIGUOUS_SET | NOVEL_ABSTAIN).
+        """
+        from .conformal_matcher import bert_jaccard_fusion_score
+
+        if not target_functions:
+            return calibrator.predict_set([])
+
+        struct_pass = self._structural_candidates(seed, target_functions)
+        if not struct_pass:
+            struct_pass = target_functions
+
+        self._whitening = None
+        ranked = self._jaccard_rank(seed, struct_pass)
+        candidates = []
+        for jac_score, func in ranked:
+            sem_score = self._semantic_score(seed, func) if self._sem is not None else jac_score
+            fused = bert_jaccard_fusion_score(
+                sem_score,
+                jac_score,
+                jaccard_floor=self._SEM_JACCARD_MIN,
+                alpha_sem=alpha_sem,
+            )
+            candidates.append({
+                "va": func.va,
+                "name": func.name,
+                "jaccard_score": round(float(jac_score), 6),
+                "semantic_score": round(float(sem_score), 6),
+                "fused_score": fused,
+            })
+        return calibrator.predict_set(candidates, score_key="fused_score")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Version tracker — orchestrates across a list of binaries

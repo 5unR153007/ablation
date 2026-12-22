@@ -138,6 +138,73 @@ class SigLibrary:
             score=best_score,
         )
 
+    def match_description_conformal(
+        self,
+        description: str,
+        calibrator: Optional[object] = None,
+        *,
+        alpha_sem: float = 0.65,
+        jaccard_floor: float = 0.10,
+    ):
+        """Return a split-conformal prediction set over signatures using BERT + structural Jaccard.
+
+        Easy matches shrink to a single sharp match (SHARP_SINGLETON, |C|=1);
+        hard matches keep all surviving options (AMBIGUOUS_SET, |C|>=2);
+        novel patterns return an empty set (NOVEL_ABSTAIN, |C|=0).
+        """
+        from .conformal_matcher import (
+            ConformalCalibrationReceipt,
+            ConformalVulnerabilityCalibrator,
+            bert_jaccard_fusion_score,
+            lexical_jaccard,
+        )
+
+        if calibrator is None:
+            cal = ConformalVulnerabilityCalibrator(
+                ConformalCalibrationReceipt(
+                    n_cal=0,
+                    alpha=0.10,
+                    target_coverage=0.90,
+                    q_hat_nonconformity=round(1.0 - self.threshold, 6),
+                    tau_conformal=round(self.threshold, 6),
+                )
+            )
+        else:
+            cal = calibrator
+
+        if not description.strip():
+            return cal.predict_set([])
+
+        sem_scores = None
+        if self._model is not None and self._vectors is not None:
+            q = np.array(next(self._model.embed([description])), dtype=np.float32)
+            sem_scores = self._vectors @ q
+
+        candidates = []
+        for idx, sig in enumerate(self._sigs):
+            sig_text = " ".join([
+                sig.get("name", ""),
+                " ".join(sig.get("aliases", [])),
+                sig.get("category", ""),
+                sig.get("description", ""),
+            ])
+            jac = lexical_jaccard(description, sig_text)
+            sem = float(sem_scores[idx]) if sem_scores is not None else jac
+            fused = bert_jaccard_fusion_score(
+                sem, jac, jaccard_floor=jaccard_floor, alpha_sem=alpha_sem
+            )
+            candidates.append({
+                "name": sig["name"],
+                "aliases": sig.get("aliases", []),
+                "category": sig.get("category", ""),
+                "cwe_risk": sig.get("cwe_risk"),
+                "semantic_score": round(sem, 6),
+                "jaccard_score": round(jac, 6),
+                "fused_score": fused,
+            })
+
+        return cal.predict_set(candidates, score_key="fused_score")
+
     def match_function(
         self,
         name: str,
