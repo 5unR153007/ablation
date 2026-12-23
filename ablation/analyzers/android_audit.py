@@ -284,6 +284,16 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
             nsc_resolved = apk.resolve_resource(mf.network_security_config) if mf.network_security_config else []
             nsc = _audit_network_security_configs(apk, manifest_nsc_ref=mf.network_security_config)
             signing = apk.parse_signing_block()
+            normal_declared_perms = [
+                d["name"]
+                for d in mf.declared_permission_details
+                if d.get("protection_level") == "normal"
+            ]
+            isolated_services = [
+                {"name": comp.name, "process": comp.process, "exported": comp.is_exported_or_implicit()}
+                for comp in mf.components
+                if comp.isolated_process
+            ]
             apks.append({
                 "apk_name": apk._path.name,
                 "package": mf.package,
@@ -301,6 +311,11 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
                 "signing": signing,
                 "permission_count": len(mf.permissions),
                 "dangerous_permissions": mf.dangerous_permissions(),
+                "declared_permission_details": list(mf.declared_permission_details),
+                "normal_declared_permissions": normal_declared_perms,
+                "uses_libraries": list(mf.uses_libraries),
+                "uses_native_libraries": list(mf.uses_native_libraries),
+                "isolated_services": isolated_services,
                 "exported_total": len(exported),
                 "unguarded_exported_count": len(unguarded),
                 "unguarded_exported": [
@@ -309,6 +324,8 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
                         "name": comp.name,
                         "intent_filters": list(comp.intent_filters),
                         "data_uris": list(comp.data_uris),
+                        "system_user_only": comp.system_user_only,
+                        "direct_boot_aware": comp.direct_boot_aware,
                     }
                     for comp in unguarded
                 ],
@@ -517,11 +534,15 @@ def audit_apex_package(path: str | Path, *, audit_payload_elfs: bool = True) -> 
     rep = parse_apex(target.read_bytes(), name=target.name, include_payload_bytes=audit_payload_elfs)
     payload_bytes = rep.pop("_payload_bytes", None)
     payload = rep.get("payload") or {}
-    if audit_payload_elfs and payload_bytes is not None and payload.get("filesystem") == "ext4":
+    if audit_payload_elfs and payload_bytes is not None and payload.get("filesystem") in ("ext4", "erofs"):
         try:
-            from ablation.parsers.wic_ext4 import Ext4Reader
-
-            reader = Ext4Reader(io.BytesIO(payload_bytes), 0, len(payload_bytes))
+            if payload.get("filesystem") == "ext4":
+                from ablation.parsers.wic_ext4 import Ext4Reader
+                reader: Any = Ext4Reader(io.BytesIO(payload_bytes), 0, len(payload_bytes))
+            else:
+                from ablation.core.apk_parser import ErofsReader
+                reader = ErofsReader(payload_bytes)
+                reader.walk(max_entries=5000)
             elf_audits: List[Dict[str, Any]] = []
             jar_files: List[str] = []
             embedded_apks: List[Dict[str, Any]] = []

@@ -200,7 +200,7 @@ Profiles a connected Android device over read-only ADB (`getprop`, `/proc/cpuinf
 ablation android apex PACKAGE [--json FILE]
 ```
 
-Audits an Android `.apex` or compressed `.capex` module container across all 5 zero-mount layers (`apex_manifest.pb` Protobuf, AVB RSA public key, v1-v3.1 APK Signing Block, inner `apex_payload.img` AVB0 vbmeta footer, zero-mount `ext4`/`erofs` payload file listing, embedded `/bin/` and `/lib64/` ELF hardening, `/etc/aconfig_flags.pb`, `/etc/init*.rc`, and nested `/app`/`/priv-app` APKs).
+Audits an Android `.apex` or compressed `.capex` module container across all 5 zero-mount layers (`apex_manifest.pb` Protobuf, AVB RSA public key, v1-v3.1 APK Signing Block, inner `apex_payload.img` AVB0 vbmeta footer, zero-mount `ext4` and pure-stdlib LZ4-compressed `erofs` payload traversal, embedded `/bin/` and `/lib64/` ELF hardening, `/etc/aconfig_flags.pb`, `/etc/init*.rc`, and nested `/app`/`/priv-app` APKs).
 
 ### `android platform`
 

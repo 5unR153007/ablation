@@ -89,6 +89,10 @@ class ComponentInfo:
     write_permission: Optional[str] = None
     enabled: bool = True
     data_uris: List[str] = field(default_factory=list)
+    isolated_process: bool = False
+    system_user_only: bool = False
+    direct_boot_aware: bool = False
+    process: str = ""
 
     def is_exported_or_implicit(self) -> bool:
         if not self.enabled:
@@ -116,6 +120,9 @@ class ManifestInfo:
     target_sdk: int
     permissions: List[str] = field(default_factory=list)
     declared_permissions: List[str] = field(default_factory=list)
+    declared_permission_details: List[Dict[str, str]] = field(default_factory=list)
+    uses_libraries: List[str] = field(default_factory=list)
+    uses_native_libraries: List[str] = field(default_factory=list)
     components: List[ComponentInfo] = field(default_factory=list)
     network_security_config: Optional[str] = None
     debuggable: bool = False
@@ -640,6 +647,39 @@ def _attr(node: Dict, *names: str, default: str = "") -> str:
     return default
 
 
+def _decode_protection_level(raw: str) -> str:
+    if not raw:
+        return "normal"
+    low = raw.strip().lower()
+    if low in ("normal", "dangerous", "signature", "signatureorsystem", "internal"):
+        return low
+    try:
+        val = int(low, 0)
+    except ValueError:
+        return raw
+    base = {0: "normal", 1: "dangerous", 2: "signature", 3: "signatureOrSystem", 4: "internal"}.get(val & 0xF, f"base_{val & 0xF}")
+    flags = []
+    if val & 0x10:
+        flags.append("privileged")
+    if val & 0x20:
+        flags.append("development")
+    if val & 0x40:
+        flags.append("appop")
+    if val & 0x80:
+        flags.append("pre23")
+    if val & 0x100:
+        flags.append("installer")
+    if val & 0x400:
+        flags.append("preinstalled")
+    if val & 0x800:
+        flags.append("setup")
+    if val & 0x1000:
+        flags.append("instant")
+    if val & 0x2000:
+        flags.append("runtime")
+    return "|".join([base] + flags) if flags else base
+
+
 def _build_manifest(tree: Dict) -> ManifestInfo:
     mf = ManifestInfo(
         package      = _attr(tree, "package"),
@@ -662,6 +702,20 @@ def _build_manifest(tree: Dict) -> ManifestInfo:
             name = _attr(node, "name")
             if name:
                 mf.declared_permissions.append(name)
+                mf.declared_permission_details.append({
+                    "name": name,
+                    "protection_level": _decode_protection_level(_attr(node, "protectionLevel")),
+                })
+
+        elif tag == "uses-library":
+            name = _attr(node, "name")
+            if name:
+                mf.uses_libraries.append(name)
+
+        elif tag == "uses-native-library":
+            name = _attr(node, "name")
+            if name:
+                mf.uses_native_libraries.append(name)
 
         elif tag == "uses-sdk":
             min_v = _attr(node, "minSdkVersion")
@@ -703,6 +757,10 @@ def _build_manifest(tree: Dict) -> ManifestInfo:
                 read_permission=read_perm,
                 write_permission=write_perm,
                 enabled=enabled,
+                isolated_process=_attr(node, "isolatedProcess") == "true",
+                system_user_only=_attr(node, "systemUserOnly") == "true",
+                direct_boot_aware=_attr(node, "directBootAware") == "true",
+                process=_attr(node, "process"),
             )
 
             # collect intent filter actions and <data> deep-link / secret-code URIs
@@ -1468,66 +1526,281 @@ def parse_aconfig_flags_pb(data: bytes) -> List[Dict]:
     return flags
 
 
+def _lz4_decompress_erofs_block(src: bytes, dst_len: int) -> bytes:
+    """Pure-stdlib LZ4 raw block decompressor handling EROFS zero-padded front alignment."""
+    i = 0
+    n = len(src)
+    while i < n and src[i] == 0:
+        i += 1
+    out = bytearray()
+    while i < n and len(out) < dst_len:
+        tok = src[i]
+        i += 1
+        lit_len = tok >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if lit_len:
+            out.extend(src[i:i + lit_len])
+            i += lit_len
+        if len(out) >= dst_len or i + 2 > n:
+            break
+        match_off = src[i] | (src[i + 1] << 8)
+        i += 2
+        if match_off == 0 or match_off > len(out):
+            break
+        match_len = (tok & 0x0F) + 4
+        if (tok & 0x0F) == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        start = len(out) - match_off
+        if match_off >= match_len:
+            out.extend(out[start:start + match_len])
+        else:
+            for k in range(match_len):
+                out.append(out[start + k])
+    return bytes(out[:dst_len])
+
+
+class ErofsReader:
+    """Pure-stdlib zero-mount EROFS reader supporting flat, inline, and LZ4 compact-2B/4B files."""
+
+    def __init__(self, img: bytes) -> None:
+        if len(img) < 1152 or struct.unpack_from("<I", img, 1024)[0] != 0xE0F5E1E2:
+            raise ValueError("Not an EROFS image")
+        self.img = img
+        sb = img[1024:1152]
+        self.checksum, self.feature_compat, blkszbits, _, self.root_nid = struct.unpack_from("<IIBBH", sb, 4)
+        self.inodes, _, _, self.blocks, self.meta_blkaddr, _ = struct.unpack_from("<QQIIII", sb, 16)
+        self.volume_name = sb[64:80].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        self.feature_incompat = struct.unpack_from("<I", sb, 80)[0]
+        self.block_size = 1 << blkszbits if 9 <= blkszbits <= 16 else 4096
+        self._path_to_nid: Optional[Dict[str, Tuple[int, int, int]]] = None
+
+    def _inode_info(self, nid: int) -> Tuple[int, int, int, int, int]:
+        off = self.meta_blkaddr * self.block_size + nid * 32
+        if off + 32 > len(self.img):
+            raise ValueError(f"EROFS inode nid={nid} out of range")
+        fmt, xattr = struct.unpack_from("<HH", self.img, off)
+        ver = fmt & 1
+        layout = (fmt >> 1) & 7
+        xsz = (12 + (xattr - 1) * 4) if xattr else 0
+        if ver == 0:
+            size, raw_blk = struct.unpack_from("<II", self.img, off + 8)
+            data_off = off + 32 + xsz
+        else:
+            if off + 64 > len(self.img):
+                raise ValueError(f"EROFS extended inode nid={nid} truncated")
+            size = struct.unpack_from("<Q", self.img, off + 8)[0]
+            raw_blk = struct.unpack_from("<I", self.img, off + 16)[0]
+            data_off = off + 64 + xsz
+        return ver, layout, size, raw_blk, data_off
+
+    def _read_compact_compressed(self, m_off: int, size: int, max_bytes: int) -> bytes:
+        img = self.img
+        blk = self.block_size
+        if m_off + 8 > len(img):
+            return b""
+        h_advise = struct.unpack_from("<H", img, m_off + 4)[0]
+        h_clusterbits = img[m_off + 7] & 0x0F
+        lcluster_sz = blk << h_clusterbits
+        lobits = 12 + h_clusterbits
+        lomask = (1 << lobits) - 1
+        cblk_flag = 1 << (lobits - 1)
+        read_limit = min(size, max_bytes)
+        total_lcn = (size + lcluster_sz - 1) // lcluster_sz
+        base = m_off + 8
+        use_2b = bool(h_advise & 0x1)
+        big_pcluster = bool(h_advise & 0x2)
+
+        rem32 = (32 - (base % 32)) % 32
+        init_4b = (rem32 // 4) if (use_2b and rem32) else (0 if use_2b else total_lcn)
+        if init_4b > total_lcn:
+            init_4b = total_lcn
+        rem = total_lcn - init_4b
+        cnt_2b = ((rem // 16) * 16) if use_2b else 0
+        end_4b = rem - cnt_2b
+
+        lclusters: List[Tuple[int, int, int, int]] = []
+        pos = base
+        done = 0
+        while done < init_4b and pos + 8 <= len(img):
+            lo0, lo1, blkaddr = struct.unpack_from("<HHI", img, pos)
+            pos += 8
+            lclusters.append(((lo0 >> lobits) & 3, lo0 & lomask, blkaddr, 0))
+            done += 1
+            if done < init_4b:
+                lclusters.append(((lo1 >> lobits) & 3, lo1 & lomask, blkaddr, 1))
+                done += 1
+        encbits = lobits + 2
+        encmask = (1 << encbits) - 1
+        for _ in range(cnt_2b // 16):
+            if pos + 32 > len(img):
+                break
+            bits_int = int.from_bytes(img[pos:pos + 28], "little")
+            blkaddr = struct.unpack_from("<I", img, pos + 28)[0]
+            pos += 32
+            for j in range(16):
+                lo = (bits_int >> (j * encbits)) & encmask
+                lclusters.append(((lo >> lobits) & 3, lo & lomask, blkaddr, j))
+        done = 0
+        while done < end_4b and pos + 8 <= len(img):
+            lo0, lo1, blkaddr = struct.unpack_from("<HHI", img, pos)
+            pos += 8
+            lclusters.append(((lo0 >> lobits) & 3, lo0 & lomask, blkaddr, 0))
+            done += 1
+            if done < end_4b:
+                lclusters.append(((lo1 >> lobits) & 3, lo1 & lomask, blkaddr, 1))
+                done += 1
+
+        spans: List[Tuple[int, int, int, int]] = []
+        cur_blk = 0
+        for i, (lt, lv, pblk, idx_in_pack) in enumerate(lclusters):
+            if idx_in_pack == 0:
+                cur_blk = pblk
+            if lt in (0, 1, 3):
+                cblks = 1
+                if big_pcluster and lt in (1, 3) and i + 1 < len(lclusters):
+                    nlt, nlv, _, _ = lclusters[i + 1]
+                    if nlt == 2 and (nlv & cblk_flag):
+                        cblks = nlv & (cblk_flag - 1)
+                spans.append((i * lcluster_sz + lv, lt, cur_blk, cblks))
+                cur_blk += cblks
+
+        out = bytearray(read_limit)
+        for idx, (start_b, lt, pblk, cblks) in enumerate(spans):
+            if start_b >= read_limit:
+                break
+            end_b = min(spans[idx + 1][0] if idx + 1 < len(spans) else size, read_limit)
+            if end_b <= start_b:
+                continue
+            want = end_b - start_b
+            raw_p = img[pblk * blk:(pblk + cblks) * blk]
+            if lt == 0:
+                out[start_b:end_b] = raw_p[:want]
+            else:
+                dec = _lz4_decompress_erofs_block(raw_p, want)
+                out[start_b:start_b + len(dec)] = dec
+        return bytes(out)
+
+    def read_inode(self, nid: int, max_bytes: int = 64 * 1024 * 1024) -> bytes:
+        _, layout, size, raw_blk, data_off = self._inode_info(nid)
+        want = min(size, max_bytes)
+        if layout == 0:  # FLAT_PLAIN
+            start = raw_blk * self.block_size
+            return self.img[start:min(len(self.img), start + want)]
+        if layout == 2:  # FLAT_INLINE
+            tail_sz = size % self.block_size
+            full_sz = size - tail_sz
+            buf = bytearray()
+            if full_sz > 0:
+                start = raw_blk * self.block_size
+                buf.extend(self.img[start:min(len(self.img), start + min(full_sz, want))])
+            if len(buf) < want and tail_sz > 0:
+                rem = want - len(buf)
+                buf.extend(self.img[data_off:min(len(self.img), data_off + min(tail_sz, rem))])
+            return bytes(buf[:want])
+        if layout == 3:  # Z_EROFS_VLE_COMPRESSION_COMPACT
+            m_off = (data_off + 3) & ~3
+            return self._read_compact_compressed(m_off, size, max_bytes)
+        return b""
+
+    def list_dir(self, nid: int) -> List[Dict]:
+        raw = self.read_inode(nid, max_bytes=1024 * 1024)
+        entries: List[Dict] = []
+        pos = 0
+        blk = self.block_size
+        while pos < len(raw):
+            block = raw[pos:pos + blk]
+            if len(block) < 12:
+                break
+            first_nameoff = struct.unpack_from("<H", block, 8)[0]
+            if first_nameoff < 12 or first_nameoff > len(block) or first_nameoff % 12 != 0:
+                break
+            count = first_nameoff // 12
+            for idx in range(count):
+                enid, nameoff, ftype = struct.unpack_from("<QHB", block, idx * 12)
+                next_off = (
+                    struct.unpack_from("<H", block, (idx + 1) * 12 + 8)[0]
+                    if idx + 1 < count
+                    else len(block)
+                )
+                if nameoff < next_off <= len(block):
+                    name = block[nameoff:next_off].rstrip(b"\x00").decode("utf-8", errors="replace")
+                    if name and name not in (".", ".."):
+                        entries.append({"name": name, "nid": enid, "file_type": ftype})
+            pos += blk
+        return entries
+
+    def walk(self, max_entries: int = 5000) -> List[Dict]:
+        results: List[Dict] = []
+        mapping: Dict[str, Tuple[int, int, int]] = {}
+        seen_dirs: set = set()
+
+        def _rec(nid: int, prefix: str) -> None:
+            if nid in seen_dirs or len(results) >= max_entries:
+                return
+            seen_dirs.add(nid)
+            for ent in self.list_dir(nid):
+                if len(results) >= max_entries:
+                    break
+                p = f"{prefix}/{ent['name']}"
+                enid = ent["nid"]
+                ft = ent["file_type"]
+                try:
+                    _, _, sz, _, _ = self._inode_info(enid)
+                except ValueError:
+                    sz = 0
+                is_dir = ft == 2
+                is_reg = ft == 1
+                mapping[p] = (enid, ft, sz)
+                results.append({
+                    "path": p,
+                    "nid": enid,
+                    "size": sz,
+                    "is_dir": is_dir,
+                    "is_reg": is_reg,
+                    "file_type": ft,
+                })
+                if is_dir:
+                    _rec(enid, p)
+
+        _rec(self.root_nid, "")
+        self._path_to_nid = mapping
+        return results
+
+    def read_file(self, path: str, max_bytes: int = 64 * 1024 * 1024) -> Optional[bytes]:
+        if self._path_to_nid is None:
+            self.walk()
+        assert self._path_to_nid is not None
+        rec = self._path_to_nid.get(path)
+        if rec is None:
+            return None
+        return self.read_inode(rec[0], max_bytes=max_bytes)
+
+
 def parse_erofs_superblock(img: bytes) -> Dict:
-    """Parse an EROFS (0xE0F5E1E2) superblock and list flat/uncompressed root directory entries."""
-    if len(img) < 1152 or struct.unpack_from("<I", img, 1024)[0] != 0xE0F5E1E2:
-        raise ValueError("Not an EROFS image")
-    sb = img[1024:1152]
-    checksum, feat_compat, blkszbits, ext_slots, root_nid = struct.unpack_from("<IIBBH", sb, 4)
-    inos, build_time, build_time_nsec, blocks, meta_blkaddr, xattr_blkaddr = struct.unpack_from("<QQIIII", sb, 16)
-    volume_name = sb[64:80].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    feat_incompat = struct.unpack_from("<I", sb, 80)[0]
-    block_size = 1 << blkszbits if 9 <= blkszbits <= 16 else 4096
-
-    # Walk uncompressed/flat root directory block when inode layout is plain (0 or 2)
-    root_entries: List[Dict] = []
-    try:
-        inode_off = meta_blkaddr * block_size + root_nid * 32
-        if inode_off + 32 <= len(img):
-            i_format = struct.unpack_from("<H", img, inode_off)[0]
-            version = i_format & 1
-            datalayout = (i_format >> 1) & 7
-            if version == 0:  # compact 32-byte inode
-                i_size, raw_blkaddr = struct.unpack_from("<II", img, inode_off + 8)
-                inline_off = inode_off + 32
-            else:  # extended 64-byte inode
-                i_size = struct.unpack_from("<Q", img, inode_off + 8)[0]
-                raw_blkaddr = struct.unpack_from("<I", img, inode_off + 16)[0] if inode_off + 64 <= len(img) else 0
-                inline_off = inode_off + 64
-            dir_buf = b""
-            if datalayout == 0 and raw_blkaddr * block_size < len(img):
-                dir_buf = img[raw_blkaddr * block_size:min(len(img), raw_blkaddr * block_size + min(i_size, block_size))]
-            elif datalayout == 2 and inline_off < len(img):
-                dir_buf = img[inline_off:min(len(img), inline_off + min(i_size, block_size))]
-            if len(dir_buf) >= 12:
-                first_nameoff = struct.unpack_from("<H", dir_buf, 8)[0]
-                if 12 <= first_nameoff <= len(dir_buf) and first_nameoff % 12 == 0:
-                    count = first_nameoff // 12
-                    for idx in range(count):
-                        nid, nameoff, ftype = struct.unpack_from("<QHB", dir_buf, idx * 12)
-                        next_off = (
-                            struct.unpack_from("<H", dir_buf, (idx + 1) * 12 + 8)[0]
-                            if idx + 1 < count
-                            else len(dir_buf)
-                        )
-                        if nameoff < next_off <= len(dir_buf):
-                            name = dir_buf[nameoff:next_off].rstrip(b"\x00").decode("utf-8", errors="replace")
-                            if name and name not in (".", ".."):
-                                root_entries.append({"name": name, "nid": nid, "file_type": ftype})
-    except Exception:
-        pass
-
+    """Parse an EROFS (0xE0F5E1E2) superblock and list root directory entries."""
+    reader = ErofsReader(img)
     return {
         "filesystem": "erofs",
-        "block_size": block_size,
-        "root_nid": root_nid,
-        "inodes": inos,
-        "blocks": blocks,
-        "meta_blkaddr": meta_blkaddr,
-        "volume_name": volume_name,
-        "feature_compat": feat_compat,
-        "feature_incompat": feat_incompat,
-        "root_entries": root_entries,
+        "block_size": reader.block_size,
+        "root_nid": reader.root_nid,
+        "inodes": reader.inodes,
+        "blocks": reader.blocks,
+        "meta_blkaddr": reader.meta_blkaddr,
+        "volume_name": reader.volume_name,
+        "feature_compat": reader.feature_compat,
+        "feature_incompat": reader.feature_incompat,
+        "root_entries": reader.list_dir(reader.root_nid),
     }
 
 
@@ -1577,9 +1850,21 @@ def _inspect_apex_payload_img(img: bytes) -> Dict:
             pass
     elif fs_type == "erofs":
         try:
-            erofs_info = parse_erofs_superblock(img)
-            for re_ent in erofs_info.get("root_entries", []):
-                files.append({"path": f"/{re_ent['name']}", "size": 0})
+            reader = ErofsReader(img)
+            erofs_info = {
+                "filesystem": "erofs",
+                "block_size": reader.block_size,
+                "root_nid": reader.root_nid,
+                "inodes": reader.inodes,
+                "blocks": reader.blocks,
+                "meta_blkaddr": reader.meta_blkaddr,
+                "volume_name": reader.volume_name,
+                "feature_compat": reader.feature_compat,
+                "feature_incompat": reader.feature_incompat,
+            }
+            for node in reader.walk(max_entries=5000):
+                if node["is_reg"]:
+                    files.append({"path": node["path"], "size": node["size"]})
         except Exception:
             pass
 

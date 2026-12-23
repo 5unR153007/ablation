@@ -1356,6 +1356,15 @@ def test_wave9_aconfig_kconfig_and_erofs(tmp_path):
     assert erofs["block_size"] == 4096
     assert erofs["root_entries"][0]["name"] == "lib64"
 
+    # 4. Verify Wave 10 pure-stdlib LZ4 EROFS block decompression & protectionLevel decoding
+    from ablation.core.apk_parser import _lz4_decompress_erofs_block, _decode_protection_level
+
+    # LZ4 literal-only block with 3 leading EROFS zero-padding bytes: token=0x50 (5 literals) + b"HELLO"
+    assert _lz4_decompress_erofs_block(b"\x00\x00\x00\x50HELLO", 5) == b"HELLO"
+    assert _decode_protection_level("") == "normal"
+    assert _decode_protection_level("0x2") == "signature"
+    assert _decode_protection_level("0x12") == "signature|privileged"
+
 
 def test_android_trace_cli_uses_mapper(monkeypatch, capsys):
     import ablation.cli as cli
