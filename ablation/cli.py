@@ -1851,6 +1851,26 @@ def cmd_android(args):
         )
         _emit_json(report, args.json)
         return
+    if args.android_command == 'apex':
+        from ablation.analyzers.android_audit import audit_apex_package
+
+        report = audit_apex_package(str(_require_binary(args.package)))
+        _emit_json(report, args.json)
+        return
+    if args.android_command == 'platform':
+        from ablation.analyzers.android_audit import audit_init_rc, audit_selinux_policy, audit_vintf_manifests
+
+        report = {}
+        if getattr(args, 'vintf', None):
+            report['vintf'] = audit_vintf_manifests(args.vintf)
+        if getattr(args, 'init', None):
+            report['init_rc'] = audit_init_rc(args.init)
+        if getattr(args, 'selinux', None):
+            report['selinux'] = audit_selinux_policy(args.selinux)
+        if not report:
+            raise SystemExit("error: supply --vintf PATH, --init PATH, and/or --selinux PATH")
+        _emit_json(report, args.json)
+        return
 
     with AndroidPackage.from_path(str(_require_binary(args.package))) as package:
         if args.android_command == 'inventory':
@@ -3097,6 +3117,16 @@ def main():
     p_android_device.add_argument('--out', help='directory for pulled APKs (default: ./.ablation_adb_pull)')
     p_android_device.add_argument('--json', help='write JSON to FILE')
     p_android_device.set_defaults(func=cmd_android)
+    p_android_apex = android_sub.add_parser('apex', help='audit an Android .apex or compressed .capex container')
+    p_android_apex.add_argument('package', help='path to .apex or .capex file')
+    p_android_apex.add_argument('--json', help='write JSON to FILE')
+    p_android_apex.set_defaults(func=cmd_android)
+    p_android_platform = android_sub.add_parser('platform', help='audit Android VINTF HAL manifests, init.rc services, and SELinux policy/contexts')
+    p_android_platform.add_argument('--vintf', help='VINTF manifest XML file or directory')
+    p_android_platform.add_argument('--init', help='init.rc file or directory')
+    p_android_platform.add_argument('--selinux', help='SELinux precompiled_sepolicy or *_contexts file/directory')
+    p_android_platform.add_argument('--json', help='write JSON to FILE')
+    p_android_platform.set_defaults(func=cmd_android)
 
     p_elf_disasm = sub.add_parser('elf-disasm', help='disassemble an ELF virtual address')
     p_elf_disasm.add_argument('binary')

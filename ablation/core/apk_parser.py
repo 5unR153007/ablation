@@ -1275,6 +1275,219 @@ def parse_oat(data: bytes) -> Dict:
     }
 
 
+# ── Android APEX / CAPEX container parser ────────────────────────────────────
+
+_AVB_ALGO_NAMES = {
+    0: "NONE",
+    1: "SHA256_RSA2048",
+    2: "SHA256_RSA4096",
+    3: "SHA256_RSA8192",
+    4: "SHA512_RSA2048",
+    5: "SHA512_RSA4096",
+    6: "SHA512_RSA8192",
+}
+
+
+def _pb_read_varint(data: bytes, pos: int) -> Tuple[int, int]:
+    result = 0
+    shift = 0
+    n = len(data)
+    while pos < n and shift < 70:
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated protobuf varint")
+
+
+def parse_apex_manifest_pb(data: bytes) -> Dict:
+    """Decode an Android apex_manifest.pb protobuf without external protobuf dependencies."""
+    pos = 0
+    n = len(data)
+    out: Dict = {
+        "name": "",
+        "version": 0,
+        "version_name": "",
+        "pre_install_hook": "",
+        "post_install_hook": "",
+        "no_code": False,
+        "provide_native_libs": [],
+        "require_native_libs": [],
+        "jni_libs": [],
+        "provide_shared_apex_libs": False,
+        "require_shared_apex_libs": [],
+        "supports_rebootless_update": False,
+    }
+    while pos < n:
+        try:
+            tag, pos = _pb_read_varint(data, pos)
+        except ValueError:
+            break
+        field_num = tag >> 3
+        wire_type = tag & 0x7
+        if wire_type == 0:
+            val, pos = _pb_read_varint(data, pos)
+            if field_num == 2:
+                out["version"] = val
+            elif field_num == 6:
+                out["no_code"] = bool(val)
+            elif field_num == 10:
+                out["provide_shared_apex_libs"] = bool(val)
+            elif field_num == 13:
+                out["supports_rebootless_update"] = bool(val)
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _pb_read_varint(data, pos)
+            if pos + length > n:
+                break
+            raw = data[pos:pos + length]
+            pos += length
+            text = raw.decode("utf-8", errors="replace")
+            if field_num == 1:
+                out["name"] = text
+            elif field_num == 3:
+                out["pre_install_hook"] = text
+            elif field_num == 4:
+                out["post_install_hook"] = text
+            elif field_num == 5:
+                out["version_name"] = text
+            elif field_num == 7:
+                out["provide_native_libs"].append(text)
+            elif field_num == 8:
+                out["require_native_libs"].append(text)
+            elif field_num == 9:
+                out["jni_libs"].append(text)
+            elif field_num == 11:
+                out["require_shared_apex_libs"].append(text)
+        elif wire_type == 5:
+            pos += 4
+        else:
+            break
+    return out
+
+
+def _inspect_apex_payload_img(img: bytes) -> Dict:
+    fs_type = "unknown"
+    if len(img) > 1084 and struct.unpack_from("<H", img, 1024 + 0x38)[0] == 0xEF53:
+        fs_type = "ext4"
+    elif len(img) > 1028 and struct.unpack_from("<I", img, 1024)[0] == 0xE0F5E1E2:
+        fs_type = "erofs"
+    elif img[:4] == b"hsqs":
+        fs_type = "squashfs"
+
+    avb: Dict = {"has_footer": False}
+    if len(img) >= 64 and img[-64:-60] == b"AVBf":
+        maj, minv, orig_size, vbmeta_off, vbmeta_size = struct.unpack_from(">IIQQQ", img, len(img) - 60)
+        avb = {
+            "has_footer": True,
+            "footer_version": f"{maj}.{minv}",
+            "original_image_size": orig_size,
+            "vbmeta_offset": vbmeta_off,
+            "vbmeta_size": vbmeta_size,
+        }
+        if vbmeta_off + 176 <= len(img) and img[vbmeta_off:vbmeta_off + 4] == b"AVB0":
+            algo_id = struct.unpack_from(">I", img, vbmeta_off + 28)[0]
+            rollback_idx = struct.unpack_from(">Q", img, vbmeta_off + 112)[0]
+            flags = struct.unpack_from(">I", img, vbmeta_off + 120)[0]
+            release_str = img[vbmeta_off + 128:vbmeta_off + 176].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            avb["vbmeta_magic"] = "AVB0"
+            avb["algorithm"] = _AVB_ALGO_NAMES.get(algo_id, f"algo_{algo_id}")
+            avb["rollback_index"] = rollback_idx
+            avb["vbmeta_flags"] = flags
+            if release_str:
+                avb["avb_release"] = release_str
+
+    files: List[Dict] = []
+    if fs_type == "ext4":
+        try:
+            import io
+            from ablation.parsers.wic_ext4 import Ext4Reader
+
+            reader = Ext4Reader(io.BytesIO(img), 0, len(img))
+            for node in reader.walk(max_entries=5000):
+                if node.is_reg:
+                    files.append({"path": node.path, "size": node.size})
+        except Exception:
+            pass
+
+    return {
+        "size_bytes": len(img),
+        "filesystem": fs_type,
+        "avb": avb,
+        "disk_images_mounted": 0,
+        "file_count": len(files),
+        "files": files,
+    }
+
+
+def parse_apex(
+    data: bytes,
+    name: str = "module.apex",
+    max_payload_bytes: int = 256 * 1024 * 1024,
+    *,
+    include_payload_bytes: bool = False,
+) -> Dict:
+    """Parse an Android .apex or compressed .capex container (manifest.pb, AVB pubkey, signing, payload)."""
+    import hashlib
+    import io
+
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+        names = zf.namelist()
+        is_compressed = "original_apex" in names
+        manifest: Dict = {}
+        if "apex_manifest.pb" in names:
+            manifest = parse_apex_manifest_pb(zf.read("apex_manifest.pb"))
+        elif "apex_manifest.json" in names:
+            import json as _json
+            manifest = _json.loads(zf.read("apex_manifest.json").decode("utf-8", errors="replace"))
+
+        pubkey: Dict = {}
+        if "apex_pubkey" in names:
+            pk = zf.read("apex_pubkey")
+            key_bits = struct.unpack_from(">I", pk, 0)[0] if len(pk) >= 4 else 0
+            pubkey = {
+                "size_bytes": len(pk),
+                "rsa_bits": key_bits,
+                "sha256": hashlib.sha256(pk).hexdigest(),
+            }
+
+        signing = parse_apk_signing_block(data, names)
+        payload_info: Dict = {}
+        payload_bytes: Optional[bytes] = None
+        inner_entries: List[str] = []
+
+        if "apex_payload.img" in names:
+            if zf.getinfo("apex_payload.img").file_size <= max_payload_bytes:
+                payload_bytes = zf.read("apex_payload.img")
+                payload_info = _inspect_apex_payload_img(payload_bytes)
+        elif is_compressed and zf.getinfo("original_apex").file_size <= max_payload_bytes:
+            orig_bytes = zf.read("original_apex")
+            with zipfile.ZipFile(io.BytesIO(orig_bytes), "r") as inner:
+                inner_entries = inner.namelist()
+                if "apex_payload.img" in inner_entries and inner.getinfo("apex_payload.img").file_size <= max_payload_bytes:
+                    payload_bytes = inner.read("apex_payload.img")
+                    payload_info = _inspect_apex_payload_img(payload_bytes)
+
+        result: Dict = {
+            "name": name,
+            "format": "capex" if is_compressed else "apex",
+            "compressed_original_apex": is_compressed,
+            "size_bytes": len(data),
+            "entries": names,
+            "inner_entries": inner_entries,
+            "manifest": manifest,
+            "pubkey": pubkey,
+            "signing": signing,
+            "payload": payload_info,
+        }
+        if include_payload_bytes and payload_bytes is not None:
+            result["_payload_bytes"] = payload_bytes
+        return result
+
+
 # ── APKParser public API ──────────────────────────────────────────────────────
 
 class APKParser:

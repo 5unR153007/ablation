@@ -15,6 +15,7 @@ from ablation.core.apk_parser import APKParser
 
 _AARCH64_PAC_WORDS = frozenset({0xD503233F, 0xD50323BF})
 _AARCH64_BTI_WORDS = frozenset({0xD503245F, 0xD503249F, 0xD50324DF})
+_AARCH64_SCS_WORDS = frozenset({0xF800865E, 0xF85F8E5E})
 _UNSAFE_C_IMPORTS = frozenset({
     "strcpy",
     "strcat",
@@ -56,6 +57,7 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
 
     all_symbols = elf.symbols()
     canary = "__stack_chk_fail" in plt.values() or any(sym.name == "__stack_chk_fail" for sym in all_symbols)
+    cfi = "__cfi_check" in exports or any(sym.name == "__cfi_check" for sym in all_symbols)
     debugdata_symbols = sum(1 for sym in all_symbols if sym.from_debugdata)
 
     android_api: Optional[int] = None
@@ -63,6 +65,8 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
     pad_16kb = False
     pac_insns = 0
     bti_insns = 0
+    scs_insns = 0
+    memtag_flags = 0
     relocation_formats: set = set()
 
     for sec in elf.elf.iter_sections():
@@ -77,6 +81,11 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
             relocation_formats.add("relr")
         if sec.name == ".note.android.pad_segment":
             pad_16kb = True
+        elif sec.name == ".note.android.memtag" and hasattr(sec, "iter_notes"):
+            for note in sec.iter_notes():
+                desc = note["n_desc"]
+                if isinstance(desc, bytes) and len(desc) >= 4:
+                    memtag_flags = struct.unpack_from("<I", desc, 0)[0]
         elif sec.name == ".note.android.ident" and hasattr(sec, "iter_notes"):
             for note in sec.iter_notes():
                 desc = note["n_desc"]
@@ -92,7 +101,17 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
                     pac_insns += 1
                 elif word in _AARCH64_BTI_WORDS:
                     bti_insns += 1
+                elif word in _AARCH64_SCS_WORDS:
+                    scs_insns += 1
 
+    memtag_level = {0: "none", 1: "async", 2: "sync"}.get(memtag_flags & 0x3, f"level_{memtag_flags & 0x3}")
+    memtag = {
+        "enabled": bool(memtag_flags),
+        "mode": memtag_level,
+        "heap": bool(memtag_flags & 0x4),
+        "stack": bool(memtag_flags & 0x8),
+        "raw_flags": memtag_flags,
+    }
     page_16kb_ready = bool((min_load_align >= 0x4000) or pad_16kb)
     base_plt = {sym.split("@", 1)[0] for sym in plt.values()}
     sink_imports = sorted(sym for sym in base_plt if sym in _NATIVE_SINKS)
@@ -111,8 +130,11 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
         "nx": nx,
         "relro": relro,
         "stack_canary": canary,
+        "cfi": cfi,
+        "scs_insns": scs_insns,
         "pac_insns": pac_insns,
         "bti_insns": bti_insns,
+        "memtag": memtag,
         "android_api": android_api,
         "ndk_version": ndk_version,
         "min_load_align": min_load_align,
@@ -481,4 +503,281 @@ def audit_adb_device(
         "properties": props,
         "hw_mitigations": hw_mitigations,
         "packages_audited": pulled_audits,
+    }
+
+
+def audit_apex_package(path: str | Path, *, audit_payload_elfs: bool = True) -> Dict[str, Any]:
+    """Audit an Android .apex or .capex module including zero-mount ext4 payload ELF hardening."""
+    import io
+    from ablation.core.apk_parser import parse_apex
+
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"APEX package not found: {target}")
+    rep = parse_apex(target.read_bytes(), name=target.name, include_payload_bytes=audit_payload_elfs)
+    payload_bytes = rep.pop("_payload_bytes", None)
+    payload = rep.get("payload") or {}
+    if audit_payload_elfs and payload_bytes is not None and payload.get("filesystem") == "ext4":
+        try:
+            from ablation.parsers.wic_ext4 import Ext4Reader
+
+            reader = Ext4Reader(io.BytesIO(payload_bytes), 0, len(payload_bytes))
+            elf_audits: List[Dict[str, Any]] = []
+            jar_files: List[str] = []
+            has_lib64 = any(f["path"].startswith("/lib64/") for f in payload.get("files", []))
+            for entry in payload.get("files", []):
+                fpath = entry["path"]
+                if fpath.endswith(".jar"):
+                    jar_files.append(fpath)
+                    continue
+                is_target_elf = (
+                    fpath.startswith("/bin/")
+                    or (fpath.startswith("/lib64/") and fpath.endswith(".so"))
+                    or (not has_lib64 and fpath.startswith("/lib/") and fpath.endswith(".so"))
+                )
+                if not is_target_elf or entry["size"] < 64 or entry["size"] > 64 * 1024 * 1024:
+                    continue
+                raw = reader.read_file(fpath, max_bytes=64 * 1024 * 1024)
+                if raw and raw.startswith(b"\x7fELF"):
+                    try:
+                        h = audit_elf_hardening(raw, name=Path(fpath).name)
+                        h["payload_path"] = fpath
+                        elf_audits.append(h)
+                    except Exception:
+                        continue
+            payload["jar_files"] = jar_files
+            payload["elf_hardening_count"] = len(elf_audits)
+            payload["elf_hardening"] = elf_audits
+        except Exception:
+            pass
+    return rep
+
+
+def audit_vintf_manifests(path: str | Path) -> Dict[str, Any]:
+    """Audit Android VINTF HAL manifest XML file(s) for AIDL vs legacy HIDL/passthrough HALs."""
+    import xml.etree.ElementTree as ET
+
+    target = Path(path)
+    xml_files = [target] if target.is_file() else sorted(target.rglob("*.xml"))
+    hals: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+
+    for xf in xml_files:
+        try:
+            root = ET.fromstring(xf.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            errors.append({"file": str(xf), "error": str(exc)})
+            continue
+        if root.tag != "manifest":
+            continue
+        manifest_type = root.attrib.get("type", "")
+        for hal in root.findall("hal"):
+            fmt = hal.attrib.get("format", "hidl").lower()
+            name_el = hal.find("name")
+            name = name_el.text.strip() if name_el is not None and name_el.text else ""
+            tr_el = hal.find("transport")
+            transport = tr_el.text.strip() if tr_el is not None and tr_el.text else ("binder" if fmt == "aidl" else "")
+            versions = [v.text.strip() for v in hal.findall("version") if v.text and v.text.strip()]
+            fqnames = [f.text.strip() for f in hal.findall("fqname") if f.text and f.text.strip()]
+            interfaces = [
+                (i.find("name").text.strip() if i.find("name") is not None and i.find("name").text else "")
+                for i in hal.findall("interface")
+            ]
+            hals.append({
+                "source": xf.name,
+                "manifest_type": manifest_type,
+                "format": fmt,
+                "name": name,
+                "transport": transport,
+                "versions": versions,
+                "fqnames": fqnames,
+                "interfaces": [x for x in interfaces if x],
+            })
+
+    aidl_count = sum(1 for h in hals if h["format"] == "aidl")
+    hidl_count = sum(1 for h in hals if h["format"] == "hidl")
+    passthrough_hals = [h for h in hals if h["transport"].lower() == "passthrough"]
+    legacy_hidl_hals = [h for h in hals if h["format"] == "hidl"]
+
+    return {
+        "path": str(target),
+        "files_scanned": len(xml_files),
+        "total_hals": len(hals),
+        "aidl_count": aidl_count,
+        "hidl_count": hidl_count,
+        "passthrough_count": len(passthrough_hals),
+        "passthrough_hals": passthrough_hals,
+        "legacy_hidl_hals": legacy_hidl_hals,
+        "hals": hals,
+        "errors": errors,
+    }
+
+
+def audit_init_rc(path: str | Path) -> Dict[str, Any]:
+    """Audit Android init.rc service definitions for privilege, SELinux label, and socket posture."""
+    target = Path(path)
+    rc_files = [target] if target.is_file() else sorted(target.rglob("*.rc"))
+    services: List[Dict[str, Any]] = []
+
+    for rcf in rc_files:
+        try:
+            lines = rcf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            continue
+        current: Optional[Dict[str, Any]] = None
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens = line.split()
+            if not tokens:
+                continue
+            head = tokens[0]
+            if head == "service" and len(tokens) >= 3:
+                if current is not None:
+                    services.append(current)
+                current = {
+                    "source": rcf.name,
+                    "name": tokens[1],
+                    "binary": tokens[2],
+                    "user": "root",
+                    "groups": [],
+                    "seclabel": "",
+                    "capabilities": [],
+                    "sockets": [],
+                    "classes": [],
+                    "disabled": False,
+                    "oneshot": False,
+                }
+            elif head in ("on", "import"):
+                if current is not None:
+                    services.append(current)
+                    current = None
+            elif current is not None:
+                if head == "user" and len(tokens) >= 2:
+                    current["user"] = tokens[1]
+                elif head == "group" and len(tokens) >= 2:
+                    current["groups"].extend(tokens[1:])
+                elif head == "seclabel" and len(tokens) >= 2:
+                    current["seclabel"] = tokens[1]
+                elif head == "capabilities" and len(tokens) >= 2:
+                    current["capabilities"].extend(tokens[1:])
+                elif head == "class" and len(tokens) >= 2:
+                    current["classes"].extend(tokens[1:])
+                elif head == "disabled":
+                    current["disabled"] = True
+                elif head == "oneshot":
+                    current["oneshot"] = True
+                elif head == "socket" and len(tokens) >= 4:
+                    current["sockets"].append({
+                        "name": tokens[1],
+                        "type": tokens[2],
+                        "perm": tokens[3],
+                        "user": tokens[4] if len(tokens) > 4 else "",
+                        "group": tokens[5] if len(tokens) > 5 else "",
+                        "seclabel": tokens[6] if len(tokens) > 6 else "",
+                    })
+        if current is not None:
+            services.append(current)
+
+    root_services = [s for s in services if s["user"] == "root"]
+    root_without_seclabel = [s for s in root_services if not s["seclabel"]]
+    world_writable_sockets: List[Dict[str, Any]] = []
+    for svc in services:
+        for sock in svc["sockets"]:
+            perm = sock["perm"]
+            if perm and perm[-1] in ("2", "3", "6", "7"):
+                world_writable_sockets.append({
+                    "service": svc["name"],
+                    "source": svc["source"],
+                    "socket": sock["name"],
+                    "perm": perm,
+                    "seclabel": sock["seclabel"] or svc["seclabel"],
+                })
+    privileged_caps = [s for s in services if s["capabilities"]]
+
+    return {
+        "path": str(target),
+        "files_scanned": len(rc_files),
+        "total_services": len(services),
+        "root_service_count": len(root_services),
+        "root_without_seclabel_count": len(root_without_seclabel),
+        "world_writable_socket_count": len(world_writable_sockets),
+        "capabilities_service_count": len(privileged_caps),
+        "root_without_seclabel": root_without_seclabel,
+        "world_writable_sockets": world_writable_sockets,
+        "services": services,
+    }
+
+
+def audit_selinux_policy(path: str | Path) -> Dict[str, Any]:
+    """Audit Android SELinux binary policy, *_service_contexts, and *_seapp_contexts files."""
+    target = Path(path)
+    files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+    binary_policies: List[Dict[str, Any]] = []
+    service_contexts: List[Dict[str, str]] = []
+    seapp_rules: List[Dict[str, str]] = []
+
+    for f in files:
+        try:
+            head = f.read_bytes()[:16]
+        except Exception:
+            continue
+        if len(head) >= 8 and struct.unpack_from("<I", head, 0)[0] == 0xF97CFF8C:
+            data = f.read_bytes()
+            str_len = struct.unpack_from("<I", data, 4)[0]
+            if 8 + str_len + 16 <= len(data):
+                pol_str = data[8:8 + str_len].decode("ascii", errors="replace")
+                pol_ver, cfg, sym_num, ocon_num = struct.unpack_from("<IIII", data, 8 + str_len)
+                unk_bits = (cfg >> 1) & 0x3
+                handle_unknown = {0: "deny", 1: "reject", 2: "allow"}.get(unk_bits, f"mode_{unk_bits}")
+                binary_policies.append({
+                    "file": f.name,
+                    "size_bytes": len(data),
+                    "magic_str": pol_str,
+                    "policy_version": pol_ver,
+                    "mls_enabled": bool(cfg & 1),
+                    "handle_unknown": handle_unknown,
+                    "symtab_count": sym_num,
+                    "ocon_count": ocon_num,
+                })
+        elif "service_contexts" in f.name:
+            for raw_line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    service_contexts.append({"service": parts[0], "context": parts[1], "source": f.name})
+        elif "seapp_contexts" in f.name:
+            for raw_line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                kv: Dict[str, str] = {"source": f.name}
+                for tok in line.split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        kv[k] = v
+                if len(kv) > 1:
+                    seapp_rules.append(kv)
+
+    unique_service_types = sorted({
+        entry["context"].split(":")[2]
+        for entry in service_contexts
+        if entry["context"].count(":") >= 2
+    })
+    wildcard_services = [e for e in service_contexts if e["service"] == "*" or "default_android_service" in e["context"]]
+    app_domains = sorted({r["domain"] for r in seapp_rules if "domain" in r})
+    priv_untrusted = [r for r in seapp_rules if r.get("isPrivApp") == "true" and "untrusted" in r.get("domain", "")]
+
+    return {
+        "path": str(target),
+        "binary_policies": binary_policies,
+        "service_context_count": len(service_contexts),
+        "unique_service_type_count": len(unique_service_types),
+        "wildcard_service_entries": wildcard_services,
+        "seapp_rule_count": len(seapp_rules),
+        "seapp_domains": app_domains,
+        "priv_untrusted_rules": priv_untrusted,
     }

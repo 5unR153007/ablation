@@ -1105,6 +1105,179 @@ def test_wave6_arsc_signing_block_vdex_oat_and_jni_cluster(tmp_path):
     assert not mapper.graph.ambiguous_registrations
 
 
+def test_wave7_cfi_scs_memtag_apex_vintf_and_init_rc(tmp_path):
+    import io
+    import struct
+    import zipfile
+    from ablation.core.apk_parser import parse_apex, parse_apex_manifest_pb
+    from ablation.analyzers.android_audit import (
+        audit_apex_package,
+        audit_elf_hardening,
+        audit_init_rc,
+        audit_vintf_manifests,
+    )
+
+    # 1. Synthetic AArch64 ELF with Shadow Call Stack (SCS), .note.android.memtag (async+heap=0x5), and __cfi_check
+    text_va = 0x1000
+    # str x30, [x18], #8 (0xF800865E) + ldr x30, [x18, #-8]! (0xF85F8E5E) + ret (0xD65F03C0)
+    text_code = struct.pack("<III", 0xF800865E, 0xF85F8E5E, 0xD65F03C0)
+    # .note.android.memtag: namesz=8 ("Android\0"), descsz=4, type=4, desc=0x05 (async | heap)
+    memtag_note = struct.pack("<III", 8, 4, 4) + b"Android\x00" + struct.pack("<I", 0x05)
+    sym_strtab = b"\x00__cfi_check\x00"
+    # Elf64_Sym: 24 bytes each (null sym + __cfi_check STB_GLOBAL STT_FUNC in section 1)
+    symtab = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) + struct.pack("<IBBHQQ", 1, (1 << 4) | 2, 0, 1, text_va, 12)
+    sec_names = ["", ".text", ".note.android.memtag", ".dynsym", ".dynstr", ".shstrtab"]
+    shstr = bytearray()
+    sec_offs = []
+    for name in sec_names:
+        sec_offs.append(len(shstr))
+        shstr += name.encode("ascii") + b"\x00"
+    note_off = 0x1100
+    sym_off = 0x1140
+    str_off = 0x1180
+    shstr_off = 0x11C0
+    shoff = 0x1240
+    total = shoff + len(sec_names) * 64
+    buf = bytearray(total)
+    buf[text_va:text_va + len(text_code)] = text_code
+    buf[note_off:note_off + len(memtag_note)] = memtag_note
+    buf[sym_off:sym_off + len(symtab)] = symtab
+    buf[str_off:str_off + len(sym_strtab)] = sym_strtab
+    buf[shstr_off:shstr_off + len(shstr)] = shstr
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<16sHHIQQQIHHHHHH", buf, 0, e_ident, 3, 183, 1, text_va, 64, shoff, 0, 64, 56, 1, 64, len(sec_names), 5)
+    struct.pack_into("<IIQQQQQQ", buf, 64, 1, 5, 0, 0, 0, total, total, 0x4000)
+    shdrs = [
+        (sec_offs[0], 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (sec_offs[1], 1, 6, text_va, text_va, len(text_code), 0, 0, 4, 0),
+        (sec_offs[2], 7, 2, note_off, note_off, len(memtag_note), 0, 0, 4, 0),
+        (sec_offs[3], 11, 2, sym_off, sym_off, len(symtab), 4, 1, 8, 24),
+        (sec_offs[4], 3, 2, str_off, str_off, len(sym_strtab), 0, 0, 1, 0),
+        (sec_offs[5], 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0),
+    ]
+    for idx, sh in enumerate(shdrs):
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + idx * 64, *sh)
+
+    hard = audit_elf_hardening(bytes(buf), name="libhardened.so")
+    assert hard["cfi"] is True
+    assert hard["scs_insns"] == 2
+    assert hard["memtag"]["enabled"] is True
+    assert hard["memtag"]["mode"] == "async"
+    assert hard["memtag"]["heap"] is True
+    assert hard["memtag"]["stack"] is False
+
+    # 2. Synthetic compressed .capex with apex_manifest.pb, AVB RSA-4096 pubkey, and ext4+AVB0/AVBf payload
+    pb = (
+        b"\x0a\x16com.android.npumanager"
+        + b"\x10\x2a"  # version = 42
+        + b"\x3a\x0blibfoo.so\x00"[:13]
+    )
+    # Build clean exact protobuf
+    pb = (
+        b"\x0a" + bytes([len("com.android.npumanager")]) + b"com.android.npumanager"
+        + b"\x10\x2a"
+        + b"\x3a" + bytes([len("libnpu.so")]) + b"libnpu.so"
+        + b"\x42" + bytes([len("libc.so")]) + b"libc.so"
+        + b"\x68\x01"  # field 13 supportsRebootlessUpdate = true
+    )
+    mf_pb = parse_apex_manifest_pb(pb)
+    assert mf_pb["name"] == "com.android.npumanager"
+    assert mf_pb["version"] == 42
+    assert mf_pb["provide_native_libs"] == ["libnpu.so"]
+    assert mf_pb["require_native_libs"] == ["libc.so"]
+    assert mf_pb["supports_rebootless_update"] is True
+
+    # Build synthetic ext4 + AVB0 vbmeta + AVBf footer
+    img = bytearray(4096)
+    struct.pack_into("<H", img, 1024 + 0x38, 0xEF53)  # ext4 magic
+    vbmeta_off = 2048
+    img[vbmeta_off:vbmeta_off + 4] = b"AVB0"
+    struct.pack_into(">I", img, vbmeta_off + 28, 2)    # SHA256_RSA4096
+    struct.pack_into(">Q", img, vbmeta_off + 112, 7)   # rollback_index = 7
+    struct.pack_into(">I", img, vbmeta_off + 120, 0)
+    img[vbmeta_off + 128:vbmeta_off + 141] = b"avbtool 1.4.0"
+    footer_off = len(img) - 64
+    img[footer_off:footer_off + 4] = b"AVBf"
+    struct.pack_into(">IIQQQ", img, footer_off + 4, 1, 0, 2048, vbmeta_off, 256)
+
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, "w") as izf:
+        izf.writestr("apex_manifest.pb", pb)
+        izf.writestr("apex_payload.img", bytes(img))
+    capex_path = tmp_path / "sample.capex"
+    with zipfile.ZipFile(capex_path, "w") as ozf:
+        ozf.writestr("apex_manifest.pb", pb)
+        ozf.writestr("apex_pubkey", struct.pack(">II", 4096, 1) + b"\x00" * 1024)
+        ozf.writestr("original_apex", inner_buf.getvalue())
+    apex_rep = audit_apex_package(capex_path)
+    assert apex_rep["format"] == "capex"
+    assert apex_rep["manifest"]["name"] == "com.android.npumanager"
+    assert apex_rep["pubkey"]["rsa_bits"] == 4096
+    assert apex_rep["payload"]["filesystem"] == "ext4"
+    assert apex_rep["payload"]["avb"]["algorithm"] == "SHA256_RSA4096"
+    assert apex_rep["payload"]["avb"]["rollback_index"] == 7
+
+    # 3. VINTF HAL manifest & init.rc posture auditors
+    vintf_xml = tmp_path / "manifest.xml"
+    vintf_xml.write_text(
+        '<manifest version="1.0" type="device">'
+        '<hal format="aidl"><name>android.hardware.keymint</name><version>3</version><fqname>IKeyMintDevice/strongbox</fqname></hal>'
+        '<hal format="hidl"><name>vendor.legacy.radio</name><transport>passthrough</transport><version>1.0</version></hal>'
+        '</manifest>',
+        encoding="utf-8",
+    )
+    vrep = audit_vintf_manifests(vintf_xml)
+    assert vrep["total_hals"] == 2
+    assert vrep["aidl_count"] == 1
+    assert vrep["hidl_count"] == 1
+    assert vrep["passthrough_count"] == 1
+
+    rc_file = tmp_path / "demo.rc"
+    rc_file.write_text(
+        "service demo_root /vendor/bin/demo\n"
+        "    class main\n"
+        "    user root\n"
+        "    capabilities NET_ADMIN SYS_ADMIN\n"
+        "    socket demo_sock stream 0666 root system\n"
+        "service demo_safe /system/bin/safe\n"
+        "    user system\n"
+        "    seclabel u:r:safe:s0\n",
+        encoding="utf-8",
+    )
+    rrep = audit_init_rc(rc_file)
+    assert rrep["total_services"] == 2
+    assert rrep["root_without_seclabel_count"] == 1
+    assert rrep["world_writable_socket_count"] == 1
+    assert rrep["capabilities_service_count"] == 1
+
+    # 4. SELinux binary policy + service_contexts + seapp_contexts auditor
+    from ablation.analyzers.android_audit import audit_selinux_policy
+
+    se_dir = tmp_path / "selinux"
+    se_dir.mkdir()
+    (se_dir / "precompiled_sepolicy").write_bytes(
+        struct.pack("<II", 0xF97CFF8C, 8) + b"SE Linux" + struct.pack("<IIII", 30, 0x1, 8, 7)
+    )
+    (se_dir / "plat_service_contexts").write_text(
+        "activity u:object_r:activity_service:s0\n* u:object_r:default_android_service:s0\n",
+        encoding="utf-8",
+    )
+    (se_dir / "plat_seapp_contexts").write_text(
+        "isPrivApp=true domain=priv_app type=app_data_file\nuser=_app domain=untrusted_app type=app_data_file\n",
+        encoding="utf-8",
+    )
+    srep = audit_selinux_policy(se_dir)
+    assert len(srep["binary_policies"]) == 1
+    assert srep["binary_policies"][0]["policy_version"] == 30
+    assert srep["binary_policies"][0]["mls_enabled"] is True
+    assert srep["binary_policies"][0]["handle_unknown"] == "deny"
+    assert srep["service_context_count"] == 2
+    assert len(srep["wildcard_service_entries"]) == 1
+    assert srep["seapp_rule_count"] == 2
+    assert "priv_app" in srep["seapp_domains"]
+    assert not srep["priv_untrusted_rules"]
+
+
 def test_android_trace_cli_uses_mapper(monkeypatch, capsys):
     import ablation.cli as cli
     import ablation.core.android_package as package_module

@@ -15,6 +15,8 @@ This page is the complete capability reference. For a guided first analysis, see
     - [`android manifest`](#android-manifest)
     - [`android hardening`](#android-hardening)
     - [`android device`](#android-device)
+    - [`android apex`](#android-apex)
+    - [`android platform`](#android-platform)
     - [`android xml`](#android-xml)
     - [`android decompile`](#android-decompile)
     - [`android jni`](#android-jni)
@@ -89,8 +91,8 @@ A structural or analytical result is not automatically a vulnerability.
 | `ELFDisassembler` | `ablation/analyzers/elf_disassembler.py` | Byte-backed ELF symbols, ARM32/Thumb and AArch64 disassembly, ARM64 `.plt`/`.plt.sec` and tail-call `b` decoding, `RELA`, Android `APS2` (`SHT_ANDROID_RELA`), `SHT_RELR`/`SHT_ANDROID_RELR`, and XZ `.gnu_debugdata` MiniDebugInfo symbol recovery. |
 | `APKJNIMapper` | `ablation/analyzers/apk_jni_mapper.py` | Primary-ABI selection (`arm64-v8a` default), multi-DEX canonical and `JNINativeMethod` bindings with contiguous table-cluster and `.gnu_debugdata` disambiguation, sibling `.so` PLT linking, `--extra-lib` external system/APEX `.so` loading, and native call graphs. |
 | `CrossLayerTaintAnalyzer` | `ablation/analyzers/cross_layer_taint.py` | Multi-DEX fixed-point field and register propagation, signature-checked Android entrypoints, JNI entry flows, and ARM32/ARM64 cross-`.so` native sink tracing. |
-| `android_audit` | `ablation/analyzers/android_audit.py` | Manifest and `network_security_config.xml` posture auditing, ELF hardening checks (PIE/NX/RELRO/Canary/PAC/BTI, Android 15/16/17 16 KB `PT_LOAD` alignment, relocation formats), and read-only ADB device profiling with split-APK `.xapk` bundling. |
-| Android CLI | `ablation/cli.py` | `android inventory`, `manifest`, `hardening`, `device`, `xml`, `decompile`, `jni`, `trace`, and `elf-disasm` commands. |
+| `android_audit` | `ablation/analyzers/android_audit.py` | Manifest, `network_security_config.xml`, and Signing Block auditing, ELF hardening checks (PIE/NX/RELRO/Canary/PAC/BTI/LLVM CFI/Shadow Call Stack/MTE, 16 KB `PT_LOAD` alignment, relocation formats), `.apex`/`.capex` AVB inspection, VINTF HAL & `init.rc` posture auditing, and read-only ADB device profiling with split-APK `.xapk` bundling. |
+| Android CLI | `ablation/cli.py` | `android inventory`, `manifest`, `hardening`, `device`, `apex`, `platform`, `xml`, `decompile`, `jni`, `trace`, and `elf-disasm` commands. |
 
 Related components remain useful: `DexAnalyzer` performs broader dangerous-API and secret scanning, `BinderScanner` enumerates Binder services, and `JniBridgeScanner` provides a lightweight JNI surface scan.
 
@@ -182,7 +184,7 @@ Audits manifest permissions, `<application android:permission>`, `<provider>` `r
 ablation android hardening TARGET [--abi ABI] [--json FILE]
 ```
 
-Audits a standalone native ELF `.so` binary or all native libraries inside an APK/XAPK for PIE, NX, RELRO, stack canaries, AArch64 PAC/BTI instruction counts, Android API/NDK notes, Android 15/16/17 16 KB page-size readiness (`PT_LOAD p_align >= 0x4000` or `.note.android.pad_segment`), relocation formats (`rela`, `rel`, `aps2`, `relr`), `.gnu_debugdata` symbol counts, and C sink imports.
+Audits a standalone native ELF `.so`/binary or all native libraries inside an APK/XAPK for PIE, NX, RELRO, stack canaries, LLVM CFI (`__cfi_check`), AArch64 Shadow Call Stack (`x18`), PAC/BTI instruction counts, MTE (`.note.android.memtag`), Android API/NDK notes, Android 15/16/17 16 KB page-size readiness (`PT_LOAD p_align >= 0x4000` or `.note.android.pad_segment`), relocation formats (`rela`, `rel`, `aps2`, `relr`), `.gnu_debugdata` symbol counts, and C sink imports.
 
 ### `android device`
 
@@ -191,6 +193,22 @@ ablation android device [--serial SERIAL] [--package PKG ...] [--out DIR] [--jso
 ```
 
 Profiles a connected Android device over read-only ADB (`getprop`, `/proc/cpuinfo` hardware PAC/BTI/MTE detection, kernel version) and optionally pulls requested packages (automatically bundling multi-split packages into `.xapk` archives) to run manifest and native hardening audits locally.
+
+### `android apex`
+
+```bash
+ablation android apex PACKAGE [--json FILE]
+```
+
+Audits an Android `.apex` or compressed `.capex` module container (`apex_manifest.pb` Protobuf, AVB RSA public key, v1-v3.1 APK Signing Block, inner `apex_payload.img` AVB0 vbmeta footer, zero-mount `ext4` payload file listing, and automatic ELF hardening audits of embedded `/bin/` and `/lib64/` binaries).
+
+### `android platform`
+
+```bash
+ablation android platform [--vintf PATH] [--init PATH] [--selinux PATH] [--json FILE]
+```
+
+Audits Android VINTF HAL manifest XML files (AIDL vs legacy HIDL and passthrough HALs), `init.rc` service definitions (root services without `seclabel`, POSIX capabilities, and world-writable sockets), and SELinux binary policy (`precompiled_sepolicy`), `*_service_contexts`, and `*_seapp_contexts`.
 
 ### `android xml`
 
