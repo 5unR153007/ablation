@@ -65,6 +65,8 @@ PYC_MAGICS: Dict[str, bytes] = {
     "3.10": b"\x6f\x0d\x0d\x0a",  # magic_int=0x0d6f, version 3439
     "3.11": b"\xa7\x0d\x0d\x0a",  # magic_int=0x0da7, version 3495
     "3.12": b"\xcb\x0d\x0d\x0a",  # magic_int=0x0dcb, version 3531
+    "3.13": b"\xf3\x0d\x0d\x0a",  # magic_int=0x0df3, version 3571
+    "3.14": b"\x2b\x0e\x0d\x0a",  # magic_int=0x0e2b, version 3627
 }
 
 # magic_int used by xdis (the 2-byte little-endian value from the 4-byte magic)

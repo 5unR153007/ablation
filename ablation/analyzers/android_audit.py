@@ -347,17 +347,29 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
     }
 
 
+_ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
 def audit_hardening_target(path: str | Path, *, abi: str = "") -> Dict[str, Any]:
     """Audit ELF hardening on a standalone .so/ELF binary or all native libraries in an APK/XAPK."""
     target = Path(path)
     if not target.is_file():
         raise FileNotFoundError(f"Target not found: {target}")
-    head = target.read_bytes()[:4]
+    with target.open("rb") as fh:
+        head = fh.read(4)
     if head == b"\x7fELF":
         return {
             "path": str(target),
             "target_kind": "elf",
             "libraries": [audit_elf_hardening(target.read_bytes(), name=target.name)],
+        }
+    if head not in _ZIP_MAGIC_PREFIXES:
+        return {
+            "path": str(target),
+            "target_kind": "non_binary",
+            "library_count": 0,
+            "libraries": [],
+            "note": "Target is neither an ELF binary nor a ZIP-based APK/XAPK package",
         }
     libraries: List[Dict[str, Any]] = []
     with AndroidPackage.from_path(target) as package:

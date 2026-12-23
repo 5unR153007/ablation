@@ -65,6 +65,24 @@ GRAY   = _pick(_tc(120, 130, 140), _256(244), '\033[37m')
 WHITE  = _pick(_tc(220, 220, 220), _256(255), '\033[97m')
 
 
+def refresh_mode() -> str:
+    """Recompute MODE from current environment/TTY state and refresh color globals."""
+    global MODE, RESET, BOLD, DIM, RED, ORANGE, YELLOW, GREEN, BLUE, PURPLE, GRAY, WHITE
+    MODE = _detect_mode()
+    RESET  = '\033[0m'  if MODE != 'plain' else ''
+    BOLD   = '\033[1m'  if MODE != 'plain' else ''
+    DIM    = '\033[2m'  if MODE != 'plain' else ''
+    RED    = _pick(_tc(220, 50,  47),  _256(196), '\033[31m')
+    ORANGE = _pick(_tc(220, 130, 20),  _256(208), '\033[33m')
+    YELLOW = _pick(_tc(181, 137, 0),   _256(178), '\033[33m')
+    GREEN  = _pick(_tc(88,  166, 92),  _256(71),  '\033[32m')
+    BLUE   = _pick(_tc(38,  139, 210), _256(33),  '\033[34m')
+    PURPLE = _pick(_tc(130, 100, 220), _256(135), '\033[35m')
+    GRAY   = _pick(_tc(120, 130, 140), _256(244), '\033[37m')
+    WHITE  = _pick(_tc(220, 220, 220), _256(255), '\033[97m')
+    return MODE
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 _ANSI_RE = re.compile(r'\033\[[^m]*m')

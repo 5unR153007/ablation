@@ -94,6 +94,7 @@ _INVENTORY_PREFIXES = (
 _FPGA_PAYLOAD_EXTS = ('.bit.bin', '.bit', '.dtbo', '.xclbin')
 _NON_LOGIN_SHELLS = frozenset({'', 'nologin', 'false', 'sync', 'shutdown', 'halt'})
 _PRIVILEGED_GROUPS = ('wheel', 'sudo', 'admin', 'adm', 'docker')
+_LOCKED_SHADOW_MARKERS = frozenset({'!', '*', '!!', '!*', '*!', 'x', 'NP', '*LK*'})
 
 _ELF_MACHINE_MAP = {
     3:   'x86',
@@ -1142,8 +1143,17 @@ class EmbeddedRootfsScanner:
                     title=f'Empty password for user "{user}"',
                     detail=f'/etc/shadow: {line[:80]}',
                 ))
-            elif pw_hash in ('*', '!', '!!', 'x'):
-                pass  # locked / disabled - not a finding
+            elif pw_hash in _LOCKED_SHADOW_MARKERS:
+                pass  # standard locked / disabled account marker - not a finding
+            elif pw_hash.startswith('!'):
+                # Locked account preserving a valid crypt hash (e.g. !$6$..., !$y$...)
+                unlocked = pw_hash.lstrip('!')
+                if len(unlocked) < 13 or not unlocked.startswith('$'):
+                    findings.append(RootfsFinding(
+                        severity=_MEDIUM, category='CREDENTIAL',
+                        title=f'Unusual shadow hash for user "{user}"',
+                        detail=f'/etc/shadow hash field: {pw_hash[:40]}',
+                    ))
             elif len(pw_hash) < 13 or not pw_hash.startswith('$'):
                 findings.append(RootfsFinding(
                     severity=_MEDIUM, category='CREDENTIAL',
@@ -1324,13 +1334,54 @@ class EmbeddedRootfsScanner:
             ))
         return findings
 
+    def _resolve_wants_entry_target(self, wants_dir: str, entry: str) -> str:
+        """Return a canonical rootfs-relative target path for a systemd wants entry."""
+        rel_entry = posixpath.join(wants_dir.lstrip('/'), entry)
+        if self._dir is not None:
+            entry_path = self._dir / rel_entry
+            if entry_path.is_symlink():
+                try:
+                    raw_target = os.readlink(entry_path)
+                except OSError:
+                    return f'{wants_dir}/{entry}'
+                if self._dir != Path('/') and raw_target.startswith('/'):
+                    try:
+                        abs_resolved = Path(raw_target).resolve()
+                        if abs_resolved.is_relative_to(self._dir):
+                            return '/' + abs_resolved.relative_to(self._dir).as_posix()
+                    except OSError:
+                        pass
+                safe_rel = _resolve_safe_link_target(rel_entry, raw_target)
+                if safe_rel is None:
+                    return f'{wants_dir}/{entry}'
+                try:
+                    cand = (self._dir / safe_rel).resolve()
+                    if cand.is_relative_to(self._dir):
+                        return '/' + cand.relative_to(self._dir).as_posix()
+                except OSError:
+                    pass
+                return '/' + safe_rel
+            try:
+                cand = entry_path.resolve()
+                if cand.is_relative_to(self._dir):
+                    return '/' + cand.relative_to(self._dir).as_posix()
+            except OSError:
+                pass
+            return f'{wants_dir}/{entry}'
+
+        if self._vfs is not None:
+            link_target = self._vfs.symlinks.get(rel_entry)
+            if link_target:
+                safe_rel = _resolve_safe_link_target(rel_entry, link_target)
+                if safe_rel is not None:
+                    return '/' + safe_rel
+            return f'{wants_dir}/{entry}'
+
+        return f'{wants_dir}/{entry}'
+
     def _check_systemd_autostart(self) -> List[RootfsFinding]:
         findings: List[RootfsFinding] = []
-        wants_dirs = [
-            '/etc/systemd/system/multi-user.target.wants',
-            '/usr/lib/systemd/system/multi-user.target.wants',
-            '/lib/systemd/system/multi-user.target.wants',
-        ]
+        wants_dirs = ['/' + d for d in _WANTS_DIRS]
         risky = {
             'tcf-agent.service':  (_HIGH,   'DEBUG',   'TCF agent (Xilinx remote debugger, no auth)'),
             'telnet.service':     (_HIGH,   'SERVICE', 'Telnet service (cleartext, no auth)'),
@@ -1342,9 +1393,38 @@ class EmbeddedRootfsScanner:
             'nfs-mountd.service': (_INFO,   'NFS',     'NFS mountd'),
             'nfs-statd.service':  (_INFO,   'NFS',     'NFS statd'),
         }
+        seen_dir_realpaths: Set[Path] = set()
+        seen_vfs_dirs: Set[str] = set()
+        seen_units: Set[Tuple[str, str]] = set()
         for wants_dir in wants_dirs:
+            if self._dir is not None:
+                dir_path = self._dir / wants_dir.lstrip('/')
+                try:
+                    resolved_dir = dir_path.resolve()
+                except OSError:
+                    continue
+                if not resolved_dir.is_dir():
+                    continue
+                if not resolved_dir.is_relative_to(self._dir):
+                    continue
+                if resolved_dir in seen_dir_realpaths:
+                    continue
+                seen_dir_realpaths.add(resolved_dir)
+            elif self._vfs is not None:
+                resolved_vfs_dir = self._vfs.resolve_path(wants_dir)
+                if resolved_vfs_dir is None:
+                    continue
+                if resolved_vfs_dir in seen_vfs_dirs:
+                    continue
+                seen_vfs_dirs.add(resolved_vfs_dir)
+
             entries = self._list_dir(wants_dir)
             for entry in entries:
+                resolved_target = self._resolve_wants_entry_target(wants_dir, entry)
+                dedup_key = (entry, resolved_target)
+                if dedup_key in seen_units:
+                    continue
+                seen_units.add(dedup_key)
                 if entry in risky:
                     sev, cat, desc = risky[entry]
                     findings.append(RootfsFinding(

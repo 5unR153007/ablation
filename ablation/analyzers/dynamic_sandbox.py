@@ -226,10 +226,10 @@ class SandboxResult:
 
 # ── DynamicSandbox ────────────────────────────────────────────────────────────
 
-# Stack size and address constants
-_STACK_BASE  = 0x7fff_0000
-_STACK_SIZE  = 0x0001_0000   # 64 KB
-_HALT_ADDR   = 0x7fff_e000   # return address — execution stops here
+# Stack size and address constants (keep non-overlapping with guard gap)
+_STACK_BASE  = 0x7ffe_0000
+_STACK_SIZE  = 0x0001_0000   # 64 KB (0x7ffe_0000 .. 0x7fff_0000)
+_HALT_ADDR   = 0x7fff_e000   # return address page (0x7fff_e000 .. 0x7fff_f000): execution stops here
 
 # ARM64 return register + argument registers
 _ARM64_ARGS  = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]

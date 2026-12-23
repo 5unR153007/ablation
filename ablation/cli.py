@@ -3072,6 +3072,21 @@ def main():
     sub = parser.add_subparsers(dest='command', metavar='<command>')
     sub.required = True
 
+    def _inherit_a11y(subparsers_action):
+        orig_add_parser = subparsers_action.add_parser
+
+        def _add_parser(name, **kwargs):
+            parents = list(kwargs.get('parents') or ())
+            if a11y_sub not in parents:
+                parents.append(a11y_sub)
+            kwargs['parents'] = parents
+            return orig_add_parser(name, **kwargs)
+
+        subparsers_action.add_parser = _add_parser
+        return subparsers_action
+
+    _inherit_a11y(sub)
+
     # analyze
     p_analyze = sub.add_parser('analyze', help='binary summary, strings, entropy')
     p_analyze.add_argument('binary')
@@ -3079,7 +3094,7 @@ def main():
     p_analyze.set_defaults(func=cmd_analyze)
 
     p_android = sub.add_parser('android', help='APK/XAPK, DEX, JNI, and cross-layer analysis')
-    android_sub = p_android.add_subparsers(dest='android_command', metavar='<command>')
+    android_sub = _inherit_a11y(p_android.add_subparsers(dest='android_command', metavar='<command>'))
     android_sub.required = True
     p_android_inventory = android_sub.add_parser('inventory', help='decode package and split APK metadata')
     p_android_inventory.add_argument('package')
@@ -3149,7 +3164,7 @@ def main():
     p_elf_disasm.set_defaults(func=cmd_elf_disasm)
 
     p_junos = sub.add_parser('junos', help='Junos package, signature, inventory, and diff workflows')
-    junos_sub = p_junos.add_subparsers(dest='junos_command', metavar='<command>')
+    junos_sub = _inherit_a11y(p_junos.add_subparsers(dest='junos_command', metavar='<command>'))
     junos_sub.required = True
     p_junos_target = junos_sub.add_parser('target', help='report Junos target and ELF ISA/ABI')
     p_junos_target.add_argument('binary')
@@ -3789,7 +3804,7 @@ def main():
 
     # module
     p_module = sub.add_parser('module', parents=[a11y_sub], help='scaffold, AST-validate, register, and list custom reverse-engineering modules')
-    module_sub = p_module.add_subparsers(dest='module_command', metavar='<command>')
+    module_sub = _inherit_a11y(p_module.add_subparsers(dest='module_command', metavar='<command>'))
     module_sub.required = True
     p_mod_create = module_sub.add_parser('create', parents=[a11y_sub], help='scaffold a safe custom RE module')
     p_mod_create.add_argument('name', help='module identifier (^[a-z][a-z0-9_]{1,63}$)')
@@ -3881,6 +3896,39 @@ def main():
         p_app.set_defaults(func=cmd_app)
 
     args = parser.parse_args()
+
+    if hasattr(args, 'arguments') and isinstance(args.arguments, list):
+        cleaned_args = []
+        after_sentinel = False
+        for item in args.arguments:
+            if after_sentinel:
+                cleaned_args.append(item)
+                continue
+            if item == '--':
+                after_sentinel = True
+                cleaned_args.append(item)
+            elif item == '--no-color':
+                args.no_color = True
+            elif item == '--accessible':
+                args.accessible = True
+            else:
+                cleaned_args.append(item)
+        args.arguments = cleaned_args
+
+    import os
+
+    use_no_color = bool(getattr(args, 'no_color', False))
+    use_accessible = bool(getattr(args, 'accessible', False))
+    saved_env: dict[str, str | None] = {}
+    if use_no_color or use_accessible:
+        saved_env['NO_COLOR'] = os.environ.get('NO_COLOR')
+        os.environ['NO_COLOR'] = '1'
+        if use_accessible:
+            saved_env['ABLATION_ACCESSIBLE'] = os.environ.get('ABLATION_ACCESSIBLE')
+            os.environ['ABLATION_ACCESSIBLE'] = '1'
+        if 'ablation.core.render' in sys.modules:
+            sys.modules['ablation.core.render'].refresh_mode()
+
     try:
         args.func(args)
     except KeyboardInterrupt:
@@ -3890,6 +3938,15 @@ def main():
         if '--debug' in sys.argv:
             raise
         sys.exit(1)
+    finally:
+        if saved_env:
+            for key, prev in saved_env.items():
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
+            if 'ablation.core.render' in sys.modules:
+                sys.modules['ablation.core.render'].refresh_mode()
 
 
 if __name__ == '__main__':
