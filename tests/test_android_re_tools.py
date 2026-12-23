@@ -939,6 +939,172 @@ def test_relr_relocations_and_16kb_page_alignment_and_extra_libs(tmp_path):
         assert graph.selected_abi == "arm64-v8a"
 
 
+def test_wave6_arsc_signing_block_vdex_oat_and_jni_cluster(tmp_path):
+    import hashlib
+    import struct
+    import zipfile
+    from ablation.core.apk_parser import (
+        parse_apk_signing_block,
+        parse_oat,
+        parse_resources_arsc,
+        parse_vdex,
+    )
+    from ablation.core.android_package import AndroidPackage
+    from ablation.analyzers.android_audit import audit_apk_manifest, _audit_network_security_configs
+    from ablation.core.apk_parser import APKParser
+
+    # 1. Synthetic resources.arsc with AAPT2 FLAG_OFFSET16 + FLAG_COMPACT string entry @0x7f120000 -> "res/8G.xml"
+    s_bytes = b"\x0a\x0ares/8G.xml\x00"
+    sp_hdr_size = 28
+    sp_strings_start = sp_hdr_size + 4
+    sp_chunk_size = sp_strings_start + len(s_bytes)
+    sp_chunk = struct.pack("<HHIIIII", 0x0001, sp_hdr_size, sp_chunk_size, 1, 0, 0x0100, sp_strings_start) + b"\x00\x00\x00\x00" + struct.pack("<I", 0) + s_bytes
+
+    # RES_TABLE_TYPE_TYPE (0x0201) with type_id=0x12, flags=FLAG_OFFSET16(0x02), entry_count=1, compact entry
+    t_hdr_size = 20
+    entries_start = t_hdr_size + 4  # 2-byte offset + 2-byte pad
+    # Compact entry: key=0, flags=(TYPE_STRING(0x03) << 8) | FLAG_COMPACT(0x0008), data=0
+    compact_entry = struct.pack("<HHI", 0, (0x03 << 8) | 0x0008, 0)
+    t_chunk_size = entries_start + len(compact_entry)
+    t_chunk = struct.pack("<HHIBBHI I", 0x0201, t_hdr_size, t_chunk_size, 0x12, 0x02, 0, 1, entries_start) + struct.pack("<HH", 0, 0) + compact_entry
+
+    pkg_hdr_size = 288
+    pkg_chunk_size = pkg_hdr_size + len(t_chunk)
+    pkg_hdr = bytearray(pkg_hdr_size)
+    struct.pack_into("<HHII", pkg_hdr, 0, 0x0200, pkg_hdr_size, pkg_chunk_size, 0x7F)
+    pkg_chunk = bytes(pkg_hdr) + t_chunk
+
+    tbl_chunk_size = 12 + len(sp_chunk) + len(pkg_chunk)
+    arsc_bytes = struct.pack("<HHII", 0x0002, 12, tbl_chunk_size, 1) + sp_chunk + pkg_chunk
+    res_map = parse_resources_arsc(arsc_bytes)
+    assert res_map[0x7F120000] == ["res/8G.xml"]
+
+    # Verify R8-shrunk res/8G.xml resolution inside APK
+    nsc_xml = '<network-security-config><base-config cleartextTrafficPermitted="true"/></network-security-config>'
+    apk_path = tmp_path / "shrunk_nsc.apk"
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        zf.writestr("resources.arsc", arsc_bytes)
+        zf.writestr("res/8G.xml", nsc_xml)
+    with APKParser.from_path(apk_path) as apk:
+        assert apk.resolve_resource("@0x7f120000") == ["res/8G.xml"]
+        cfgs = _audit_network_security_configs(apk, manifest_nsc_ref="@0x7f120000")
+        assert len(cfgs) == 1
+        assert cfgs[0]["entry"] == "res/8G.xml"
+        assert cfgs[0]["base_cleartext_permitted"] is True
+
+    # 2. Synthetic APK Signing Block (v2 + v3 + Proof-of-Rotation lineage + Source Stamp)
+    def _lp(b: bytes) -> bytes:
+        return struct.pack("<I", len(b)) + b
+
+    fake_cert = b"\x30\x82\x01\x00FAKECERT"
+    por_attr = struct.pack("<I", 0x3BA06F8C) + b"lineage"
+    v3_signed_data = _lp(b"") + _lp(_lp(fake_cert)) + struct.pack("<II", 28, 37) + _lp(_lp(por_attr))
+    v3_payload = _lp(_lp(_lp(v3_signed_data)))
+    v2_signed_data = _lp(b"") + _lp(_lp(fake_cert)) + _lp(b"")
+    v2_payload = _lp(_lp(_lp(v2_signed_data)))
+    pairs = b"".join(
+        struct.pack("<QI", 4 + len(val), pid) + val
+        for pid, val in (
+            (0x7109871A, v2_payload),
+            (0xF05368C0, v3_payload),
+            (0x6DFF800D, b"stamp"),
+        )
+    )
+    blk_size = len(pairs) + 24
+    sig_block = struct.pack("<Q", blk_size) + pairs + struct.pack("<Q", blk_size) + b"APK Sig Block 42"
+    raw_zip = apk_path.read_bytes()
+    eocd_pos = raw_zip.rfind(b"PK\x05\x06")
+    cd_off = struct.unpack_from("<I", raw_zip, eocd_pos + 16)[0]
+    signed_apk = bytearray(raw_zip[:cd_off] + sig_block + raw_zip[cd_off:])
+    new_eocd = len(signed_apk) - (len(raw_zip) - eocd_pos)
+    struct.pack_into("<I", signed_apk, new_eocd + 16, cd_off + len(sig_block))
+    sig_info = parse_apk_signing_block(bytes(signed_apk), ["META-INF/CERT.RSA"])
+    assert sig_info["schemes"] == ["v1", "v2", "v3"]
+    assert sig_info["signer_sha256"] == [hashlib.sha256(fake_cert).hexdigest()]
+    assert sig_info["has_v3_lineage"] is True
+    assert sig_info["has_source_stamp"] is True
+    assert sig_info["v1_only_risk"] is False
+    assert parse_apk_signing_block(raw_zip, ["META-INF/CERT.RSA"])["v1_only_risk"] is True
+
+    # 3. Synthetic VDEX v027 + OAT v281 with embedded DEX carving and AndroidPackage opening
+    sample_dex = _sample_dex()
+    vdex_hdr_sz = 12 + 2 * 12
+    csum_off = vdex_hdr_sz
+    dex_off = csum_off + 4
+    vdex_bytes = (
+        b"vdex027\x00"
+        + struct.pack("<I", 2)
+        + struct.pack("<III", 0, csum_off, 4)
+        + struct.pack("<III", 1, dex_off, len(sample_dex))
+        + struct.pack("<I", 0xCAFEBABE)
+        + sample_dex
+    )
+    vdex_parsed = parse_vdex(vdex_bytes)
+    assert vdex_parsed["version"] == "027"
+    assert vdex_parsed["dex_checksums"] == ["0xcafebabe"]
+    assert len(vdex_parsed["embedded_dex_blobs"]) == 1
+    vdex_path = tmp_path / "Sample.vdex"
+    vdex_path.write_bytes(vdex_bytes)
+    with AndroidPackage.from_path(vdex_path) as pkg:
+        inv = pkg.to_dict()
+        assert inv["format"] == "vdex"
+        assert inv["apks"][0]["dex_files"] == ["classes.dex"]
+        mf = audit_apk_manifest(pkg)
+        assert mf["format"] == "vdex"
+        assert mf["apks"][0]["art_container"]["version"] == "027"
+
+    kv_blob = b"compiler-filter\x00speed-profile\x00apex-versions\x00/1/\x00"
+    oat_hdr = bytearray(76)
+    oat_hdr[0:8] = b"oat\n281\x00"
+    struct.pack_into("<I", oat_hdr, 12, 2)   # arm64
+    struct.pack_into("<I", oat_hdr, 20, 1)   # 1 dex
+    struct.pack_into("<I", oat_hdr, 72, len(kv_blob))
+    oat_bytes = b"\x7fELF" + b"\x00" * 12 + bytes(oat_hdr) + kv_blob + sample_dex
+    oat_parsed = parse_oat(oat_bytes)
+    assert oat_parsed["version"] == "281"
+    assert oat_parsed["isa"] == "arm64"
+    assert oat_parsed["key_value_store"]["compiler-filter"] == "speed-profile"
+    assert len(oat_parsed["embedded_dex_blobs"]) == 1
+    odex_path = tmp_path / "Sample.odex"
+    odex_path.write_bytes(oat_bytes)
+    with AndroidPackage.from_path(odex_path) as pkg:
+        assert pkg.to_dict()["format"] == "oat"
+        assert pkg.to_dict()["apks"][0]["dex_files"] == ["classes.dex"]
+
+    # 4. Verify contiguous JNINativeMethod[] table-cluster disambiguation directly
+    from ablation.analyzers.apk_jni_mapper import APKJNIMapper
+    from ablation.analyzers.dex_decompiler import DEXMethod
+    from types import SimpleNamespace
+
+    m_a_uniq = DEXMethod("classes.dex", 0, "Lcom/example/Alpha;", "uniqueAlpha", 0x100, 0, (), "V", True)
+    m_a_shared = DEXMethod("classes.dex", 1, "Lcom/example/Alpha;", "cleanupNative", 0x100, 0, (), "V", True)
+    m_b_shared = DEXMethod("classes.dex", 2, "Lcom/example/Beta;", "cleanupNative", 0x100, 0, (), "V", True)
+    fake_lib = SimpleNamespace(
+        name="libtest.so",
+        bits=64,
+        symbol_name=lambda addr: f"sub_{addr:x}",
+    )
+    mapper = APKJNIMapper.__new__(APKJNIMapper)
+    mapper.methods_by_descriptor = {m.descriptor: m for m in (m_a_uniq, m_a_shared, m_b_shared)}
+    mapper.libraries = {"libtest.so": fake_lib}
+    mapper.library_entries = {"libtest.so": "base.apk!/lib/arm64-v8a/libtest.so"}
+    mapper.library_abis = {"libtest.so": "arm64-v8a"}
+    mapper.class_loads = {}
+    from ablation.analyzers.apk_jni_mapper import JNIGraph
+    mapper.graph = JNIGraph()
+    mapper._registration_records = lambda _lib: iter([
+        (0x3000, "uniqueAlpha", "()V", 0x1000, False),
+        (0x3018, "cleanupNative", "()V", 0x1020, False),  # contiguous +24 bytes -> belongs to Alpha!
+    ])
+    bound = {}
+    mapper._bind_dynamic(bound)
+    by_desc = {b.java_method: b for b in mapper.graph.bindings}
+    assert m_a_uniq.descriptor in by_desc
+    assert m_a_shared.descriptor in by_desc
+    assert by_desc[m_a_shared.descriptor].confidence == "table-cluster-disambiguated"
+    assert not mapper.graph.ambiguous_registrations
+
+
 def test_android_trace_cli_uses_mapper(monkeypatch, capsys):
     import ablation.cli as cli
     import ablation.core.android_package as package_module

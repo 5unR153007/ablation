@@ -408,12 +408,101 @@ class APKJNIMapper:
             key = f"{method.name}({''.join(method.param_types)}){method.return_type}"
             by_signature.setdefault(key, []).append(method)
         for library in self.libraries.values():
+            record_stride = (library.bits // 8) * 3
+            bound_class_at_addr: Dict[int, str] = {}
+            pending_multi: List[Tuple[int, str, str, int, bool, List[DEXMethod]]] = []
+
             for table_address, name, signature, function_address, thumb in self._registration_records(library):
                 candidates = by_signature.get(f"{name}{signature}", [])
                 loaded = [method for method in candidates if library.name in self.class_loads.get(method.class_name, set())]
                 if loaded:
                     candidates = loaded
-                if len(candidates) != 1:
+                if len(candidates) == 0:
+                    self.graph.ambiguous_registrations.append({
+                        "library": library.name,
+                        "table_address": table_address,
+                        "name": name,
+                        "signature": signature,
+                        "native_address": function_address,
+                        "candidates": [],
+                    })
+                    continue
+                if len(candidates) > 1:
+                    pending_multi.append((table_address, name, signature, function_address, thumb, candidates))
+                    continue
+                method = candidates[0]
+                bound_class_at_addr[table_address] = method.class_name
+                key = (library.name, method.descriptor)
+                if key in bound:
+                    continue
+                native_sym = library.symbol_name(function_address)
+                binding = JNIBinding(
+                    method_idx=method.method_idx,
+                    java_method=method.descriptor,
+                    library=library.name,
+                    library_entry=self.library_entries[library.name],
+                    native_address=function_address,
+                    native_name=native_sym,
+                    binding_kind="JNINativeMethod",
+                    confidence="exact-signature+loader" if loaded else "unique-signature",
+                    table_address=table_address,
+                    thumb=thumb,
+                    abi=self.library_abis.get(library.name, ""),
+                    dex_name=method.dex_name,
+                )
+                bound[key] = binding
+                self.graph.bindings.append(binding)
+
+            if not pending_multi:
+                continue
+
+            # Pass 2: Contiguous JNINativeMethod[] table-cluster disambiguation.
+            # Records laid out consecutively (stride = 3 * pointer_size) belong to the
+            # same static JNINativeMethod array passed to RegisterNatives(env, cls, ...).
+            all_addrs = sorted(set(bound_class_at_addr.keys()) | {item[0] for item in pending_multi})
+            cluster_class_by_addr: Dict[int, Optional[str]] = {}
+            run: List[int] = []
+            for addr in all_addrs:
+                if not run or addr - run[-1] == record_stride:
+                    run.append(addr)
+                else:
+                    classes = {bound_class_at_addr[a] for a in run if a in bound_class_at_addr}
+                    inferred = next(iter(classes)) if len(classes) == 1 else None
+                    for a in run:
+                        cluster_class_by_addr[a] = inferred
+                    run = [addr]
+            if run:
+                classes = {bound_class_at_addr[a] for a in run if a in bound_class_at_addr}
+                inferred = next(iter(classes)) if len(classes) == 1 else None
+                for a in run:
+                    cluster_class_by_addr[a] = inferred
+
+            for table_address, name, signature, function_address, thumb, candidates in pending_multi:
+                resolved_method: Optional[DEXMethod] = None
+                confidence = ""
+                cluster_cls = cluster_class_by_addr.get(table_address)
+                if cluster_cls is not None:
+                    matched = [m for m in candidates if m.class_name == cluster_cls]
+                    if len(matched) == 1:
+                        resolved_method = matched[0]
+                        confidence = "table-cluster-disambiguated"
+
+                # Pass 3: .gnu_debugdata / ELF symbol namespace token disambiguation
+                if resolved_method is None:
+                    native_sym = library.symbol_name(function_address)
+                    if native_sym and not native_sym.startswith("sub_"):
+                        low_sym = native_sym.lower()
+                        sym_hits: List[DEXMethod] = []
+                        for m in candidates:
+                            simple = m.class_name[1:-1].rsplit("/", 1)[-1].split("$")[-1].lower()
+                            base_tok = re.sub(r"(nativeinterface|jni|bridge|service|impl)$", "", simple)
+                            if len(base_tok) >= 4 and base_tok in low_sym:
+                                sym_hits.append(m)
+                        if len(sym_hits) == 1:
+                            resolved_method = sym_hits[0]
+                            confidence = "debugdata-symbol-disambiguated"
+
+                if resolved_method is None:
                     self.graph.ambiguous_registrations.append({
                         "library": library.name,
                         "table_address": table_address,
@@ -423,23 +512,23 @@ class APKJNIMapper:
                         "candidates": [method.descriptor for method in candidates],
                     })
                     continue
-                method = candidates[0]
-                key = (library.name, method.descriptor)
+
+                key = (library.name, resolved_method.descriptor)
                 if key in bound:
                     continue
                 binding = JNIBinding(
-                    method_idx=method.method_idx,
-                    java_method=method.descriptor,
+                    method_idx=resolved_method.method_idx,
+                    java_method=resolved_method.descriptor,
                     library=library.name,
                     library_entry=self.library_entries[library.name],
                     native_address=function_address,
-                    native_name=f"sub_{function_address:x}",
+                    native_name=library.symbol_name(function_address),
                     binding_kind="JNINativeMethod",
-                    confidence="exact-signature+loader" if loaded else "unique-signature",
+                    confidence=confidence,
                     table_address=table_address,
                     thumb=thumb,
                     abi=self.library_abis.get(library.name, ""),
-                    dex_name=method.dex_name,
+                    dex_name=resolved_method.dex_name,
                 )
                 bound[key] = binding
                 self.graph.bindings.append(binding)

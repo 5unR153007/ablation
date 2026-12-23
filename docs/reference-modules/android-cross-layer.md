@@ -81,13 +81,13 @@ A structural or analytical result is not automatically a vulnerability.
 
 | Component | File | Responsibility |
 |---|---|---|
-| `AndroidPackage` | `ablation/core/android_package.py` | Plain APK, split XAPK, and standalone APEX `javalib/*.jar` DEX container opening, inventory, bounded member reads, and embedded APK access. |
-| `APKParser` | `ablation/core/apk_parser.py` | Binary AXML, DEX tables, manifest metadata, `<provider>` read/write permission guards, `<data>` deep-links, and native-library inventory. |
+| `AndroidPackage` | `ablation/core/android_package.py` | Plain APK, split XAPK, standalone APEX `javalib/*.jar`, and ART `.vdex`/`.odex`/`.oat` container opening, inventory, bounded member reads, and embedded APK/DEX access. |
+| `APKParser` | `ablation/core/apk_parser.py` | Binary AXML, `resources.arsc` (`RES_TABLE_TYPE`, incl. AAPT2 compact/offset16), APK Signing Block (v1/v2/v3/v3.1/Source Stamp & v3 rotation lineage), ART `vdex`/`oat` parsers, DEX tables, manifest metadata, `<provider>` read/write permission guards, `<data>` deep-links, and native-library inventory. |
 | `DEXDecompiler` | `ablation/analyzers/dex_decompiler.py` | Overload-aware class/method models, multi-DEX descriptor indexing, native declarations, exact call edges, Java-like class output. |
 | `DEXDisasm` | `ablation/analyzers/dex_disasm.py` | Smali-style instruction output (`22c` field/type ref decoding) and payload skipping. |
 | `DEXLifter` | `ablation/analyzers/dex_lifter.py` | Method-level Java-like pseudocode with basic-block register snapshotting and packed/sparse `switch` payload decoding. |
 | `ELFDisassembler` | `ablation/analyzers/elf_disassembler.py` | Byte-backed ELF symbols, ARM32/Thumb and AArch64 disassembly, ARM64 `.plt`/`.plt.sec` and tail-call `b` decoding, `RELA`, Android `APS2` (`SHT_ANDROID_RELA`), `SHT_RELR`/`SHT_ANDROID_RELR`, and XZ `.gnu_debugdata` MiniDebugInfo symbol recovery. |
-| `APKJNIMapper` | `ablation/analyzers/apk_jni_mapper.py` | Primary-ABI selection (`arm64-v8a` default), multi-DEX canonical and `JNINativeMethod` bindings, sibling `.so` PLT linking, `--extra-lib` external system/APEX `.so` loading, and native call graphs. |
+| `APKJNIMapper` | `ablation/analyzers/apk_jni_mapper.py` | Primary-ABI selection (`arm64-v8a` default), multi-DEX canonical and `JNINativeMethod` bindings with contiguous table-cluster and `.gnu_debugdata` disambiguation, sibling `.so` PLT linking, `--extra-lib` external system/APEX `.so` loading, and native call graphs. |
 | `CrossLayerTaintAnalyzer` | `ablation/analyzers/cross_layer_taint.py` | Multi-DEX fixed-point field and register propagation, signature-checked Android entrypoints, JNI entry flows, and ARM32/ARM64 cross-`.so` native sink tracing. |
 | `android_audit` | `ablation/analyzers/android_audit.py` | Manifest and `network_security_config.xml` posture auditing, ELF hardening checks (PIE/NX/RELRO/Canary/PAC/BTI, Android 15/16/17 16 KB `PT_LOAD` alignment, relocation formats), and read-only ADB device profiling with split-APK `.xapk` bundling. |
 | Android CLI | `ablation/cli.py` | `android inventory`, `manifest`, `hardening`, `device`, `xml`, `decompile`, `jni`, `trace`, and `elf-disasm` commands. |
@@ -98,8 +98,8 @@ Related components remain useful: `DexAnalyzer` performs broader dangerous-API a
 
 | Input | Current behavior |
 |---|---|
-| Plain `.apk`, `.xapk`, and APEX `.jar` | Opens directly with `AndroidPackage` or `APKParser`, including manifest-less APEX `javalib/*.jar` DEX archives. |
-| Binary `AndroidManifest.xml` and other AXML | Decodes elements, attributes, namespaces, `<data>` deep-link URIs, `<provider>` permissions, and compiled `res/xml/network_security_config.xml` files. |
+| Plain `.apk`, `.xapk`, APEX `.jar`, and ART `.vdex`/`.odex` | Opens directly with `AndroidPackage` or `APKParser`, including manifest-less APEX `javalib/*.jar` DEX archives and ART `vdex`/`oat` containers (`vdex` v027 sections, `oat` v281 key-value store, embedded DEX v035-v041). |
+| Binary `AndroidManifest.xml`, `resources.arsc`, and Signing Block | Decodes elements, attributes, namespaces, `<data>` deep-link URIs, `<provider>` permissions, `resources.arsc` resource IDs (including R8-shrunk `res/*.xml` `network_security_config.xml` paths), and v1/v2/v3/v3.1/Source-Stamp signing metadata. |
 | Single-DEX and Multi-DEX applications | Supported across every stage, including `android decompile`, `android jni`, and `android trace` (keyed by globally unique DEX method descriptors). |
 | ELF32/ELF64 | Byte-backed parsing, Capstone disassembly, `RELA`, Android `APS2` (`SHT_ANDROID_RELA`/`SHT_ANDROID_REL`), `SHT_RELR`/`SHT_ANDROID_RELR`, and XZ `.gnu_debugdata` MiniDebugInfo symbol recovery. |
 | ARM64 (AArch64) and ARM32/Thumb | Full symbol recovery, JNI registration pointers, `.plt`/`.plt.sec` and tail-call `b` decoding, sibling `.so` call resolution, and cross-layer native taint propagation. |
@@ -174,7 +174,7 @@ Inspect `error` before relying on a complete inventory.
 ablation android manifest PACKAGE [--json FILE]
 ```
 
-Audits manifest permissions, `<application android:permission>`, `<provider>` `readPermission`/`writePermission`, unguarded exported components, `<data>` deep-link URI schemes, and compiled `res/xml/network_security_config.xml` cleartext/trust-anchor policies. Supports plain APKs, split XAPKs, and manifest-less APEX DEX JARs.
+Audits manifest permissions, `<application android:permission>`, `<provider>` `readPermission`/`writePermission`, unguarded exported components, `<data>` deep-link URI schemes, `resources.arsc`-resolved `network_security_config.xml` (including R8-shrunk `res/*.xml` paths), and v1/v2/v3/v3.1/Source-Stamp signing metadata (signer SHA-256 digests, v3 proof-of-rotation lineage, v1-only risk). Supports plain APKs, split XAPKs, manifest-less APEX DEX JARs, and ART `.vdex`/`.odex` containers.
 
 ### `android hardening`
 

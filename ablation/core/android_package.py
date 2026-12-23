@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import struct
 import zipfile
@@ -10,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
 
-from ablation.core.apk_parser import APKParser, axml_to_xml, decode_axml
+from ablation.core.apk_parser import APKParser, axml_to_xml, decode_axml, parse_oat, parse_vdex
 
 
 @dataclass
@@ -58,6 +59,8 @@ class AndroidPackage:
         self._apk_names: List[str] = []
         self._manifest: Dict = {}
         self._is_dex_jar: bool = False
+        self._art_metadata: Optional[Dict] = None
+        self._art_zip_bytes: Optional[bytes] = None
 
     @classmethod
     def from_path(cls, path: str | Path, max_apk_bytes: int = 256 * 1024 * 1024) -> "AndroidPackage":
@@ -66,6 +69,26 @@ class AndroidPackage:
             raise FileNotFoundError(f"Android package not found: {package_path}")
         inst = cls(package_path, max_apk_bytes=max_apk_bytes)
         try:
+            head = package_path.read_bytes()[:16] if package_path.stat().st_size <= max_apk_bytes else b""
+            if head.startswith(b"vdex") or (
+                package_path.suffix.lower() in (".odex", ".oat")
+                and (head.startswith(b"\x7fELF") or head.startswith(b"oat\n"))
+            ):
+                if package_path.stat().st_size > max_apk_bytes:
+                    raise ValueError(f"ART container exceeds the {max_apk_bytes}-byte limit")
+                raw = package_path.read_bytes()
+                parsed = parse_vdex(raw) if raw.startswith(b"vdex") else parse_oat(raw)
+                dex_blobs = parsed.pop("embedded_dex_blobs", [])
+                mem = io.BytesIO()
+                with zipfile.ZipFile(mem, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for idx, blob in enumerate(dex_blobs):
+                        dex_name = "classes.dex" if idx == 0 else f"classes{idx + 1}.dex"
+                        zf.writestr(dex_name, blob)
+                inst._art_zip_bytes = mem.getvalue()
+                inst._art_metadata = parsed
+                inst._apk_names = [package_path.name]
+                return inst
+
             inst._zf = zipfile.ZipFile(package_path, "r")
             names = inst._zf.namelist()
             if "AndroidManifest.xml" in names:
@@ -115,6 +138,10 @@ class AndroidPackage:
         return list(self._apk_names)
 
     def read_apk(self, name: str) -> bytes:
+        if self._art_zip_bytes is not None:
+            if name not in self._apk_names:
+                raise KeyError(name)
+            return self._art_zip_bytes
         if self._zf is None:
             raise ValueError("Package is closed")
         if name not in self._apk_names:
@@ -189,10 +216,18 @@ class AndroidPackage:
                 apk.close()
 
     def to_dict(self) -> dict:
-        fmt = "jar" if self._is_dex_jar else ("xapk" if self.is_xapk else "apk")
-        return {
+        if self._art_metadata is not None:
+            fmt = str(self._art_metadata.get("kind", "art"))
+        elif self._is_dex_jar:
+            fmt = "jar"
+        else:
+            fmt = "xapk" if self.is_xapk else "apk"
+        out = {
             "path": str(self.path),
             "format": fmt,
             "xapk_manifest": self.xapk_manifest,
             "apks": [record.to_dict() for record in self.inventory()],
         }
+        if self._art_metadata is not None:
+            out["art_container"] = dict(self._art_metadata)
+        return out

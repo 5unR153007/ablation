@@ -124,15 +124,55 @@ def audit_elf_hardening(data: bytes, name: str = "library.so") -> Dict[str, Any]
     }
 
 
-def _audit_network_security_configs(apk: APKParser) -> List[Dict[str, Any]]:
-    """Decode any embedded network-security-config binary XML files inside res/xml/."""
+_NSC_UTF16 = "network-security-config".encode("utf-16-le")
+
+
+def _audit_network_security_configs(
+    apk: APKParser,
+    manifest_nsc_ref: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Decode network-security-config binary XMLs, resolving resources.arsc & R8-shrunk res/*.xml."""
     import xml.etree.ElementTree as ET
     from ablation.core.apk_parser import axml_to_xml
 
+    all_entries = apk.namelist()
+    entry_set = set(all_entries)
+    candidate_entries: List[str] = []
+    seen: set = set()
+
+    # 1. Exact resource-ID resolution via resources.arsc (handles R8-shrunk paths like res/eY.xml)
+    if manifest_nsc_ref:
+        for resolved_path in apk.resolve_resource(manifest_nsc_ref):
+            if resolved_path in entry_set and resolved_path not in seen:
+                candidate_entries.append(resolved_path)
+                seen.add(resolved_path)
+
+    # 2. Conventional res/xml/*.xml paths
+    for entry in all_entries:
+        if entry.startswith("res/xml/") and entry.endswith(".xml") and entry not in seen:
+            candidate_entries.append(entry)
+            seen.add(entry)
+
+    # 3. Fast raw-buffer fallback over R8-shrunk res/*.xml when manifest declares a config
+    #    or no res/xml/ config was matched yet
+    if manifest_nsc_ref and not any(e not in seen for e in candidate_entries):
+        for entry in all_entries:
+            if (
+                entry.startswith("res/")
+                and entry.endswith(".xml")
+                and entry not in seen
+                and not entry.startswith("res/xml/")
+            ):
+                try:
+                    raw = apk.read_file(entry, max_size=256 * 1024)
+                except Exception:
+                    continue
+                if b"network-security-config" in raw or _NSC_UTF16 in raw:
+                    candidate_entries.append(entry)
+                    seen.add(entry)
+
     configs: List[Dict[str, Any]] = []
-    for entry in apk.namelist():
-        if not (entry.startswith("res/xml/") and entry.endswith(".xml")):
-            continue
+    for entry in candidate_entries:
         try:
             raw = apk.read_file(entry, max_size=1024 * 1024)
             xml_text = axml_to_xml(raw) if raw[:2] == b"\x03\x00" else raw.decode("utf-8", errors="ignore")
@@ -180,17 +220,21 @@ def _audit_network_security_configs(apk: APKParser) -> List[Dict[str, Any]]:
 
 
 def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
-    """Extract manifest security posture, deep links, network config, and unguarded exports."""
+    """Extract manifest security posture, signing block, deep links, network config, and unguarded exports."""
     apks: List[Dict[str, Any]] = []
+    art_meta = getattr(package, "_art_metadata", None)
     for apk in package.iter_apks():
         try:
             if "AndroidManifest.xml" not in apk.namelist():
-                apks.append({
+                rec: Dict[str, Any] = {
                     "apk_name": apk._path.name,
                     "package": Path(apk._path.name).stem,
-                    "dex_only_jar": True,
+                    "dex_only_jar": not bool(art_meta),
                     "dex_files": [n for n in apk.namelist() if n.startswith("classes") and n.endswith(".dex")],
-                })
+                }
+                if art_meta:
+                    rec["art_container"] = dict(art_meta)
+                apks.append(rec)
                 continue
             mf = apk.parse_manifest()
             exported = mf.exported_components()
@@ -215,7 +259,9 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
                 for comp in exported
                 if comp.data_uris
             ]
-            nsc = _audit_network_security_configs(apk)
+            nsc_resolved = apk.resolve_resource(mf.network_security_config) if mf.network_security_config else []
+            nsc = _audit_network_security_configs(apk, manifest_nsc_ref=mf.network_security_config)
+            signing = apk.parse_signing_block()
             apks.append({
                 "apk_name": apk._path.name,
                 "package": mf.package,
@@ -228,7 +274,9 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
                 "uses_cleartext_traffic": mf.uses_cleartext_traffic,
                 "application_permission": mf.application_permission,
                 "network_security_config": mf.network_security_config,
+                "network_security_config_resolved": nsc_resolved,
                 "network_security_configs": nsc,
+                "signing": signing,
                 "permission_count": len(mf.permissions),
                 "dangerous_permissions": mf.dangerous_permissions(),
                 "exported_total": len(exported),
@@ -247,9 +295,15 @@ def audit_apk_manifest(package: AndroidPackage) -> Dict[str, Any]:
             })
         finally:
             apk.close()
+    if art_meta:
+        fmt = str(art_meta.get("kind", "art"))
+    elif getattr(package, "_is_dex_jar", False):
+        fmt = "jar"
+    else:
+        fmt = "xapk" if package.is_xapk else "apk"
     return {
         "path": str(package.path),
-        "format": "jar" if getattr(package, "_is_dex_jar", False) else ("xapk" if package.is_xapk else "apk"),
+        "format": fmt,
         "apks": apks,
     }
 

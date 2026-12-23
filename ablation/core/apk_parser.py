@@ -856,6 +856,425 @@ def _parse_dex(data: bytes, filename: str = "classes.dex") -> DEXFile:
     )
 
 
+# ── resources.arsc (RES_TABLE_TYPE) parser ───────────────────────────────────
+
+_CHUNK_TABLE = 0x0002
+_CHUNK_TABLE_PACKAGE = 0x0200
+_CHUNK_TABLE_TYPE = 0x0201
+_FLAG_SPARSE = 0x01
+_FLAG_OFFSET16 = 0x02
+_ENTRY_FLAG_COMPLEX = 0x0001
+_ENTRY_FLAG_COMPACT = 0x0008
+
+
+def _res_read_utf8_len(data: bytes, off: int) -> Tuple[int, int]:
+    if off >= len(data):
+        return 0, off
+    b = data[off]
+    off += 1
+    if b & 0x80 and off < len(data):
+        val = ((b & 0x7F) << 8) | data[off]
+        return val, off + 1
+    return b, off
+
+
+def _res_read_string_pool(data: bytes, base: int) -> Tuple[List[str], int]:
+    """Parse an Android ResStringPool chunk (used by both AXML and resources.arsc)."""
+    header_size = struct.unpack_from("<H", data, base + 2)[0]
+    chunk_size = struct.unpack_from("<I", data, base + 4)[0]
+    string_count = struct.unpack_from("<I", data, base + 8)[0]
+    flags = struct.unpack_from("<I", data, base + 16)[0]
+    strings_start = struct.unpack_from("<I", data, base + 20)[0]
+    if header_size < 28 or chunk_size < header_size or base + chunk_size > len(data):
+        raise ValueError("Invalid ResStringPool bounds")
+    offsets_base = base + header_size
+    strings_base = base + strings_start
+    utf8 = bool(flags & _FLAG_UTF8)
+    strings: List[str] = []
+    n = len(data)
+    for i in range(string_count):
+        off_idx = offsets_base + i * 4
+        if off_idx + 4 > n:
+            strings.append("")
+            continue
+        rel_off = struct.unpack_from("<I", data, off_idx)[0]
+        abs_off = strings_base + rel_off
+        if abs_off >= n:
+            strings.append("")
+            continue
+        if utf8:
+            _, p = _res_read_utf8_len(data, abs_off)
+            byte_len, p = _res_read_utf8_len(data, p)
+            strings.append(data[p:min(n, p + byte_len)].decode("utf-8", errors="replace"))
+        else:
+            if abs_off + 2 > n:
+                strings.append("")
+                continue
+            c0 = struct.unpack_from("<H", data, abs_off)[0]
+            p = abs_off + 2
+            if c0 & 0x8000 and p + 2 <= n:
+                c1 = struct.unpack_from("<H", data, p)[0]
+                length = ((c0 & 0x7FFF) << 16) | c1
+                p += 2
+            else:
+                length = c0
+            strings.append(data[p:min(n, p + length * 2)].decode("utf-16-le", errors="replace"))
+    return strings, base + chunk_size
+
+
+def parse_resources_arsc(data: bytes) -> Dict[int, List[str]]:
+    """Resolve string-typed resource IDs (0x7fTTNNNN) from an Android resources.arsc table."""
+    if len(data) < 12:
+        return {}
+    ctype, hsz, csize = struct.unpack_from("<HHI", data, 0)
+    if ctype != _CHUNK_TABLE or hsz < 12:
+        return {}
+    end = min(len(data), csize)
+    pos = hsz
+    global_strings: List[str] = []
+    resolved: Dict[int, List[str]] = {}
+
+    while pos + 8 <= end:
+        sub_type, sub_hsz, sub_size = struct.unpack_from("<HHI", data, pos)
+        if sub_size < 8 or pos + sub_size > end:
+            break
+        if sub_type == _CHUNK_STRING_POOL and not global_strings:
+            try:
+                global_strings, _ = _res_read_string_pool(data, pos)
+            except ValueError:
+                pass
+        elif sub_type == _CHUNK_TABLE_PACKAGE and sub_hsz >= 284:
+            pkg_id = struct.unpack_from("<I", data, pos + 8)[0] & 0xFF
+            pkg_end = pos + sub_size
+            p = pos + sub_hsz
+            while p + 8 <= pkg_end:
+                t_type, t_hsz, t_size = struct.unpack_from("<HHI", data, p)
+                if t_size < 8 or p + t_size > pkg_end:
+                    break
+                if t_type == _CHUNK_TABLE_TYPE and t_hsz >= 20 and global_strings:
+                    type_id = data[p + 8]
+                    t_flags = data[p + 9]
+                    entry_count, entries_start = struct.unpack_from("<II", data, p + 12)
+                    t_end = p + t_size
+                    off_base = p + t_hsz
+                    entry_base = p + entries_start
+                    is_sparse = bool(t_flags & _FLAG_SPARSE)
+                    is_off16 = bool(t_flags & _FLAG_OFFSET16)
+                    for i in range(entry_count):
+                        if is_sparse:
+                            if off_base + (i + 1) * 4 > t_end:
+                                break
+                            e_idx, e_off16 = struct.unpack_from("<HH", data, off_base + i * 4)
+                            if e_off16 == 0xFFFF:
+                                continue
+                            ep = entry_base + e_off16 * 4
+                        elif is_off16:
+                            if off_base + (i + 1) * 2 > t_end:
+                                break
+                            e_off16 = struct.unpack_from("<H", data, off_base + i * 2)[0]
+                            if e_off16 == 0xFFFF:
+                                continue
+                            e_idx = i
+                            ep = entry_base + e_off16 * 4
+                        else:
+                            if off_base + (i + 1) * 4 > t_end:
+                                break
+                            e_off = struct.unpack_from("<I", data, off_base + i * 4)[0]
+                            if e_off == 0xFFFFFFFF:
+                                continue
+                            e_idx = i
+                            ep = entry_base + e_off
+                        if ep + 8 > t_end:
+                            continue
+                        w0, e_flags = struct.unpack_from("<HH", data, ep)
+                        if e_flags & _ENTRY_FLAG_COMPACT:
+                            val_type = (e_flags >> 8) & 0xFF
+                            val_data = struct.unpack_from("<I", data, ep + 4)[0]
+                        elif e_flags & _ENTRY_FLAG_COMPLEX:
+                            continue
+                        else:
+                            vpos = ep + w0
+                            if w0 < 8 or vpos + 8 > t_end:
+                                continue
+                            val_type = data[vpos + 3]
+                            val_data = struct.unpack_from("<I", data, vpos + 4)[0]
+                        if val_type == _AVAL_STRING and val_data < len(global_strings):
+                            res_id = (pkg_id << 24) | (type_id << 16) | e_idx
+                            s = global_strings[val_data]
+                            bucket = resolved.setdefault(res_id, [])
+                            if s not in bucket:
+                                bucket.append(s)
+                p += t_size
+        pos += sub_size
+    return resolved
+
+
+# ── APK Signing Block (v2 / v3 / v3.1 / Source Stamp) parser ─────────────────
+
+_APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+_SIG_V2_ID = 0x7109871A
+_SIG_V3_ID = 0xF05368C0
+_SIG_V31_ID = 0x1B93AD61
+_SOURCE_STAMP_V1_ID = 0x2B09189E
+_SOURCE_STAMP_V2_ID = 0x6DFF800D
+_V3_PROOF_OF_ROTATION_ATTR_ID = 0x3BA06F8C
+
+
+def _read_len_prefixed(buf: bytes, pos: int) -> Tuple[bytes, int]:
+    if pos + 4 > len(buf):
+        raise ValueError("Truncated length-prefixed APK signing block")
+    length = struct.unpack_from("<I", buf, pos)[0]
+    end = pos + 4 + length
+    if end > len(buf):
+        raise ValueError("Out-of-bounds length-prefixed APK signing block")
+    return buf[pos + 4:end], end
+
+
+def _parse_sig_scheme_signers(payload: bytes, *, is_v3: bool) -> Tuple[List[str], bool, List[Tuple[int, int]]]:
+    import hashlib
+
+    cert_hashes: List[str] = []
+    has_lineage = False
+    sdk_ranges: List[Tuple[int, int]] = []
+    try:
+        signers_seq, _ = _read_len_prefixed(payload, 0)
+        pos = 0
+        while pos < len(signers_seq):
+            signer, pos = _read_len_prefixed(signers_seq, pos)
+            signed_data, _ = _read_len_prefixed(signer, 0)
+            spos = 0
+            _, spos = _read_len_prefixed(signed_data, spos)  # digests
+            certs_seq, spos = _read_len_prefixed(signed_data, spos)
+            cpos = 0
+            while cpos < len(certs_seq):
+                cert_der, cpos = _read_len_prefixed(certs_seq, cpos)
+                if cert_der:
+                    h = hashlib.sha256(cert_der).hexdigest()
+                    if h not in cert_hashes:
+                        cert_hashes.append(h)
+            if is_v3 and spos + 8 <= len(signed_data):
+                min_sdk, max_sdk = struct.unpack_from("<II", signed_data, spos)
+                sdk_ranges.append((min_sdk, max_sdk))
+                spos += 8
+            if spos + 4 <= len(signed_data):
+                attrs_seq, _ = _read_len_prefixed(signed_data, spos)
+                apos = 0
+                while apos < len(attrs_seq):
+                    attr, apos = _read_len_prefixed(attrs_seq, apos)
+                    if len(attr) >= 4:
+                        attr_id = struct.unpack_from("<I", attr, 0)[0]
+                        if attr_id == _V3_PROOF_OF_ROTATION_ATTR_ID:
+                            has_lineage = True
+    except ValueError:
+        pass
+    return cert_hashes, has_lineage, sdk_ranges
+
+
+def parse_apk_signing_block(data: bytes, zip_names: Optional[List[str]] = None) -> Dict:
+    """Inspect APK v1 JAR signature files and v2/v3/v3.1/Source-Stamp APK Signing Block."""
+    schemes: List[str] = []
+    signer_sha256: List[str] = []
+    has_v3_lineage = False
+    has_source_stamp = False
+    v3_sdk_ranges: List[Dict[str, int]] = []
+    block_ids: List[str] = []
+
+    if zip_names is not None:
+        has_v1 = any(
+            n.startswith("META-INF/") and n.upper().endswith((".RSA", ".DSA", ".EC"))
+            for n in zip_names
+        )
+        if has_v1:
+            schemes.append("v1")
+
+    eocd = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if eocd >= 0 and eocd + 20 <= len(data):
+        cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
+        if cd_off >= 32 and cd_off <= len(data) and data[cd_off - 16:cd_off] == _APK_SIG_BLOCK_MAGIC:
+            sz_footer = struct.unpack_from("<Q", data, cd_off - 24)[0]
+            blk_start = cd_off - sz_footer - 8
+            if blk_start >= 0 and blk_start + 8 <= cd_off - 24:
+                sz_header = struct.unpack_from("<Q", data, blk_start)[0]
+                if sz_header == sz_footer:
+                    pos = blk_start + 8
+                    end = cd_off - 24
+                    while pos + 12 <= end:
+                        pair_len = struct.unpack_from("<Q", data, pos)[0]
+                        if pair_len < 4 or pos + 8 + pair_len > end:
+                            break
+                        pair_id = struct.unpack_from("<I", data, pos + 8)[0]
+                        val = data[pos + 12:pos + 8 + pair_len]
+                        block_ids.append(f"{pair_id:#010x}")
+                        if pair_id == _SIG_V2_ID:
+                            if "v2" not in schemes:
+                                schemes.append("v2")
+                            hashes, _, _ = _parse_sig_scheme_signers(val, is_v3=False)
+                            for h in hashes:
+                                if h not in signer_sha256:
+                                    signer_sha256.append(h)
+                        elif pair_id == _SIG_V3_ID:
+                            if "v3" not in schemes:
+                                schemes.append("v3")
+                            hashes, lineage, ranges = _parse_sig_scheme_signers(val, is_v3=True)
+                            for h in hashes:
+                                if h not in signer_sha256:
+                                    signer_sha256.append(h)
+                            if lineage:
+                                has_v3_lineage = True
+                            for lo, hi in ranges:
+                                v3_sdk_ranges.append({"min_sdk": lo, "max_sdk": hi})
+                        elif pair_id == _SIG_V31_ID:
+                            if "v3.1" not in schemes:
+                                schemes.append("v3.1")
+                            hashes, lineage, ranges = _parse_sig_scheme_signers(val, is_v3=True)
+                            for h in hashes:
+                                if h not in signer_sha256:
+                                    signer_sha256.append(h)
+                            if lineage:
+                                has_v3_lineage = True
+                            for lo, hi in ranges:
+                                v3_sdk_ranges.append({"min_sdk": lo, "max_sdk": hi})
+                        elif pair_id in (_SOURCE_STAMP_V1_ID, _SOURCE_STAMP_V2_ID):
+                            has_source_stamp = True
+                        pos += 8 + pair_len
+
+    v1_only_risk = ("v1" in schemes) and not any(s in schemes for s in ("v2", "v3", "v3.1"))
+    return {
+        "schemes": schemes,
+        "signer_sha256": signer_sha256,
+        "has_v3_lineage": has_v3_lineage,
+        "has_source_stamp": has_source_stamp,
+        "v1_only_risk": v1_only_risk,
+        "v3_sdk_ranges": v3_sdk_ranges,
+        "block_ids": block_ids,
+    }
+
+
+# ── ART VDEX / OAT (.vdex / .odex / .oat) container parsers ──────────────────
+
+_VDEX_SECTION_NAMES = {
+    0: "checksums",
+    1: "dex_files",
+    2: "verifier_deps",
+    3: "type_lookup_table",
+}
+_OAT_ISA_NAMES = {
+    0: "none",
+    1: "arm",
+    2: "arm64",
+    3: "thumb2",
+    4: "x86",
+    5: "x86_64",
+    6: "mips",
+    7: "mips64",
+    8: "riscv64",
+}
+
+
+def _carve_embedded_dex(data: bytes) -> List[Tuple[int, bytes]]:
+    """Extract validated embedded standard DEX payloads (dex\\n035..041) from an ART container."""
+    found: List[Tuple[int, bytes]] = []
+    n = len(data)
+    pos = 0
+    while pos < n:
+        idx = data.find(b"dex\n0", pos)
+        if idx < 0 or idx + 112 > n:
+            break
+        if data[idx + 7:idx + 8] == b"\x00":
+            file_size = struct.unpack_from("<I", data, idx + 32)[0]
+            header_size = struct.unpack_from("<I", data, idx + 36)[0]
+            endian = struct.unpack_from("<I", data, idx + 40)[0]
+            if (
+                endian == _DEX_ENDIAN_CONST
+                and header_size in (0x70, 0x78)
+                and header_size <= file_size <= n - idx
+            ):
+                found.append((idx, data[idx:idx + file_size]))
+                pos = idx + file_size
+                continue
+        pos = idx + 4
+    return found
+
+
+def parse_vdex(data: bytes) -> Dict:
+    """Parse an Android ART .vdex header (v019/v021/v027), sections, and embedded DEX payloads."""
+    if len(data) < 16 or data[:4] != b"vdex":
+        raise ValueError("Not an Android VDEX file")
+    version = data[4:8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    sections: List[Dict[str, int | str]] = []
+    dex_checksums: List[str] = []
+    if version >= "027" and len(data) >= 12:
+        num_sections = struct.unpack_from("<I", data, 8)[0]
+        if num_sections <= 64 and 12 + num_sections * 12 <= len(data):
+            for i in range(num_sections):
+                kind, s_off, s_size = struct.unpack_from("<III", data, 12 + i * 12)
+                sections.append({
+                    "kind": _VDEX_SECTION_NAMES.get(kind, f"section_{kind}"),
+                    "offset": s_off,
+                    "size": s_size,
+                })
+                if kind == 0 and s_size >= 4 and s_off + s_size <= len(data):
+                    for c_off in range(s_off, s_off + (s_size - (s_size % 4)), 4):
+                        val = struct.unpack_from("<I", data, c_off)[0]
+                        dex_checksums.append(f"{val:#010x}")
+    dex_blobs = _carve_embedded_dex(data)
+    return {
+        "kind": "vdex",
+        "version": version,
+        "size_bytes": len(data),
+        "sections": sections,
+        "dex_checksums": dex_checksums,
+        "embedded_dex_offsets": [off for off, _ in dex_blobs],
+        "embedded_dex_blobs": [blob for _, blob in dex_blobs],
+    }
+
+
+def parse_oat(data: bytes) -> Dict:
+    """Parse an Android ART .odex/.oat ELF wrapper or raw oat\\n header and embedded DEX files."""
+    oat_off = data.find(b"oat\n")
+    if oat_off < 0 or oat_off + 84 > len(data):
+        raise ValueError("Not an Android OAT/ODEX file")
+    version = data[oat_off + 4:oat_off + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    isa_id = struct.unpack_from("<I", data, oat_off + 12)[0]
+    dex_count = struct.unpack_from("<I", data, oat_off + 20)[0]
+    kv_store: Dict[str, str] = {}
+    # Key-value store size is the last uint32 of the fixed OAT header (+72 on OAT 281, +80/+76/+68 on earlier OAT)
+    for kv_len_off in (oat_off + 72, oat_off + 80, oat_off + 76, oat_off + 68):
+        if kv_len_off + 4 > len(data):
+            continue
+        kv_size = struct.unpack_from("<I", data, kv_len_off)[0]
+        if 4 <= kv_size <= 65536 and kv_len_off + 4 + kv_size <= len(data):
+            raw_kv = data[kv_len_off + 4:kv_len_off + 4 + kv_size]
+            parts = raw_kv.split(b"\x00")
+            candidate: Dict[str, str] = {}
+            valid_keys = {"compiler-filter", "dex2oat-cmdline", "classpath", "bootclasspath", "pic", "debuggable", "apex-versions"}
+            i = 0
+            while i + 1 < len(parts):
+                k = parts[i].decode("ascii", errors="ignore")
+                if not k:
+                    i += 1
+                    continue
+                v = parts[i + 1].decode("utf-8", errors="ignore")
+                if all(32 <= ord(ch) < 127 for ch in k):
+                    candidate[k] = v
+                i += 2
+            if valid_keys & set(candidate.keys()):
+                kv_store = candidate
+                break
+    dex_blobs = _carve_embedded_dex(data)
+    return {
+        "kind": "oat",
+        "version": version,
+        "isa": _OAT_ISA_NAMES.get(isa_id, f"isa_{isa_id}"),
+        "oat_header_offset": oat_off,
+        "declared_dex_count": dex_count,
+        "size_bytes": len(data),
+        "key_value_store": kv_store,
+        "embedded_dex_offsets": [off for off, _ in dex_blobs],
+        "embedded_dex_blobs": [blob for _, blob in dex_blobs],
+    }
+
+
 # ── APKParser public API ──────────────────────────────────────────────────────
 
 class APKParser:
@@ -872,6 +1291,8 @@ class APKParser:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._zf: Optional[zipfile.ZipFile] = None
+        self._raw_bytes: Optional[bytes] = None
+        self._arsc_cache: Optional[Dict[int, List[str]]] = None
 
     @classmethod
     def from_path(cls, path: str | Path) -> "APKParser":
@@ -888,6 +1309,7 @@ class APKParser:
         import io
 
         inst = cls(Path(name))
+        inst._raw_bytes = data
         inst._zf = zipfile.ZipFile(io.BytesIO(data), "r")
         return inst
 
@@ -901,13 +1323,43 @@ class APKParser:
     def __exit__(self, *_) -> None:
         self.close()
 
-    # ── manifest ──────────────────────────────────────────────────────────────
+    # ── manifest & resources & signing ───────────────────────────────────────
 
     def parse_manifest(self) -> ManifestInfo:
         """Parse AndroidManifest.xml and return a ManifestInfo."""
         raw = self.read_file("AndroidManifest.xml")
         tree = _parse_axml(raw)
         return _build_manifest(tree)
+
+    def resolve_resource(self, ref: Optional[str]) -> List[str]:
+        """Resolve an Android @0x7fTTNNNN resource ID via resources.arsc."""
+        if not ref:
+            return []
+        text = ref.strip()
+        if text.startswith("@"):
+            text = text[1:]
+        try:
+            res_id = int(text, 16) if text.lower().startswith("0x") else int(text, 16)
+        except ValueError:
+            return []
+        if self._arsc_cache is None:
+            if "resources.arsc" in self.namelist():
+                try:
+                    self._arsc_cache = parse_resources_arsc(self.read_file("resources.arsc", max_size=64 * 1024 * 1024))
+                except Exception:
+                    self._arsc_cache = {}
+            else:
+                self._arsc_cache = {}
+        return list(self._arsc_cache.get(res_id, []))
+
+    def parse_signing_block(self) -> Dict:
+        """Inspect v1/v2/v3/v3.1/Source-Stamp signing metadata for this APK."""
+        raw = self._raw_bytes
+        if raw is None and self._path.is_file():
+            raw = self._path.read_bytes()
+        if raw is None:
+            return parse_apk_signing_block(b"", self.namelist())
+        return parse_apk_signing_block(raw, self.namelist())
 
     # ── DEX ───────────────────────────────────────────────────────────────────
 
