@@ -1278,6 +1278,85 @@ def test_wave7_cfi_scs_memtag_apex_vintf_and_init_rc(tmp_path):
     assert not srep["priv_untrusted_rules"]
 
 
+def test_wave9_aconfig_kconfig_and_erofs(tmp_path):
+    import gzip
+    import struct
+    from ablation.core.apk_parser import parse_aconfig_flags_pb, parse_erofs_superblock
+    from ablation.analyzers.android_audit import audit_aconfig_flags, audit_kernel_config
+
+    # 1. Synthetic Android aconfig_flags.pb with 2 flags (1 ENABLED READ_ONLY, 1 DISABLED READ_WRITE)
+    def _str_field(fnum: int, text: str) -> bytes:
+        b = text.encode("utf-8")
+        return bytes([(fnum << 3) | 2, len(b)]) + b
+
+    flag1 = (
+        _str_field(1, "android.security.flag")
+        + _str_field(2, "enable_mte_hardening")
+        + _str_field(3, "security")
+        + b"\x30\x01\x38\x01"  # state=ENABLED(1), perm=READ_ONLY(1)
+        + _str_field(11, "system")
+    )
+    flag2 = (
+        _str_field(1, "android.media.flag")
+        + _str_field(2, "experimental_codec")
+        + _str_field(3, "media")
+        + b"\x30\x02\x38\x02"  # state=DISABLED(2), perm=READ_WRITE(2)
+        + _str_field(11, "vendor")
+    )
+    pb_bytes = (
+        bytes([(1 << 3) | 2, len(flag1)]) + flag1
+        + bytes([(1 << 3) | 2, len(flag2)]) + flag2
+    )
+    parsed = parse_aconfig_flags_pb(pb_bytes)
+    assert len(parsed) == 2
+    assert parsed[0]["state"] == "ENABLED" and parsed[0]["permission"] == "READ_ONLY"
+    assert parsed[1]["state"] == "DISABLED" and parsed[1]["permission"] == "READ_WRITE"
+    pb_file = tmp_path / "aconfig_flags.pb"
+    pb_file.write_bytes(pb_bytes)
+    arep = audit_aconfig_flags(pb_file)
+    assert arep["total_flags"] == 2
+    assert arep["enabled"] == 1 and arep["disabled"] == 1
+    assert arep["read_write"] == 1 and arep["security_related_count"] == 1
+
+    # 2. Synthetic gzipped /proc/config.gz hardening audit
+    kcfg = (
+        "# Linux/arm64 6.1.172 Kernel Configuration\n"
+        "CONFIG_CFI_CLANG=y\n"
+        "# CONFIG_CFI_PERMISSIVE is not set\n"
+        "CONFIG_SHADOW_CALL_STACK=y\n"
+        "CONFIG_ARM64_PTR_AUTH=y\n"
+        "# CONFIG_DEVMEM is not set\n"
+        "CONFIG_SECURITY_SELINUX=y\n"
+        "CONFIG_SECURITY_SELINUX_DEVELOP=y\n"
+    )
+    gz_path = tmp_path / "config.gz"
+    gz_path.write_bytes(gzip.compress(kcfg.encode("utf-8")))
+    krep = audit_kernel_config(gz_path)
+    assert "6.1.172" in krep["kernel_release"]
+    assert krep["checks_passed"] >= 6
+    failed_opts = {c["option"] for c in krep["failed_checks"]}
+    assert "CONFIG_SECURITY_SELINUX_DEVELOP" in failed_opts
+    assert "CONFIG_CFI_CLANG" not in failed_opts
+
+    # 3. Synthetic EROFS image with compact root inode & flat dirent listing
+    img = bytearray(8192)
+    # Superblock at 1024: magic=0xE0F5E1E2, blkszbits=12 (4096), root_nid=0, inos=2, blocks=2, meta_blkaddr=1
+    struct.pack_into("<IIIBBH", img, 1024, 0xE0F5E1E2, 0, 0, 12, 0, 0)
+    struct.pack_into("<QQIIII", img, 1024 + 16, 2, 0, 0, 2, 1, 0)
+    img[1024 + 64:1024 + 74] = b"apex_erofs"
+    # Compact root inode at block 1 (4096): i_format=0x0004 (version=0, datalayout=2 inline), i_size=32
+    name_bytes = b"lib64\x00"
+    dirent = struct.pack("<QHB", 1, 12, 2) + b"\x00" + name_bytes
+    struct.pack_into("<H", img, 4096, 0x0004)
+    struct.pack_into("<II", img, 4096 + 8, len(dirent), 0)
+    img[4096 + 32:4096 + 32 + len(dirent)] = dirent
+    erofs = parse_erofs_superblock(bytes(img))
+    assert erofs["filesystem"] == "erofs"
+    assert erofs["volume_name"] == "apex_erofs"
+    assert erofs["block_size"] == 4096
+    assert erofs["root_entries"][0]["name"] == "lib64"
+
+
 def test_android_trace_cli_uses_mapper(monkeypatch, capsys):
     import ablation.cli as cli
     import ablation.core.android_package as package_module

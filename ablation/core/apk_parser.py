@@ -1369,6 +1369,168 @@ def parse_apex_manifest_pb(data: bytes) -> Dict:
     return out
 
 
+_ACONFIG_STATES = {1: "ENABLED", 2: "DISABLED"}
+_ACONFIG_PERMS = {1: "READ_ONLY", 2: "READ_WRITE"}
+_ACONFIG_PURPOSES = {1: "FEATURE", 2: "BUGFIX"}
+
+
+def _parse_single_aconfig_flag(msg: bytes) -> Dict:
+    pos = 0
+    n = len(msg)
+    out: Dict = {
+        "package": "",
+        "name": "",
+        "namespace": "",
+        "description": "",
+        "bugs": [],
+        "state": "UNKNOWN",
+        "permission": "UNKNOWN",
+        "is_fixed_read_only": False,
+        "is_exported": False,
+        "container": "",
+        "purpose": "",
+    }
+    while pos < n:
+        try:
+            tag, pos = _pb_read_varint(msg, pos)
+        except ValueError:
+            break
+        fnum = tag >> 3
+        wtype = tag & 0x7
+        if wtype == 0:
+            val, pos = _pb_read_varint(msg, pos)
+            if fnum == 6:
+                out["state"] = _ACONFIG_STATES.get(val, f"STATE_{val}")
+            elif fnum == 7:
+                out["permission"] = _ACONFIG_PERMS.get(val, f"PERM_{val}")
+            elif fnum == 9:
+                out["is_fixed_read_only"] = bool(val)
+            elif fnum == 10:
+                out["is_exported"] = bool(val)
+            elif fnum == 13:
+                out["purpose"] = _ACONFIG_PURPOSES.get(val, f"PURPOSE_{val}")
+        elif wtype == 1:
+            pos += 8
+        elif wtype == 2:
+            ln, pos = _pb_read_varint(msg, pos)
+            if pos + ln > n:
+                break
+            raw = msg[pos:pos + ln]
+            pos += ln
+            if fnum in (1, 2, 3, 4, 5, 11):
+                txt = raw.decode("utf-8", errors="replace")
+                if fnum == 1:
+                    out["package"] = txt
+                elif fnum == 2:
+                    out["name"] = txt
+                elif fnum == 3:
+                    out["namespace"] = txt
+                elif fnum == 4:
+                    out["description"] = txt
+                elif fnum == 5:
+                    out["bugs"].append(txt)
+                elif fnum == 11:
+                    out["container"] = txt
+        elif wtype == 5:
+            pos += 4
+        else:
+            break
+    return out
+
+
+def parse_aconfig_flags_pb(data: bytes) -> List[Dict]:
+    """Decode an Android 14-17 aconfig_flags.pb protobuf (parsed_flags) with zero external deps."""
+    pos = 0
+    n = len(data)
+    flags: List[Dict] = []
+    while pos < n:
+        try:
+            tag, pos = _pb_read_varint(data, pos)
+        except ValueError:
+            break
+        fnum = tag >> 3
+        wtype = tag & 0x7
+        if wtype == 2:
+            ln, pos = _pb_read_varint(data, pos)
+            if pos + ln > n:
+                break
+            if fnum == 1:
+                flags.append(_parse_single_aconfig_flag(data[pos:pos + ln]))
+            pos += ln
+        elif wtype == 0:
+            _, pos = _pb_read_varint(data, pos)
+        elif wtype == 1:
+            pos += 8
+        elif wtype == 5:
+            pos += 4
+        else:
+            break
+    return flags
+
+
+def parse_erofs_superblock(img: bytes) -> Dict:
+    """Parse an EROFS (0xE0F5E1E2) superblock and list flat/uncompressed root directory entries."""
+    if len(img) < 1152 or struct.unpack_from("<I", img, 1024)[0] != 0xE0F5E1E2:
+        raise ValueError("Not an EROFS image")
+    sb = img[1024:1152]
+    checksum, feat_compat, blkszbits, ext_slots, root_nid = struct.unpack_from("<IIBBH", sb, 4)
+    inos, build_time, build_time_nsec, blocks, meta_blkaddr, xattr_blkaddr = struct.unpack_from("<QQIIII", sb, 16)
+    volume_name = sb[64:80].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    feat_incompat = struct.unpack_from("<I", sb, 80)[0]
+    block_size = 1 << blkszbits if 9 <= blkszbits <= 16 else 4096
+
+    # Walk uncompressed/flat root directory block when inode layout is plain (0 or 2)
+    root_entries: List[Dict] = []
+    try:
+        inode_off = meta_blkaddr * block_size + root_nid * 32
+        if inode_off + 32 <= len(img):
+            i_format = struct.unpack_from("<H", img, inode_off)[0]
+            version = i_format & 1
+            datalayout = (i_format >> 1) & 7
+            if version == 0:  # compact 32-byte inode
+                i_size, raw_blkaddr = struct.unpack_from("<II", img, inode_off + 8)
+                inline_off = inode_off + 32
+            else:  # extended 64-byte inode
+                i_size = struct.unpack_from("<Q", img, inode_off + 8)[0]
+                raw_blkaddr = struct.unpack_from("<I", img, inode_off + 16)[0] if inode_off + 64 <= len(img) else 0
+                inline_off = inode_off + 64
+            dir_buf = b""
+            if datalayout == 0 and raw_blkaddr * block_size < len(img):
+                dir_buf = img[raw_blkaddr * block_size:min(len(img), raw_blkaddr * block_size + min(i_size, block_size))]
+            elif datalayout == 2 and inline_off < len(img):
+                dir_buf = img[inline_off:min(len(img), inline_off + min(i_size, block_size))]
+            if len(dir_buf) >= 12:
+                first_nameoff = struct.unpack_from("<H", dir_buf, 8)[0]
+                if 12 <= first_nameoff <= len(dir_buf) and first_nameoff % 12 == 0:
+                    count = first_nameoff // 12
+                    for idx in range(count):
+                        nid, nameoff, ftype = struct.unpack_from("<QHB", dir_buf, idx * 12)
+                        next_off = (
+                            struct.unpack_from("<H", dir_buf, (idx + 1) * 12 + 8)[0]
+                            if idx + 1 < count
+                            else len(dir_buf)
+                        )
+                        if nameoff < next_off <= len(dir_buf):
+                            name = dir_buf[nameoff:next_off].rstrip(b"\x00").decode("utf-8", errors="replace")
+                            if name and name not in (".", ".."):
+                                root_entries.append({"name": name, "nid": nid, "file_type": ftype})
+    except Exception:
+        pass
+
+    return {
+        "filesystem": "erofs",
+        "block_size": block_size,
+        "root_nid": root_nid,
+        "inodes": inos,
+        "blocks": blocks,
+        "meta_blkaddr": meta_blkaddr,
+        "volume_name": volume_name,
+        "feature_compat": feat_compat,
+        "feature_incompat": feat_incompat,
+        "root_entries": root_entries,
+    }
+
+
 def _inspect_apex_payload_img(img: bytes) -> Dict:
     fs_type = "unknown"
     if len(img) > 1084 and struct.unpack_from("<H", img, 1024 + 0x38)[0] == 0xEF53:
@@ -1401,6 +1563,7 @@ def _inspect_apex_payload_img(img: bytes) -> Dict:
                 avb["avb_release"] = release_str
 
     files: List[Dict] = []
+    erofs_info: Dict = {}
     if fs_type == "ext4":
         try:
             import io
@@ -1412,8 +1575,15 @@ def _inspect_apex_payload_img(img: bytes) -> Dict:
                     files.append({"path": node.path, "size": node.size})
         except Exception:
             pass
+    elif fs_type == "erofs":
+        try:
+            erofs_info = parse_erofs_superblock(img)
+            for re_ent in erofs_info.get("root_entries", []):
+                files.append({"path": f"/{re_ent['name']}", "size": 0})
+        except Exception:
+            pass
 
-    return {
+    out: Dict = {
         "size_bytes": len(img),
         "filesystem": fs_type,
         "avb": avb,
@@ -1421,6 +1591,9 @@ def _inspect_apex_payload_img(img: bytes) -> Dict:
         "file_count": len(files),
         "files": files,
     }
+    if erofs_info:
+        out["erofs"] = erofs_info
+    return out
 
 
 def parse_apex(

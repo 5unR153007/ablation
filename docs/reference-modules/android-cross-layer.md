@@ -200,15 +200,15 @@ Profiles a connected Android device over read-only ADB (`getprop`, `/proc/cpuinf
 ablation android apex PACKAGE [--json FILE]
 ```
 
-Audits an Android `.apex` or compressed `.capex` module container (`apex_manifest.pb` Protobuf, AVB RSA public key, v1-v3.1 APK Signing Block, inner `apex_payload.img` AVB0 vbmeta footer, zero-mount `ext4` payload file listing, and automatic ELF hardening audits of embedded `/bin/` and `/lib64/` binaries).
+Audits an Android `.apex` or compressed `.capex` module container across all 5 zero-mount layers (`apex_manifest.pb` Protobuf, AVB RSA public key, v1-v3.1 APK Signing Block, inner `apex_payload.img` AVB0 vbmeta footer, zero-mount `ext4`/`erofs` payload file listing, embedded `/bin/` and `/lib64/` ELF hardening, `/etc/aconfig_flags.pb`, `/etc/init*.rc`, and nested `/app`/`/priv-app` APKs).
 
 ### `android platform`
 
 ```bash
-ablation android platform [--vintf PATH] [--init PATH] [--selinux PATH] [--json FILE]
+ablation android platform [--vintf PATH] [--init PATH] [--selinux PATH] [--aconfig PATH] [--kconfig PATH] [--json FILE]
 ```
 
-Audits Android VINTF HAL manifest XML files (AIDL vs legacy HIDL and passthrough HALs), `init.rc` service definitions (root services without `seclabel`, POSIX capabilities, and world-writable sockets), and SELinux binary policy (`precompiled_sepolicy`), `*_service_contexts`, and `*_seapp_contexts`.
+Audits Android VINTF HAL manifest XML files (AIDL vs legacy HIDL and passthrough HALs), `init.rc` service definitions (root services without `seclabel`, POSIX capabilities, and world-writable sockets), SELinux binary policy (`precompiled_sepolicy`) / `*_service_contexts` / `*_seapp_contexts`, Android 14-17 `aconfig_flags.pb` feature flags, and Linux/Android GKI `/proc/config.gz` kernel hardening checks.
 
 ### `android xml`
 

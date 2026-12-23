@@ -507,9 +507,9 @@ def audit_adb_device(
 
 
 def audit_apex_package(path: str | Path, *, audit_payload_elfs: bool = True) -> Dict[str, Any]:
-    """Audit an Android .apex or .capex module including zero-mount ext4 payload ELF hardening."""
+    """Audit an Android .apex or .capex module across all 5 zero-mount layers (AVB, ELFs, Aconfig, init.rc, APKs)."""
     import io
-    from ablation.core.apk_parser import parse_apex
+    from ablation.core.apk_parser import parse_aconfig_flags_pb, parse_apex
 
     target = Path(path)
     if not target.is_file():
@@ -524,11 +524,49 @@ def audit_apex_package(path: str | Path, *, audit_payload_elfs: bool = True) -> 
             reader = Ext4Reader(io.BytesIO(payload_bytes), 0, len(payload_bytes))
             elf_audits: List[Dict[str, Any]] = []
             jar_files: List[str] = []
+            embedded_apks: List[Dict[str, Any]] = []
+            aconfig_summary: Dict[str, Any] = {}
+            init_services: List[Dict[str, Any]] = []
             has_lib64 = any(f["path"].startswith("/lib64/") for f in payload.get("files", []))
             for entry in payload.get("files", []):
                 fpath = entry["path"]
                 if fpath.endswith(".jar"):
                     jar_files.append(fpath)
+                    continue
+                if fpath == "/etc/aconfig_flags.pb" and 0 < entry["size"] <= 16 * 1024 * 1024:
+                    raw_pb = reader.read_file(fpath, max_bytes=16 * 1024 * 1024)
+                    if raw_pb:
+                        flags = parse_aconfig_flags_pb(raw_pb)
+                        aconfig_summary = {
+                            "total_flags": len(flags),
+                            "enabled": sum(1 for fl in flags if fl["state"] == "ENABLED"),
+                            "disabled": sum(1 for fl in flags if fl["state"] == "DISABLED"),
+                            "read_write": sum(1 for fl in flags if fl["permission"] == "READ_WRITE"),
+                            "read_only": sum(1 for fl in flags if fl["permission"] == "READ_ONLY"),
+                        }
+                    continue
+                if fpath.startswith("/etc/") and fpath.endswith(".rc") and 0 < entry["size"] <= 1024 * 1024:
+                    raw_rc = reader.read_file(fpath, max_bytes=1024 * 1024)
+                    if raw_rc:
+                        parsed_rc = _parse_init_rc_text(raw_rc.decode("utf-8", errors="replace"), Path(fpath).name)
+                        init_services.extend(parsed_rc)
+                    continue
+                if fpath.endswith(".apk") and 0 < entry["size"] <= 64 * 1024 * 1024:
+                    raw_apk = reader.read_file(fpath, max_bytes=64 * 1024 * 1024)
+                    if raw_apk:
+                        try:
+                            with APKParser.from_bytes(raw_apk, name=Path(fpath).name) as nested_apk:
+                                mf = nested_apk.parse_manifest()
+                                sig = nested_apk.parse_signing_block()
+                                embedded_apks.append({
+                                    "payload_path": fpath,
+                                    "package": mf.package,
+                                    "target_sdk": mf.target_sdk,
+                                    "unguarded_exported_count": len(mf.unguarded_exported_components()),
+                                    "signing_schemes": sig.get("schemes", []),
+                                })
+                        except Exception:
+                            pass
                     continue
                 is_target_elf = (
                     fpath.startswith("/bin/")
@@ -548,6 +586,12 @@ def audit_apex_package(path: str | Path, *, audit_payload_elfs: bool = True) -> 
             payload["jar_files"] = jar_files
             payload["elf_hardening_count"] = len(elf_audits)
             payload["elf_hardening"] = elf_audits
+            if aconfig_summary:
+                payload["aconfig"] = aconfig_summary
+            if init_services:
+                payload["init_services"] = init_services
+            if embedded_apks:
+                payload["embedded_apks"] = embedded_apks
         except Exception:
             pass
     return rep
@@ -613,6 +657,66 @@ def audit_vintf_manifests(path: str | Path) -> Dict[str, Any]:
     }
 
 
+def _parse_init_rc_text(text: str, source_name: str) -> List[Dict[str, Any]]:
+    services: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        if not tokens:
+            continue
+        head = tokens[0]
+        if head == "service" and len(tokens) >= 3:
+            if current is not None:
+                services.append(current)
+            current = {
+                "source": source_name,
+                "name": tokens[1],
+                "binary": tokens[2],
+                "user": "root",
+                "groups": [],
+                "seclabel": "",
+                "capabilities": [],
+                "sockets": [],
+                "classes": [],
+                "disabled": False,
+                "oneshot": False,
+            }
+        elif head in ("on", "import"):
+            if current is not None:
+                services.append(current)
+                current = None
+        elif current is not None:
+            if head == "user" and len(tokens) >= 2:
+                current["user"] = tokens[1]
+            elif head == "group" and len(tokens) >= 2:
+                current["groups"].extend(tokens[1:])
+            elif head == "seclabel" and len(tokens) >= 2:
+                current["seclabel"] = tokens[1]
+            elif head == "capabilities" and len(tokens) >= 2:
+                current["capabilities"].extend(tokens[1:])
+            elif head == "class" and len(tokens) >= 2:
+                current["classes"].extend(tokens[1:])
+            elif head == "disabled":
+                current["disabled"] = True
+            elif head == "oneshot":
+                current["oneshot"] = True
+            elif head == "socket" and len(tokens) >= 4:
+                current["sockets"].append({
+                    "name": tokens[1],
+                    "type": tokens[2],
+                    "perm": tokens[3],
+                    "user": tokens[4] if len(tokens) > 4 else "",
+                    "group": tokens[5] if len(tokens) > 5 else "",
+                    "seclabel": tokens[6] if len(tokens) > 6 else "",
+                })
+    if current is not None:
+        services.append(current)
+    return services
+
+
 def audit_init_rc(path: str | Path) -> Dict[str, Any]:
     """Audit Android init.rc service definitions for privilege, SELinux label, and socket posture."""
     target = Path(path)
@@ -621,64 +725,10 @@ def audit_init_rc(path: str | Path) -> Dict[str, Any]:
 
     for rcf in rc_files:
         try:
-            lines = rcf.read_text(encoding="utf-8", errors="replace").splitlines()
+            text = rcf.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
-        current: Optional[Dict[str, Any]] = None
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            tokens = line.split()
-            if not tokens:
-                continue
-            head = tokens[0]
-            if head == "service" and len(tokens) >= 3:
-                if current is not None:
-                    services.append(current)
-                current = {
-                    "source": rcf.name,
-                    "name": tokens[1],
-                    "binary": tokens[2],
-                    "user": "root",
-                    "groups": [],
-                    "seclabel": "",
-                    "capabilities": [],
-                    "sockets": [],
-                    "classes": [],
-                    "disabled": False,
-                    "oneshot": False,
-                }
-            elif head in ("on", "import"):
-                if current is not None:
-                    services.append(current)
-                    current = None
-            elif current is not None:
-                if head == "user" and len(tokens) >= 2:
-                    current["user"] = tokens[1]
-                elif head == "group" and len(tokens) >= 2:
-                    current["groups"].extend(tokens[1:])
-                elif head == "seclabel" and len(tokens) >= 2:
-                    current["seclabel"] = tokens[1]
-                elif head == "capabilities" and len(tokens) >= 2:
-                    current["capabilities"].extend(tokens[1:])
-                elif head == "class" and len(tokens) >= 2:
-                    current["classes"].extend(tokens[1:])
-                elif head == "disabled":
-                    current["disabled"] = True
-                elif head == "oneshot":
-                    current["oneshot"] = True
-                elif head == "socket" and len(tokens) >= 4:
-                    current["sockets"].append({
-                        "name": tokens[1],
-                        "type": tokens[2],
-                        "perm": tokens[3],
-                        "user": tokens[4] if len(tokens) > 4 else "",
-                        "group": tokens[5] if len(tokens) > 5 else "",
-                        "seclabel": tokens[6] if len(tokens) > 6 else "",
-                    })
-        if current is not None:
-            services.append(current)
+        services.extend(_parse_init_rc_text(text, rcf.name))
 
     root_services = [s for s in services if s["user"] == "root"]
     root_without_seclabel = [s for s in root_services if not s["seclabel"]]
@@ -780,4 +830,139 @@ def audit_selinux_policy(path: str | Path) -> Dict[str, Any]:
         "seapp_rule_count": len(seapp_rules),
         "seapp_domains": app_domains,
         "priv_untrusted_rules": priv_untrusted,
+    }
+
+
+def audit_aconfig_flags(path: str | Path) -> Dict[str, Any]:
+    """Audit Android 14-17 aconfig_flags.pb protobuf file(s) for feature-flag posture."""
+    from ablation.core.apk_parser import parse_aconfig_flags_pb
+
+    target = Path(path)
+    pb_files = [target] if target.is_file() else sorted(target.rglob("*.pb"))
+    all_flags: List[Dict[str, Any]] = []
+    by_container: Dict[str, int] = {}
+    by_namespace: Dict[str, int] = {}
+
+    for pbf in pb_files:
+        try:
+            raw = pbf.read_bytes()
+        except Exception:
+            continue
+        if not raw:
+            continue
+        flags = parse_aconfig_flags_pb(raw)
+        for fl in flags:
+            fl["source"] = pbf.name
+            all_flags.append(fl)
+            c = fl.get("container") or "unknown"
+            by_container[c] = by_container.get(c, 0) + 1
+            ns = fl.get("namespace") or "unknown"
+            by_namespace[ns] = by_namespace.get(ns, 0) + 1
+
+    enabled = sum(1 for f in all_flags if f["state"] == "ENABLED")
+    disabled = sum(1 for f in all_flags if f["state"] == "DISABLED")
+    read_write = sum(1 for f in all_flags if f["permission"] == "READ_WRITE")
+    read_only = sum(1 for f in all_flags if f["permission"] == "READ_ONLY")
+    security_flags = [
+        {
+            "package": f["package"],
+            "name": f["name"],
+            "namespace": f["namespace"],
+            "state": f["state"],
+            "permission": f["permission"],
+            "container": f["container"],
+        }
+        for f in all_flags
+        if any(tok in (f["package"] + "." + f["name"] + "." + f["namespace"]).lower()
+               for tok in ("security", "crypto", "keystore", "selinux", "biometric", "auth", "mte", "priv", "sandbox"))
+    ]
+    top_namespaces = sorted(by_namespace.items(), key=lambda kv: -kv[1])[:15]
+    return {
+        "path": str(target),
+        "files_scanned": len(pb_files),
+        "total_flags": len(all_flags),
+        "enabled": enabled,
+        "disabled": disabled,
+        "read_write": read_write,
+        "read_only": read_only,
+        "by_container": by_container,
+        "top_namespaces": [{"namespace": k, "count": v} for k, v in top_namespaces],
+        "security_related_count": len(security_flags),
+        "security_related_sample": security_flags[:25],
+    }
+
+
+_KCONFIG_HARDENING_CHECKS: Sequence[tuple] = (
+    ("CONFIG_CFI_CLANG", "y", "Kernel Clang CFI"),
+    ("CONFIG_CFI_PERMISSIVE", "unset", "CFI enforcing (non-permissive)"),
+    ("CONFIG_SHADOW_CALL_STACK", "y", "ARM64 Kernel Shadow Call Stack"),
+    ("CONFIG_ARM64_PTR_AUTH", "y", "ARM64 Pointer Authentication"),
+    ("CONFIG_ARM64_BTI_KERNEL", "y", "ARM64 Kernel Branch Target Identification"),
+    ("CONFIG_ARM64_MTE", "y", "ARM64 Memory Tagging Extension"),
+    ("CONFIG_RANDOMIZE_BASE", "y", "Kernel ASLR (KASLR)"),
+    ("CONFIG_STRICT_KERNEL_RWX", "y", "Strict kernel W^X"),
+    ("CONFIG_STRICT_MODULE_RWX", "y", "Strict module W^X"),
+    ("CONFIG_STACKPROTECTOR_STRONG", "y", "Strong kernel stack protector"),
+    ("CONFIG_HARDENED_USERCOPY", "y", "Hardened usercopy bounds"),
+    ("CONFIG_INIT_ON_ALLOC_DEFAULT_ON", "y", "Zero-init heap allocations"),
+    ("CONFIG_INIT_ON_FREE_DEFAULT_ON", "y", "Zero-wipe freed heap memory"),
+    ("CONFIG_SLAB_FREELIST_HARDENED", "y", "Hardened SLAB freelist"),
+    ("CONFIG_SLAB_FREELIST_RANDOM", "y", "Randomized SLAB freelist"),
+    ("CONFIG_KFENCE", "y", "KFENCE sampling memory safety"),
+    ("CONFIG_FORTIFY_SOURCE", "y", "Kernel FORTIFY_SOURCE"),
+    ("CONFIG_DM_VERITY", "y", "dm-verity verified boot partitions"),
+    ("CONFIG_FS_VERITY", "y", "fs-verity file integrity"),
+    ("CONFIG_SECURITY_SELINUX", "y", "SELinux LSM enabled"),
+    ("CONFIG_SECURITY_SELINUX_DEVELOP", "unset", "SELinux enforcing-only (no permissive mode)"),
+    ("CONFIG_DEVMEM", "unset", "/dev/mem disabled"),
+    ("CONFIG_MODULE_SIG_FORCE", "y", "Mandatory kernel module signatures"),
+    ("CONFIG_BPF_UNPRIV_DEFAULT_OFF", "y", "Unprivileged eBPF disabled by default"),
+    ("CONFIG_KVM", "y", "Android Virtualization Framework KVM"),
+)
+
+
+def audit_kernel_config(path: str | Path) -> Dict[str, Any]:
+    """Audit a Linux/Android GKI /proc/config.gz or plain Kconfig against KSPP hardening checks."""
+    import gzip
+
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Kernel config not found: {target}")
+    raw = target.read_bytes()
+    text = gzip.decompress(raw).decode("utf-8", errors="replace") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8", errors="replace")
+    values: Dict[str, str] = {}
+    kernel_release = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("# Linux/") and "Kernel Configuration" in s:
+            kernel_release = s.lstrip("# ").strip()
+        elif s.startswith("CONFIG_") and "=" in s:
+            k, v = s.split("=", 1)
+            values[k] = v.strip()
+        elif s.startswith("# CONFIG_") and s.endswith(" is not set"):
+            k = s[2:-len(" is not set")].strip()
+            values[k] = "unset"
+
+    checks: List[Dict[str, Any]] = []
+    passed = 0
+    for key, expected, desc in _KCONFIG_HARDENING_CHECKS:
+        actual = values.get(key, "unset")
+        ok = (actual == "unset") if expected == "unset" else (actual == expected)
+        if ok:
+            passed += 1
+        checks.append({
+            "option": key,
+            "expected": expected,
+            "actual": actual,
+            "passed": ok,
+            "description": desc,
+        })
+    return {
+        "path": str(target),
+        "kernel_release": kernel_release,
+        "total_options": len(values),
+        "checks_passed": passed,
+        "checks_total": len(checks),
+        "failed_checks": [c for c in checks if not c["passed"]],
+        "checks": checks,
     }

@@ -1858,7 +1858,13 @@ def cmd_android(args):
         _emit_json(report, args.json)
         return
     if args.android_command == 'platform':
-        from ablation.analyzers.android_audit import audit_init_rc, audit_selinux_policy, audit_vintf_manifests
+        from ablation.analyzers.android_audit import (
+            audit_aconfig_flags,
+            audit_init_rc,
+            audit_kernel_config,
+            audit_selinux_policy,
+            audit_vintf_manifests,
+        )
 
         report = {}
         if getattr(args, 'vintf', None):
@@ -1867,8 +1873,12 @@ def cmd_android(args):
             report['init_rc'] = audit_init_rc(args.init)
         if getattr(args, 'selinux', None):
             report['selinux'] = audit_selinux_policy(args.selinux)
+        if getattr(args, 'aconfig', None):
+            report['aconfig'] = audit_aconfig_flags(args.aconfig)
+        if getattr(args, 'kconfig', None):
+            report['kconfig'] = audit_kernel_config(args.kconfig)
         if not report:
-            raise SystemExit("error: supply --vintf PATH, --init PATH, and/or --selinux PATH")
+            raise SystemExit("error: supply --vintf, --init, --selinux, --aconfig, and/or --kconfig")
         _emit_json(report, args.json)
         return
 
@@ -3121,10 +3131,12 @@ def main():
     p_android_apex.add_argument('package', help='path to .apex or .capex file')
     p_android_apex.add_argument('--json', help='write JSON to FILE')
     p_android_apex.set_defaults(func=cmd_android)
-    p_android_platform = android_sub.add_parser('platform', help='audit Android VINTF HAL manifests, init.rc services, and SELinux policy/contexts')
+    p_android_platform = android_sub.add_parser('platform', help='audit Android VINTF HALs, init.rc, SELinux, Aconfig flags, and kernel config.gz')
     p_android_platform.add_argument('--vintf', help='VINTF manifest XML file or directory')
     p_android_platform.add_argument('--init', help='init.rc file or directory')
     p_android_platform.add_argument('--selinux', help='SELinux precompiled_sepolicy or *_contexts file/directory')
+    p_android_platform.add_argument('--aconfig', help='Android aconfig_flags.pb file or directory')
+    p_android_platform.add_argument('--kconfig', help='Linux/Android /proc/config.gz or plain Kconfig file')
     p_android_platform.add_argument('--json', help='write JSON to FILE')
     p_android_platform.set_defaults(func=cmd_android)
 
