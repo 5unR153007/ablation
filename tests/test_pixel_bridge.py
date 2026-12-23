@@ -72,3 +72,25 @@ def test_pixel_bridge_health_constitution_and_analyze() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_headless_engine_extracts_elf_plt_imports_and_strings() -> None:
+    from pathlib import Path
+    from ablation.headless import HeadlessEngine
+    from ablation.zoe_stem.cellgemma_re import CellGemmaResidualAnalyzer
+
+    binary = Path("/usr/bin/ls")
+    if not binary.exists():
+        pytest.skip("/usr/bin/ls unavailable")
+    engine = HeadlessEngine(zoe_mode="zoe-eliza", offline_only=True)
+    report = engine.analyze_file(binary)
+    assert report["imports_count"] > 0
+    assert report["arch"] != "unknown"
+    assert len(report["receipt"]["receipt_sha384"]) == 96
+
+    # Verify CellGemma recognizes __stack_chk_fail as STACK_CANARY_INIT (no false -STACK_CANARY_INIT)
+    res = CellGemmaResidualAnalyzer().analyze_binary_context(imports=["__stack_chk_fail", "strcpy"])
+    neg_tokens = [t["token"] for t in res["signed_residual_tokens"] if t["sign"] == "-"]
+    pos_tokens = [t["token"] for t in res["signed_residual_tokens"] if t["sign"] == "+"]
+    assert "-STACK_CANARY_INIT" not in neg_tokens
+    assert "+STACK_COPY_SINK" in pos_tokens

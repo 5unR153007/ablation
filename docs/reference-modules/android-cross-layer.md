@@ -12,6 +12,9 @@ This page is the complete capability reference. For a guided first analysis, see
   - [Quick start](#quick-start)
   - [CLI reference](#cli-reference)
     - [`android inventory`](#android-inventory)
+    - [`android manifest`](#android-manifest)
+    - [`android hardening`](#android-hardening)
+    - [`android device`](#android-device)
     - [`android xml`](#android-xml)
     - [`android decompile`](#android-decompile)
     - [`android jni`](#android-jni)
@@ -78,15 +81,16 @@ A structural or analytical result is not automatically a vulnerability.
 
 | Component | File | Responsibility |
 |---|---|---|
-| `AndroidPackage` | `ablation/core/android_package.py` | Plain APK and XAPK opening, base/split inventory, bounded member reads, embedded APK access. |
-| `APKParser` | `ablation/core/apk_parser.py` | Binary AXML, DEX tables, manifest metadata, native-library inventory. |
-| `DEXDecompiler` | `ablation/analyzers/dex_decompiler.py` | Overload-aware class/method models, native declarations, exact call edges, Java-like class output. |
-| `DEXDisasm` | `ablation/analyzers/dex_disasm.py` | Smali-style instruction output and payload skipping. |
-| `DEXLifter` | `ablation/analyzers/dex_lifter.py` | Method-level Java-like pseudocode. |
-| `ELFDisassembler` | `ablation/analyzers/elf_disassembler.py` | Byte-backed ELF symbols, ARM/Thumb disassembly, PLT labels, direct calls. |
-| `APKJNIMapper` | `ablation/analyzers/apk_jni_mapper.py` | Canonical and `JNINativeMethod` bindings, loader evidence, Java-to-native and native call graphs. |
-| `CrossLayerTaintAnalyzer` | `ablation/analyzers/cross_layer_taint.py` | DEX fixed-point propagation, JNI entry flows, direct ARM native sink tracing. |
-| Android CLI | `ablation/cli.py` | `android inventory`, `xml`, `decompile`, `jni`, `trace`, and `elf-disasm` commands. |
+| `AndroidPackage` | `ablation/core/android_package.py` | Plain APK, split XAPK, and standalone APEX `javalib/*.jar` DEX container opening, inventory, bounded member reads, and embedded APK access. |
+| `APKParser` | `ablation/core/apk_parser.py` | Binary AXML, DEX tables, manifest metadata, `<provider>` read/write permission guards, `<data>` deep-links, and native-library inventory. |
+| `DEXDecompiler` | `ablation/analyzers/dex_decompiler.py` | Overload-aware class/method models, multi-DEX descriptor indexing, native declarations, exact call edges, Java-like class output. |
+| `DEXDisasm` | `ablation/analyzers/dex_disasm.py` | Smali-style instruction output (`22c` field/type ref decoding) and payload skipping. |
+| `DEXLifter` | `ablation/analyzers/dex_lifter.py` | Method-level Java-like pseudocode with basic-block register snapshotting and packed/sparse `switch` payload decoding. |
+| `ELFDisassembler` | `ablation/analyzers/elf_disassembler.py` | Byte-backed ELF symbols, ARM32/Thumb and AArch64 disassembly, ARM64 `.plt`/`.plt.sec` and tail-call `b` decoding, `RELA`, Android `APS2` (`SHT_ANDROID_RELA`), `SHT_RELR`/`SHT_ANDROID_RELR`, and XZ `.gnu_debugdata` MiniDebugInfo symbol recovery. |
+| `APKJNIMapper` | `ablation/analyzers/apk_jni_mapper.py` | Primary-ABI selection (`arm64-v8a` default), multi-DEX canonical and `JNINativeMethod` bindings, sibling `.so` PLT linking, `--extra-lib` external system/APEX `.so` loading, and native call graphs. |
+| `CrossLayerTaintAnalyzer` | `ablation/analyzers/cross_layer_taint.py` | Multi-DEX fixed-point field and register propagation, signature-checked Android entrypoints, JNI entry flows, and ARM32/ARM64 cross-`.so` native sink tracing. |
+| `android_audit` | `ablation/analyzers/android_audit.py` | Manifest and `network_security_config.xml` posture auditing, ELF hardening checks (PIE/NX/RELRO/Canary/PAC/BTI, Android 15/16/17 16 KB `PT_LOAD` alignment, relocation formats), and read-only ADB device profiling with split-APK `.xapk` bundling. |
+| Android CLI | `ablation/cli.py` | `android inventory`, `manifest`, `hardening`, `device`, `xml`, `decompile`, `jni`, `trace`, and `elf-disasm` commands. |
 
 Related components remain useful: `DexAnalyzer` performs broader dangerous-API and secret scanning, `BinderScanner` enumerates Binder services, and `JniBridgeScanner` provides a lightweight JNI surface scan.
 
@@ -94,14 +98,12 @@ Related components remain useful: `DexAnalyzer` performs broader dangerous-API a
 
 | Input | Current behavior |
 |---|---|
-| Plain `.apk` | Opens directly with `AndroidPackage` or `APKParser`. |
-| `.xapk` | Reads embedded base and configuration APKs without extraction. |
-| Binary `AndroidManifest.xml` and other AXML | Decodes elements, attributes, namespaces, raw values, and text nodes. |
-| Single-DEX applications | Supported by every stage, including JNI mapping and cross-layer tracing. |
-| Multi-DEX applications | General DEX parsing works. JNI mapping and cross-layer tracing reject the package explicitly because method indices are shard-local. |
-| ELF32/ELF64 | Byte-backed parsing and Capstone disassembly for supported architectures. |
-| ARM32 and Thumb | Symbols, JNI registration pointers, PLT recovery, direct calls, and native taint. |
-| AArch64 and x86 | Disassembly and direct-call support; cross-layer native taint is currently ARM-only. |
+| Plain `.apk`, `.xapk`, and APEX `.jar` | Opens directly with `AndroidPackage` or `APKParser`, including manifest-less APEX `javalib/*.jar` DEX archives. |
+| Binary `AndroidManifest.xml` and other AXML | Decodes elements, attributes, namespaces, `<data>` deep-link URIs, `<provider>` permissions, and compiled `res/xml/network_security_config.xml` files. |
+| Single-DEX and Multi-DEX applications | Supported across every stage, including `android decompile`, `android jni`, and `android trace` (keyed by globally unique DEX method descriptors). |
+| ELF32/ELF64 | Byte-backed parsing, Capstone disassembly, `RELA`, Android `APS2` (`SHT_ANDROID_RELA`/`SHT_ANDROID_REL`), `SHT_RELR`/`SHT_ANDROID_RELR`, and XZ `.gnu_debugdata` MiniDebugInfo symbol recovery. |
+| ARM64 (AArch64) and ARM32/Thumb | Full symbol recovery, JNI registration pointers, `.plt`/`.plt.sec` and tail-call `b` decoding, sibling `.so` call resolution, and cross-layer native taint propagation. |
+| x86 and x86-64 | Disassembly, PLT recovery, and direct-call support; cross-layer native taint models ARM32 and ARM64 AAPCS registers. |
 | Packed, encrypted, or heavily virtualized applications | Static coverage can be incomplete; no general unpacker or runtime devirtualization is provided. |
 
 Default resource limits are 256 MiB per APK member and 1 MiB for XAPK `manifest.json`. `AndroidPackage.from_path(..., max_apk_bytes=...)` changes the per-APK/member limit. Limits apply to individual reads, not total package analysis time or memory.
@@ -112,10 +114,13 @@ Run from the Ablation checkout with the CLI installed:
 
 ```bash
 ablation android inventory app.xapk --json inventory.json
+ablation android manifest app.xapk --json manifest-audit.json
+ablation android hardening app.xapk --abi arm64-v8a --json hardening.json
+ablation android device --package com.example.app --out ./pulled --json device.json
 ablation android xml app.xapk base.apk AndroidManifest.xml
 ablation android decompile app.xapk --class com.example.Native --method process
-ablation android jni app.xapk --json jni-graph.json
-ablation android trace app.xapk --iterations 16 --json taint-report.json
+ablation android jni app.xapk --extra-lib /path/to/external.so --json jni-graph.json
+ablation android trace app.xapk --iterations 16 --depth 3 --json taint-report.json
 ```
 
 Replace `base.apk` with the actual embedded base name shown by `inventory`. Extraction is not required for these commands.
@@ -163,6 +168,30 @@ Each APK record includes:
 
 Inspect `error` before relying on a complete inventory.
 
+### `android manifest`
+
+```bash
+ablation android manifest PACKAGE [--json FILE]
+```
+
+Audits manifest permissions, `<application android:permission>`, `<provider>` `readPermission`/`writePermission`, unguarded exported components, `<data>` deep-link URI schemes, and compiled `res/xml/network_security_config.xml` cleartext/trust-anchor policies. Supports plain APKs, split XAPKs, and manifest-less APEX DEX JARs.
+
+### `android hardening`
+
+```bash
+ablation android hardening TARGET [--abi ABI] [--json FILE]
+```
+
+Audits a standalone native ELF `.so` binary or all native libraries inside an APK/XAPK for PIE, NX, RELRO, stack canaries, AArch64 PAC/BTI instruction counts, Android API/NDK notes, Android 15/16/17 16 KB page-size readiness (`PT_LOAD p_align >= 0x4000` or `.note.android.pad_segment`), relocation formats (`rela`, `rel`, `aps2`, `relr`), `.gnu_debugdata` symbol counts, and C sink imports.
+
+### `android device`
+
+```bash
+ablation android device [--serial SERIAL] [--package PKG ...] [--out DIR] [--json FILE]
+```
+
+Profiles a connected Android device over read-only ADB (`getprop`, `/proc/cpuinfo` hardware PAC/BTI/MTE detection, kernel version) and optionally pulls requested packages (automatically bundling multi-split packages into `.xapk` archives) to run manifest and native hardening audits locally.
+
 ### `android xml`
 
 ```bash
@@ -194,7 +223,7 @@ Behavior:
 - With `--class`, emits all fields and methods in that class.
 - With both `--class` and `--method`, emits every overload with that name.
 - `--apk` selects an embedded APK; the default is the split marked `base`, or the first APK.
-- `--dex` defaults to `classes.dex`.
+- `--dex` defaults to searching all `classes*.dex` members automatically (pass `--dex classes2.dex` to restrict to one shard).
 - `--output` writes the text to a file instead of standard output.
 
 Class names accept dotted Java form (`com.example.Native`) or DEX descriptor form (`Lcom/example/Native;`).
@@ -204,10 +233,10 @@ The output is **Java-like analysis pseudocode**. DEX register reuse, obfuscation
 ### `android jni`
 
 ```bash
-ablation android jni PACKAGE [--json FILE]
+ablation android jni PACKAGE [--abi ABI] [--extra-lib PATH ...] [--json FILE]
 ```
 
-Builds the native boundary before native vulnerability review.
+Builds the native boundary before native code review. By default it selects the highest-priority ABI (`arm64-v8a` over `x86_64` and `armeabi-v7a`) and supports repeatable `--extra-lib` paths to map system or APEX APKs against external libraries (such as `/apex/com.android.bt/lib64/libbluetooth_jni.so`).
 
 The report contains:
 
@@ -236,10 +265,10 @@ A `JNI_OnLoad` export alone does not prove how a method is registered. Dynamic r
 ### `android trace`
 
 ```bash
-ablation android trace PACKAGE [--iterations N] [--json FILE]
+ablation android trace PACKAGE [--abi ABI] [--extra-lib PATH ...] [--iterations N] [--depth N] [--json FILE]
 ```
 
-Runs DEX propagation to a fixed point, then enters mapped ARM JNI functions with tainted arguments. The default iteration count is 6. Increase it when warnings report exhaustion:
+Runs multi-DEX register and field propagation to a fixed point, then enters mapped ARM32 or ARM64 JNI functions with tainted arguments and traverses internal calls and sibling `.so` exports up to `--depth` hops (default 3). The default iteration count is 6. Increase it when warnings report exhaustion:
 
 ```bash
 ablation android trace app.xapk --iterations 16 --json taint-report.json
@@ -417,11 +446,10 @@ Use outputs in this order:
 
 ## Limitations and false results<sup>[↑](#android-cross-layer-analysis)</sup>
 
-- **Multi-DEX:** JNI mapping and tracing require exactly one DEX and reject more rather than mixing shard-local indices.
 - **Obfuscation:** original identifiers are not recovered. API catalog matching and source inference can miss custom wrappers.
-- **Dynamic dispatch:** reflection, interface resolution, and indirect native calls are incomplete.
-- **Native data flow:** complex heap aliases, VFP/SIMD paths, non-ARM native taint, and some stack-passed JNI arguments are not modeled.
-- **JNI tables:** a structurally valid record is not proof that every table reaches `RegisterNatives`.
+- **Dynamic dispatch:** reflection, interface resolution, and indirect native calls outside modeled `JNIEnv*` call slots are incomplete.
+- **Native data flow:** complex heap aliases, VFP/SIMD paths, non-ARM/ARM64 native taint, and some stack-passed JNI arguments are not modeled.
+- **JNI tables:** a structurally valid record is not proof that every table reaches `RegisterNatives`; dynamically constructed registration arrays outside `.rodata`/`.data.rel.ro`/`.data` require manual inspection.
 - **Pseudocode:** Java-like output is not recompilable recovered source.
 - **Paths:** a declared-call path explains a candidate but may not be the exact runtime value path.
 - **No finding:** absence of a cross-layer result is not proof of safety.

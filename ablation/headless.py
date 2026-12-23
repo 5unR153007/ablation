@@ -70,8 +70,17 @@ class HeadlessEngine:
             ctx = BinaryContext.load_or_build(str(target))
             arch = str(getattr(ctx, "arch", "unknown"))
             fmt = str(getattr(ctx, "fmt", getattr(ctx, "format", "elf")))
-            imports = [str(x) for x in list(getattr(ctx, "imports", ()) or ())[:64]]
-            strings = [str(x) for x in list(getattr(ctx, "strings", ()) or ())[:64]]
+            raw_imports = getattr(ctx, "imports", None)
+            if not raw_imports:
+                raw_plt = getattr(ctx, "plt", None)
+                raw_imports = list(raw_plt.values()) if isinstance(raw_plt, dict) else (raw_plt or ())
+            elif isinstance(raw_imports, dict):
+                raw_imports = list(raw_imports.values())
+            imports = list(dict.fromkeys(str(x) for x in raw_imports))[:2048]
+            raw_strings = getattr(ctx, "strings", None)
+            if isinstance(raw_strings, dict):
+                raw_strings = list(raw_strings.values())
+            strings = [str(x) for x in list(raw_strings or ())[:128]]
             summary_text = ctx.summary()
         except Exception:
             raw = target.read_bytes()[:65536]

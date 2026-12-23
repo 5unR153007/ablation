@@ -320,9 +320,8 @@ _REF_TYPE_FIELD = frozenset({
     0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,   # iput-*
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,   # sget-*
     0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d,   # sput-*
-    0x20, 0x23,                                   # instance-of, new-array
 })
-_REF_TYPE_TYPE  = frozenset({0x1c, 0x1f, 0x22})    # const-class, check-cast, new-instance
+_REF_TYPE_TYPE  = frozenset({0x1c, 0x1f, 0x20, 0x22, 0x23})    # const-class, check-cast, instance-of, new-instance, new-array
 _REF_TYPE_STRING = frozenset({0x1a, 0x1b})          # const-string, const-string/jumbo
 _REF_TYPE_PROTO  = frozenset({0xfa, 0xfb, 0xfe, 0xff})
 
@@ -738,7 +737,7 @@ def _decode_fmt(
     if fmt == "22c":
         vA = hi_byte & 0x0F
         vB = (hi_byte >> 4) & 0x0F
-        idx = w(2)
+        idx = w(1)
         return DEXInstruction(cu_offset=cu, opcode=opcode, mnemonic=mnemonic,
                               fmt=fmt, regs=[vA, vB], ref_idx=idx)
 

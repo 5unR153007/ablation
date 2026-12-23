@@ -85,11 +85,24 @@ class ComponentInfo:
     exported: Optional[bool]
     permission: Optional[str]
     intent_filters: List[str] = field(default_factory=list)
+    read_permission: Optional[str] = None
+    write_permission: Optional[str] = None
+    enabled: bool = True
+    data_uris: List[str] = field(default_factory=list)
 
     def is_exported_or_implicit(self) -> bool:
+        if not self.enabled:
+            return False
         if self.exported is True:
             return True
         if self.exported is None and self.intent_filters:
+            return True
+        return False
+
+    def is_permission_guarded(self, app_permission: Optional[str] = None) -> bool:
+        if self.permission or app_permission:
+            return True
+        if self.tag == "provider" and (self.read_permission or self.write_permission):
             return True
         return False
 
@@ -108,9 +121,16 @@ class ManifestInfo:
     debuggable: bool = False
     allow_backup: bool = True
     uses_cleartext_traffic: bool = False
+    application_permission: Optional[str] = None
 
     def exported_components(self) -> List[ComponentInfo]:
         return [c for c in self.components if c.is_exported_or_implicit()]
+
+    def unguarded_exported_components(self) -> List[ComponentInfo]:
+        return [
+            c for c in self.exported_components()
+            if not c.is_permission_guarded(self.application_permission)
+        ]
 
     def dangerous_permissions(self) -> List[str]:
         danger = {
@@ -659,6 +679,7 @@ def _build_manifest(tree: Dict) -> ManifestInfo:
             clr = _attr(node, "usesCleartextTraffic")
             mf.uses_cleartext_traffic = clr == "true"
             mf.network_security_config = _attr(node, "networkSecurityConfig") or None
+            mf.application_permission = _attr(node, "permission") or None
 
         elif tag in ("activity", "service", "receiver", "provider"):
             name = _attr(node, "name")
@@ -670,16 +691,51 @@ def _build_manifest(tree: Dict) -> ManifestInfo:
                 exported = False
 
             perm = _attr(node, "permission") or None
-            comp = ComponentInfo(tag=tag, name=name, exported=exported, permission=perm)
+            read_perm = _attr(node, "readPermission") or None
+            write_perm = _attr(node, "writePermission") or None
+            enabled_str = _attr(node, "enabled")
+            enabled = enabled_str != "false"
+            comp = ComponentInfo(
+                tag=tag,
+                name=name,
+                exported=exported,
+                permission=perm,
+                read_permission=read_perm,
+                write_permission=write_perm,
+                enabled=enabled,
+            )
 
-            # collect intent filter actions
+            # collect intent filter actions and <data> deep-link / secret-code URIs
             for child in node.get("children", []):
                 if child.get("tag") == "intent-filter":
                     for sub in child.get("children", []):
-                        if sub.get("tag") == "action":
+                        sub_tag = sub.get("tag")
+                        if sub_tag == "action":
                             act = _attr(sub, "name")
                             if act:
                                 comp.intent_filters.append(act)
+                        elif sub_tag == "data":
+                            scheme = _attr(sub, "scheme")
+                            host = _attr(sub, "host")
+                            port = _attr(sub, "port")
+                            path = (
+                                _attr(sub, "path")
+                                or _attr(sub, "pathPrefix")
+                                or _attr(sub, "pathPattern")
+                                or _attr(sub, "pathSuffix")
+                            )
+                            mime = _attr(sub, "mimeType")
+                            if scheme or host or path:
+                                uri = f"{scheme}://" if scheme else ""
+                                if host:
+                                    uri += host
+                                if port:
+                                    uri += f":{port}"
+                                if path:
+                                    uri += path
+                                comp.data_uris.append(uri)
+                            elif mime:
+                                comp.data_uris.append(f"mime:{mime}")
 
             mf.components.append(comp)
 

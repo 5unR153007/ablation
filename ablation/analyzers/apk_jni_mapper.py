@@ -5,12 +5,29 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ablation.core.android_package import AndroidPackage, NativeLibrary
 from ablation.core.apk_parser import DEXFile
 from ablation.analyzers.dex_decompiler import DEXDecompiler, DEXMethod
 from ablation.analyzers.elf_disassembler import ELFDisassembler
+
+
+ABI_PRIORITY: Tuple[str, ...] = (
+    "arm64-v8a",
+    "x86_64",
+    "armeabi-v7a",
+    "armeabi",
+    "x86",
+    "riscv64",
+)
+
+
+def _abi_rank(abi: str) -> Tuple[int, str]:
+    try:
+        return (ABI_PRIORITY.index(abi), abi)
+    except ValueError:
+        return (len(ABI_PRIORITY), abi)
 
 
 @dataclass
@@ -25,6 +42,8 @@ class JNIBinding:
     confidence: str
     table_address: Optional[int] = None
     thumb: bool = False
+    abi: str = ""
+    dex_name: str = ""
 
     def to_dict(self) -> dict:
         result = asdict(self)
@@ -49,6 +68,8 @@ class NativeEdge:
     target_name: str
     library: str
     site: int
+    target_library: str = ""
+    cross_library: bool = False
 
 
 @dataclass
@@ -59,6 +80,9 @@ class JNIGraph:
     unresolved_native_methods: List[str] = field(default_factory=list)
     ambiguous_registrations: List[dict] = field(default_factory=list)
     library_loads: List[dict] = field(default_factory=list)
+    selected_abi: str = ""
+    available_abis: List[str] = field(default_factory=list)
+    dex_count: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -68,12 +92,18 @@ class JNIGraph:
             "unresolved_native_methods": self.unresolved_native_methods,
             "ambiguous_registrations": self.ambiguous_registrations,
             "library_loads": self.library_loads,
+            "selected_abi": self.selected_abi,
+            "available_abis": self.available_abis,
+            "dex_count": self.dex_count,
             "summary": {
                 "bindings": len(self.bindings),
                 "java_to_native_edges": len(self.java_edges),
                 "native_call_edges": len(self.native_edges),
+                "cross_library_edges": sum(1 for edge in self.native_edges if edge.cross_library),
                 "unresolved": len(self.unresolved_native_methods),
                 "ambiguous": len(self.ambiguous_registrations),
+                "dex_count": self.dex_count,
+                "selected_abi": self.selected_abi,
             },
         }
 
@@ -132,18 +162,34 @@ def valid_method_signature(signature: str) -> bool:
 class APKJNIMapper:
     """Reconstruct static and dynamically registered JNI bridges in APK/XAPK files."""
 
-    def __init__(self, package: AndroidPackage) -> None:
+    def __init__(
+        self,
+        package: AndroidPackage,
+        abi: str = "",
+        extra_libs: Optional[Sequence[str | Path]] = None,
+    ) -> None:
         self.package = package
+        self.abi = abi
+        self.extra_libs: List[Path] = [Path(p) for p in (extra_libs or ())]
         self.decompilers: List[DEXDecompiler] = []
         self.methods: Dict[int, DEXMethod] = {}
+        self.methods_by_descriptor: Dict[str, DEXMethod] = {}
         self.libraries: Dict[str, ELFDisassembler] = {}
         self.library_entries: Dict[str, str] = {}
+        self.library_abis: Dict[str, str] = {}
+        self.selected_abi: str = ""
+        self.available_abis: List[str] = []
         self.class_loads: Dict[str, set] = {}
         self.graph = JNIGraph()
 
     @classmethod
-    def from_path(cls, path: str | Path) -> "APKJNIMapper":
-        return cls(AndroidPackage.from_path(path))
+    def from_path(
+        cls,
+        path: str | Path,
+        abi: str = "",
+        extra_libs: Optional[Sequence[str | Path]] = None,
+    ) -> "APKJNIMapper":
+        return cls(AndroidPackage.from_path(path), abi=abi, extra_libs=extra_libs)
 
     def close(self) -> None:
         self.package.close()
@@ -161,21 +207,72 @@ class APKJNIMapper:
                 dex_files.extend(apk.iter_dex())
             finally:
                 apk.close()
-        if len(dex_files) > 1:
-            raise ValueError(
-                "APKJNIMapper supports exactly one DEX per package; "
-                f"found {len(dex_files)}. Multi-DEX method indices are not globally unique."
-            )
+        self.graph.dex_count = len(dex_files)
         for dex in dex_files:
             decompiler = DEXDecompiler(dex)
             self.decompilers.append(decompiler)
             for method in decompiler.iter_native_methods():
-                self.methods[method.method_idx] = method
+                self.methods_by_descriptor[method.descriptor] = method
+                if len(dex_files) == 1:
+                    self.methods[method.method_idx] = method
 
     def _load_libraries(self) -> None:
-        for native in self.package.iter_native_libraries():
-            self.libraries[native.name] = ELFDisassembler(native.data, native.name)
-            self.library_entries[native.name] = f"{native.apk_name}!/{native.entry_path}"
+        all_natives: List[NativeLibrary] = list(self.package.iter_native_libraries(abi=self.abi))
+        abis = sorted({native.abi for native in all_natives if native.abi}, key=_abi_rank)
+        self.available_abis = abis
+        self.graph.available_abis = list(abis)
+        if self.abi:
+            self.selected_abi = self.abi
+        elif abis:
+            self.selected_abi = abis[0]
+        else:
+            self.selected_abi = ""
+        self.graph.selected_abi = self.selected_abi
+
+        chosen: Dict[str, NativeLibrary] = {}
+        for native in all_natives:
+            existing = chosen.get(native.name)
+            if existing is None:
+                chosen[native.name] = native
+                continue
+            # Prefer libraries from the selected primary ABI, then higher-priority ABI.
+            if self.selected_abi:
+                if native.abi == self.selected_abi and existing.abi != self.selected_abi:
+                    chosen[native.name] = native
+                    continue
+                if existing.abi == self.selected_abi and native.abi != self.selected_abi:
+                    continue
+            if _abi_rank(native.abi) < _abi_rank(existing.abi):
+                chosen[native.name] = native
+
+        for name, native in chosen.items():
+            self.libraries[name] = ELFDisassembler(native.data, name)
+            self.library_entries[name] = f"{native.apk_name}!/{native.entry_path}"
+            self.library_abis[name] = native.abi
+
+        machine_to_abi = {
+            "EM_AARCH64": "arm64-v8a",
+            "EM_ARM": "armeabi-v7a",
+            "EM_X86_64": "x86_64",
+            "EM_386": "x86",
+            "EM_RISCV": "riscv64",
+        }
+        for ext_path in self.extra_libs:
+            if not ext_path.is_file():
+                raise FileNotFoundError(f"External JNI library not found: {ext_path}")
+            dis = ELFDisassembler.from_path(ext_path)
+            inferred_abi = machine_to_abi.get(dis.machine, dis.architecture)
+            if self.abi and inferred_abi != self.abi:
+                continue
+            self.libraries[ext_path.name] = dis
+            self.library_entries[ext_path.name] = str(ext_path)
+            self.library_abis[ext_path.name] = inferred_abi
+            if inferred_abi and inferred_abi not in self.available_abis:
+                self.available_abis = sorted(set(self.available_abis) | {inferred_abi}, key=_abi_rank)
+                self.graph.available_abis = list(self.available_abis)
+            if not self.selected_abi and inferred_abi:
+                self.selected_abi = inferred_abi
+                self.graph.selected_abi = inferred_abi
 
     def _record_library_loads(self) -> None:
         for decompiler in self.decompilers:
@@ -207,14 +304,14 @@ class APKJNIMapper:
                             "cu_offset": insn.cu_offset,
                         })
 
-    def _bind_canonical(self, bound: Dict[Tuple[str, int], JNIBinding]) -> None:
+    def _bind_canonical(self, bound: Dict[Tuple[str, str], JNIBinding]) -> None:
         exports = [
             (library, symbol, address)
             for library in self.libraries.values()
             for symbol, address in library.exports().items()
             if symbol.startswith("Java_")
         ]
-        for method in self.methods.values():
+        for method in self.methods_by_descriptor.values():
             names = canonical_jni_names(method)
             matches = [(library, symbol, address) for library, symbol, address in exports if symbol in names]
             if not matches:
@@ -239,31 +336,60 @@ class APKJNIMapper:
                 native_name=symbol,
                 binding_kind="canonical",
                 confidence="exact" if symbol == names[1] else "name-only",
+                abi=self.library_abis.get(library.name, ""),
+                dex_name=method.dex_name,
             )
-            bound[(library.name, method.method_idx)] = binding
+            bound[(library.name, method.descriptor)] = binding
             self.graph.bindings.append(binding)
 
     def _registration_records(self, library: ELFDisassembler) -> Iterator[Tuple[int, str, str, int, bool]]:
+        import struct
+
         pointer_size = library.bits // 8
         record_size = pointer_size * 3
-        byte_order = "little" if library.endian == "<" else "big"
-        executable = [
-            (segment["p_vaddr"], segment["p_vaddr"] + segment["p_memsz"])
-            for segment in library.elf.iter_segments()
-            if segment["p_type"] == "PT_LOAD" and segment["p_flags"] & 1
-        ]
+        unpack_fmt = ("<" if library.endian == "<" else ">") + ("Q" if pointer_size == 8 else "I")
+        executable = library._exec_ranges
+        if not executable:
+            return
+        min_exec = min(start for start, _ in executable)
+        max_exec = max(end for _, end in executable)
+        load_segs = library._load_segments
+        if not load_segs:
+            return
+        min_va = min(start for start, _, _ in load_segs)
+        max_va = max(end for _, end, _ in load_segs)
+        is_arm32 = library.machine == "EM_ARM"
+        raw_elf = library.data
+        raw_len = len(raw_elf)
+        relas = library.relative_relocations()
+
         for section in library.elf.iter_sections():
-            if section.name not in (".rodata", ".data.rel.ro", ".data") or not section["sh_size"]:
+            if section.name not in (".rodata", ".data.rel.ro", ".data") or section["sh_size"] < record_size:
                 continue
             base = section["sh_addr"]
             data = section.data()
-            for offset in range(0, len(data) - record_size + 1, pointer_size):
-                name_ptr = int.from_bytes(data[offset:offset + pointer_size], byte_order)
-                signature_ptr = int.from_bytes(data[offset + pointer_size:offset + 2 * pointer_size], byte_order)
-                function_ptr = int.from_bytes(data[offset + 2 * pointer_size:offset + 3 * pointer_size], byte_order)
-                thumb = library.machine == "EM_ARM" and bool(function_ptr & 1)
-                function_address = function_ptr & ~1 if library.machine == "EM_ARM" else function_ptr
+            count = len(data) // pointer_size
+            if count < 3:
+                continue
+            words = list(struct.unpack_from(f"{unpack_fmt[0]}{count}{unpack_fmt[1]}", data, 0))
+            if relas:
+                sec_end = base + count * pointer_size
+                for rel_off, addend in relas.items():
+                    if base <= rel_off < sec_end and (rel_off - base) % pointer_size == 0:
+                        words[(rel_off - base) // pointer_size] = addend
+            for idx in range(count - 2):
+                function_ptr = words[idx + 2]
+                function_address = function_ptr & ~1 if is_arm32 else function_ptr
+                if not (min_exec <= function_address < max_exec):
+                    continue
+                name_ptr = words[idx]
+                signature_ptr = words[idx + 1]
+                if not (min_va <= name_ptr < max_va and min_va <= signature_ptr < max_va):
+                    continue
                 if not any(start <= function_address < end for start, end in executable):
+                    continue
+                sig_off = library.va_to_offset(signature_ptr)
+                if sig_off is None or sig_off >= raw_len or raw_elf[sig_off] != 0x28:
                     continue
                 try:
                     name = library.cstring_at_va(name_ptr, 256)
@@ -273,11 +399,12 @@ class APKJNIMapper:
                 if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name):
                     continue
                 if valid_method_signature(signature):
-                    yield base + offset, name, signature, function_address, thumb
+                    thumb = is_arm32 and bool(function_ptr & 1)
+                    yield base + idx * pointer_size, name, signature, function_address, thumb
 
-    def _bind_dynamic(self, bound: Dict[Tuple[str, int], JNIBinding]) -> None:
+    def _bind_dynamic(self, bound: Dict[Tuple[str, str], JNIBinding]) -> None:
         by_signature: Dict[str, List[DEXMethod]] = {}
-        for method in self.methods.values():
+        for method in self.methods_by_descriptor.values():
             key = f"{method.name}({''.join(method.param_types)}){method.return_type}"
             by_signature.setdefault(key, []).append(method)
         for library in self.libraries.values():
@@ -297,7 +424,7 @@ class APKJNIMapper:
                     })
                     continue
                 method = candidates[0]
-                key = (library.name, method.method_idx)
+                key = (library.name, method.descriptor)
                 if key in bound:
                     continue
                 binding = JNIBinding(
@@ -311,20 +438,36 @@ class APKJNIMapper:
                     confidence="exact-signature+loader" if loaded else "unique-signature",
                     table_address=table_address,
                     thumb=thumb,
+                    abi=self.library_abis.get(library.name, ""),
+                    dex_name=method.dex_name,
                 )
                 bound[key] = binding
                 self.graph.bindings.append(binding)
 
+    def _resolve_sibling_export(
+        self,
+        source_lib: ELFDisassembler,
+        symbol_name: str,
+    ) -> Optional[Tuple[ELFDisassembler, int]]:
+        base_name = symbol_name.split("@", 1)[0]
+        for other_name, other_lib in self.libraries.items():
+            if other_name == source_lib.name or other_lib.machine != source_lib.machine:
+                continue
+            target_addr = other_lib.exports().get(base_name)
+            if target_addr is not None:
+                return other_lib, target_addr
+        return None
+
     def _build_edges(self) -> None:
-        bindings_by_method: Dict[int, List[JNIBinding]] = {}
+        bindings_by_descriptor: Dict[str, List[JNIBinding]] = {}
         for binding in self.graph.bindings:
-            bindings_by_method.setdefault(binding.method_idx, []).append(binding)
+            bindings_by_descriptor.setdefault(binding.java_method, []).append(binding)
         for decompiler in self.decompilers:
             for method in decompiler.iter_methods():
                 if not method.code_off:
                     continue
                 for call in decompiler.calls(method):
-                    for binding in bindings_by_method.get(call.target_idx, []):
+                    for binding in bindings_by_descriptor.get(call.target, []):
                         self.graph.java_edges.append(JavaNativeEdge(
                             caller=method.descriptor,
                             native_method=binding.java_method,
@@ -332,35 +475,75 @@ class APKJNIMapper:
                             native_address=binding.native_address,
                             cu_offset=call.cu_offset,
                         ))
+        seen_sibling_entries: set = set()
         for binding in self.graph.bindings:
             library = self.libraries[binding.library]
             for call in library.direct_calls(library.disassemble_function(binding.native_address, thumb=binding.thumb)):
-                self.graph.native_edges.append(NativeEdge(
-                    source_address=binding.native_address,
-                    source_name=binding.native_name,
-                    target_address=call.target,
-                    target_name=call.target_name,
-                    library=binding.library,
-                    site=call.site,
-                ))
+                sibling = None
+                if library.is_plt_address(call.target):
+                    sibling = self._resolve_sibling_export(library, call.target_name)
+                if sibling is not None:
+                    sibling_lib, sibling_addr = sibling
+                    self.graph.native_edges.append(NativeEdge(
+                        source_address=binding.native_address,
+                        source_name=binding.native_name,
+                        target_address=sibling_addr,
+                        target_name=call.target_name,
+                        library=binding.library,
+                        site=call.site,
+                        target_library=sibling_lib.name,
+                        cross_library=True,
+                    ))
+                    key = (sibling_lib.name, sibling_addr)
+                    if key not in seen_sibling_entries:
+                        seen_sibling_entries.add(key)
+                        sibling_thumb = sibling_lib.is_thumb(sibling_addr)
+                        for sub_call in sibling_lib.direct_calls(
+                            sibling_lib.disassemble_function(sibling_addr, thumb=sibling_thumb)
+                        ):
+                            self.graph.native_edges.append(NativeEdge(
+                                source_address=sibling_addr,
+                                source_name=call.target_name,
+                                target_address=sub_call.target,
+                                target_name=sub_call.target_name,
+                                library=sibling_lib.name,
+                                site=sub_call.site,
+                                target_library=sibling_lib.name,
+                                cross_library=False,
+                            ))
+                else:
+                    self.graph.native_edges.append(NativeEdge(
+                        source_address=binding.native_address,
+                        source_name=binding.native_name,
+                        target_address=call.target,
+                        target_name=call.target_name,
+                        library=binding.library,
+                        site=call.site,
+                        target_library=binding.library,
+                        cross_library=False,
+                    ))
 
     def analyze(self) -> JNIGraph:
         self.decompilers = []
         self.methods = {}
+        self.methods_by_descriptor = {}
         self.libraries = {}
         self.library_entries = {}
+        self.library_abis = {}
+        self.selected_abi = ""
+        self.available_abis = []
         self.class_loads = {}
         self.graph = JNIGraph()
         self._load_dex()
         self._load_libraries()
         self._record_library_loads()
-        bound: Dict[Tuple[str, int], JNIBinding] = {}
+        bound: Dict[Tuple[str, str], JNIBinding] = {}
         self._bind_canonical(bound)
         self._bind_dynamic(bound)
-        bound_methods = {binding.method_idx for binding in self.graph.bindings}
+        bound_methods = {binding.java_method for binding in self.graph.bindings}
         self.graph.unresolved_native_methods = [
-            method.descriptor for method in self.methods.values()
-            if method.method_idx not in bound_methods
+            method.descriptor for method in self.methods_by_descriptor.values()
+            if method.descriptor not in bound_methods
         ]
         self.graph.bindings.sort(key=lambda binding: (binding.library, binding.native_address, binding.java_method))
         self._build_edges()

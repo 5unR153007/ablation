@@ -1832,9 +1832,34 @@ def cmd_android(args):
     from ablation.core.android_package import AndroidPackage
     from ablation.analyzers.apk_jni_mapper import APKJNIMapper
 
+    if args.android_command == 'device':
+        from ablation.analyzers.android_audit import audit_adb_device
+
+        report = audit_adb_device(
+            serial=getattr(args, 'serial', '') or '',
+            packages=getattr(args, 'package_names', None) or None,
+            pull_dir=Path(args.out) if getattr(args, 'out', None) else None,
+        )
+        _emit_json(report, args.json)
+        return
+    if args.android_command == 'hardening':
+        from ablation.analyzers.android_audit import audit_hardening_target
+
+        report = audit_hardening_target(
+            str(_require_binary(args.package)),
+            abi=getattr(args, 'abi', '') or '',
+        )
+        _emit_json(report, args.json)
+        return
+
     with AndroidPackage.from_path(str(_require_binary(args.package))) as package:
         if args.android_command == 'inventory':
             _emit_json(package.to_dict(), args.json)
+            return
+        if args.android_command == 'manifest':
+            from ablation.analyzers.android_audit import audit_apk_manifest
+
+            _emit_json(audit_apk_manifest(package), args.json)
             return
         if args.android_command == 'xml':
             print(package.decode_xml(args.apk_name, args.entry))
@@ -1850,24 +1875,34 @@ def cmd_android(args):
                     package.apk_names()[0],
                 )
             with APKParser.from_bytes(package.read_apk(apk_name), name=apk_name) as apk:
-                decompiler = DEXDecompiler(apk.read_dex(args.dex))
+                dex_list = [apk.read_dex(args.dex)] if args.dex else list(apk.iter_dex())
             if args.class_name:
+                class_name = args.class_name if args.class_name.startswith('L') else 'L' + args.class_name.replace('.', '/') + ';'
+                found_decompiler = None
+                for dex in dex_list:
+                    dec = DEXDecompiler(dex)
+                    if class_name in dec.classes:
+                        found_decompiler = dec
+                        break
+                if found_decompiler is None:
+                    raise SystemExit(f'error: class not found: {args.class_name}')
                 if args.method:
-                    class_name = args.class_name if args.class_name.startswith('L') else 'L' + args.class_name.replace('.', '/') + ';'
                     matches = [
-                        method for method in decompiler.iter_methods()
+                        method for method in found_decompiler.iter_methods()
                         if method.class_name == class_name and method.name == args.method
                     ]
                     if not matches:
                         raise SystemExit('error: method not found')
-                    text = '\n\n'.join(decompiler.decompile_method(method) for method in matches)
+                    text = '\n\n'.join(found_decompiler.decompile_method(method) for method in matches)
                 else:
-                    text = decompiler.decompile_class(args.class_name)
+                    text = found_decompiler.decompile_class(class_name)
             else:
+                decompilers = [DEXDecompiler(dex) for dex in dex_list]
                 text = json.dumps({
-                    'classes': len(decompiler.classes),
-                    'methods': len(list(decompiler.iter_methods())),
-                    'native_methods': len(list(decompiler.iter_native_methods())),
+                    'dex_files': [dec.dex.filename for dec in decompilers],
+                    'classes': sum(len(dec.classes) for dec in decompilers),
+                    'methods': sum(len(list(dec.iter_methods())) for dec in decompilers),
+                    'native_methods': sum(len(list(dec.iter_native_methods())) for dec in decompilers),
                     'hint': 'use --class and optionally --method to emit Java-like source',
                 }, indent=2)
             if args.output:
@@ -1877,14 +1912,33 @@ def cmd_android(args):
                 print(text)
             return
         if args.android_command == 'jni':
-            mapper = APKJNIMapper(package)
+            abi = getattr(args, 'abi', '') or ''
+            extra_libs = getattr(args, 'extra_libs', None) or []
+            kwargs = {}
+            if abi:
+                kwargs['abi'] = abi
+            if extra_libs:
+                kwargs['extra_libs'] = extra_libs
+            mapper = APKJNIMapper(package, **kwargs)
             graph = mapper.analyze()
             _emit_json(graph.to_dict(), args.json)
             return
         if args.android_command == 'trace':
             from ablation.analyzers.cross_layer_taint import CrossLayerTaintAnalyzer
 
-            analyzer = CrossLayerTaintAnalyzer(APKJNIMapper(package), max_iterations=args.iterations)
+            abi = getattr(args, 'abi', '') or ''
+            extra_libs = getattr(args, 'extra_libs', None) or []
+            depth = getattr(args, 'depth', None)
+            kwargs = {}
+            if abi:
+                kwargs['abi'] = abi
+            if extra_libs:
+                kwargs['extra_libs'] = extra_libs
+            mapper = APKJNIMapper(package, **kwargs)
+            if depth is not None:
+                analyzer = CrossLayerTaintAnalyzer(mapper, max_iterations=args.iterations, native_depth=depth)
+            else:
+                analyzer = CrossLayerTaintAnalyzer(mapper, max_iterations=args.iterations)
             report = analyzer.analyze()
             _emit_json(report.to_dict(), args.json)
             return
@@ -3009,20 +3063,40 @@ def main():
     p_android_decompile = android_sub.add_parser('decompile', help='emit Java-like DEX source')
     p_android_decompile.add_argument('package')
     p_android_decompile.add_argument('--apk', dest='apk_name', help='embedded APK name (default: base)')
-    p_android_decompile.add_argument('--dex', default='classes.dex')
+    p_android_decompile.add_argument('--dex', default=None, help='specific DEX member (default: search all classes*.dex)')
     p_android_decompile.add_argument('--class', dest='class_name')
     p_android_decompile.add_argument('--method')
     p_android_decompile.add_argument('--output', help='write source to FILE')
     p_android_decompile.set_defaults(func=cmd_android)
     p_android_jni = android_sub.add_parser('jni', help='map Java native methods to ELF implementations')
     p_android_jni.add_argument('package')
+    p_android_jni.add_argument('--abi', default='', help='restrict native analysis to ABI (default: prefer arm64-v8a)')
+    p_android_jni.add_argument('--extra-lib', dest='extra_libs', action='append', default=[], help='external system/APEX .so library to include in JNI mapping (repeatable)')
     p_android_jni.add_argument('--json', help='write JSON to FILE')
     p_android_jni.set_defaults(func=cmd_android)
     p_android_trace = android_sub.add_parser('trace', help='trace DEX sources through JNI to native sinks')
     p_android_trace.add_argument('package')
+    p_android_trace.add_argument('--abi', default='', help='restrict native analysis to ABI (default: prefer arm64-v8a)')
+    p_android_trace.add_argument('--extra-lib', dest='extra_libs', action='append', default=[], help='external system/APEX .so library to include in JNI trace (repeatable)')
     p_android_trace.add_argument('--iterations', type=int, default=6)
+    p_android_trace.add_argument('--depth', type=int, default=None, help='max native call hops across functions and sibling .so files')
     p_android_trace.add_argument('--json', help='write JSON to FILE')
     p_android_trace.set_defaults(func=cmd_android)
+    p_android_manifest = android_sub.add_parser('manifest', help='audit manifest permissions and unguarded exported components')
+    p_android_manifest.add_argument('package')
+    p_android_manifest.add_argument('--json', help='write JSON to FILE')
+    p_android_manifest.set_defaults(func=cmd_android)
+    p_android_hardening = android_sub.add_parser('hardening', help='audit ELF hardening, NDK/API metadata, PAC/BTI, and unsafe imports on an APK or .so')
+    p_android_hardening.add_argument('package', help='APK, XAPK, or native ELF .so path')
+    p_android_hardening.add_argument('--abi', default='', help='restrict APK library scan to a single ABI')
+    p_android_hardening.add_argument('--json', help='write JSON to FILE')
+    p_android_hardening.set_defaults(func=cmd_android)
+    p_android_device = android_sub.add_parser('device', help='profile a connected ADB Android device and optionally pull+audit packages')
+    p_android_device.add_argument('--serial', default='', help='ADB device serial (default: first connected device)')
+    p_android_device.add_argument('--package', dest='package_names', action='append', default=[], help='Android package name to pull and audit (repeatable)')
+    p_android_device.add_argument('--out', help='directory for pulled APKs (default: ./.ablation_adb_pull)')
+    p_android_device.add_argument('--json', help='write JSON to FILE')
+    p_android_device.set_defaults(func=cmd_android)
 
     p_elf_disasm = sub.add_parser('elf-disasm', help='disassemble an ELF virtual address')
     p_elf_disasm.add_argument('binary')

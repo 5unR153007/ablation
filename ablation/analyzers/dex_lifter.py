@@ -110,6 +110,69 @@ _BRANCH_OPS = frozenset({
     0x27,                                        # throw
 })
 
+def _decode_switch_payload(
+    dex: DEXFile,
+    code_off: int,
+    switch_cu: int,
+    payload_cu: int,
+) -> List[Tuple[int, int]]:
+    """Decode packed-switch (0x0100) or sparse-switch (0x0200) payload into [(key, target_cu)]."""
+    data = dex._data
+    off = code_off + 16 + payload_cu * 2
+    if off < 0 or off + 4 > len(data):
+        return []
+    ident, size = struct.unpack_from("<HH", data, off)
+    if size == 0 or size > 4096:
+        return []
+    if ident == 0x0100:  # packed-switch-payload
+        if off + 8 + size * 4 > len(data):
+            return []
+        first_key = struct.unpack_from("<i", data, off + 4)[0]
+        targets = struct.unpack_from(f"<{size}i", data, off + 8)
+        return [(first_key + i, switch_cu + rel) for i, rel in enumerate(targets)]
+    if ident == 0x0200:  # sparse-switch-payload
+        if off + 4 + size * 8 > len(data):
+            return []
+        keys = struct.unpack_from(f"<{size}i", data, off + 4)
+        targets = struct.unpack_from(f"<{size}i", data, off + 4 + size * 4)
+        return [(k, switch_cu + rel) for k, rel in zip(keys, targets)]
+    return []
+
+
+def _snapshot_state(state: Dict[int, RegVal]) -> Dict[int, RegVal]:
+    return {r: RegVal(v.java_type, v.expr, v.is_object) for r, v in state.items()}
+
+
+def _merge_block_states(
+    preds: List[Dict[int, RegVal]],
+    initial_params: Dict[int, RegVal],
+    rname_fn,
+) -> Dict[int, RegVal]:
+    if not preds:
+        return _snapshot_state(initial_params)
+    if len(preds) == 1:
+        return _snapshot_state(preds[0])
+    merged: Dict[int, RegVal] = {}
+    all_regs = set().union(*(p.keys() for p in preds))
+    for r in all_regs:
+        vals = [p[r] for p in preds if r in p]
+        if len(vals) == len(preds) and len({v.expr for v in vals}) == 1:
+            v0 = vals[0]
+            merged[r] = RegVal(v0.java_type, v0.expr, v0.is_object)
+        else:
+            v0 = initial_params.get(r) or vals[0]
+            default_expr = initial_params[r].expr if r in initial_params else rname_fn(r)
+            merged[r] = RegVal(v0.java_type, default_expr, v0.is_object)
+    return merged
+
+
+_UNCONDITIONAL_TERMINATORS = frozenset({
+    0x0e, 0x0f, 0x10, 0x11,  # return-*
+    0x27,                    # throw
+    0x28, 0x29, 0x2a,        # goto*
+})
+
+
 def _block_entries(instrs: List[DEXInstruction]) -> set:
     """Return the set of cu_offsets that begin a new basic block."""
     entries: set = {0}
@@ -338,8 +401,20 @@ class DEXLifter:
 
         sig_params = ', '.join(param_decls)
 
-        # Block labels for goto targets
+        # Block labels for goto, branch, and decoded switch targets
         block_labels = _block_entries(instrs)
+        switch_tables: Dict[int, List[Tuple[int, int]]] = {}
+        for ins in instrs:
+            if ins.opcode in (0x2b, 0x2c):
+                cases = _decode_switch_payload(dex, code_off, ins.cu_offset, ins.cu_offset + ins.branch)
+                if cases:
+                    switch_tables[ins.cu_offset] = cases
+                    for _, target_cu in cases:
+                        block_labels.add(target_cu)
+
+        initial_params = _snapshot_state(reg_state)
+        incoming_states: Dict[int, List[Dict[int, RegVal]]] = {}
+        prev_terminated = False
 
         lines: List[str] = []
         indent = '    '
@@ -378,14 +453,24 @@ class DEXLifter:
 
         for idx, ins in enumerate(instrs):
             op = ins.opcode
+            if ins.fmt == 'payload':
+                continue
 
             # Flush pending invoke if this instruction won't consume it
             if pending and op not in (0x0a, 0x0b, 0x0c):
                 flush_pending()
 
-            # Block label
+            # Block label: isolate / merge register state across basic blocks
             if ins.cu_offset in block_labels and ins.cu_offset > 0:
                 lines.append(f'  :L{ins.cu_offset:04x}:')
+                preds = list(incoming_states.get(ins.cu_offset, ()))
+                if not prev_terminated:
+                    preds.append(_snapshot_state(reg_state))
+                reg_state = _merge_block_states(preds, initial_params, rname)
+                prev_terminated = False
+            elif prev_terminated:
+                reg_state = _snapshot_state(initial_params)
+                prev_terminated = False
 
             # ── nop ──────────────────────────────────────────────────────
             if op == 0x00:
@@ -568,6 +653,8 @@ class DEXLifter:
             # ── goto / goto/16 / goto/32 ───────────────────────────────────
             elif op in (0x28, 0x29, 0x2a):
                 target_cu = ins.cu_offset + ins.branch
+                if target_cu > ins.cu_offset:
+                    incoming_states.setdefault(target_cu, []).append(_snapshot_state(reg_state))
                 if ins.branch < 0:
                     lines.append(f'{indent}// ↑ back-edge → :L{target_cu:04x}  (loop end)')
                 else:
@@ -576,8 +663,18 @@ class DEXLifter:
             # ── switch ─────────────────────────────────────────────────────
             elif op in (0x2b, 0x2c):
                 val = rv(ins.regs[0]) if ins.regs else '???'
-                lines.append(f'{indent}switch ({val}) {{  // payload @ :L{ins.cu_offset + ins.branch:04x}')
-                lines.append(f'{indent}}}')
+                cases = switch_tables.get(ins.cu_offset, [])
+                if cases:
+                    lines.append(f'{indent}switch ({val}) {{')
+                    snap = _snapshot_state(reg_state)
+                    for key, target_cu in cases:
+                        if target_cu > ins.cu_offset:
+                            incoming_states.setdefault(target_cu, []).append(snap)
+                        lines.append(f'{indent}    case {key}: goto :L{target_cu:04x};')
+                    lines.append(f'{indent}}}')
+                else:
+                    lines.append(f'{indent}switch ({val}) {{  // payload @ :L{ins.cu_offset + ins.branch:04x}')
+                    lines.append(f'{indent}}}')
 
             # ── cmp-* ──────────────────────────────────────────────────────
             elif op in (0x2d, 0x2e, 0x2f, 0x30, 0x31):
@@ -589,6 +686,8 @@ class DEXLifter:
             # ── if-eq / if-ne / if-lt / if-ge / if-gt / if-le ────────────
             elif op in (0x32, 0x33, 0x34, 0x35, 0x36, 0x37):
                 target_cu = ins.cu_offset + ins.branch
+                if target_cu > ins.cu_offset:
+                    incoming_states.setdefault(target_cu, []).append(_snapshot_state(reg_state))
                 cond = _cond(ins, reg_state, params_start, ins_size)
                 if ins.branch > 0:
                     lines.append(f'{indent}if ({cond}) goto :L{target_cu:04x};')
@@ -598,6 +697,8 @@ class DEXLifter:
             # ── if-eqz / if-nez / if-ltz / if-gez / if-gtz / if-lez ──────
             elif op in (0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d):
                 target_cu = ins.cu_offset + ins.branch
+                if target_cu > ins.cu_offset:
+                    incoming_states.setdefault(target_cu, []).append(_snapshot_state(reg_state))
                 cond = _cond(ins, reg_state, params_start, ins_size)
                 if ins.branch > 0:
                     lines.append(f'{indent}if ({cond}) goto :L{target_cu:04x};')
@@ -741,6 +842,9 @@ class DEXLifter:
             # ── catch-all: annotated smali ─────────────────────────────────
             else:
                 lines.append(f'{indent}// {ins.smali(dex)}')
+
+            if op in _UNCONDITIONAL_TERMINATORS:
+                prev_terminated = True
 
         # Flush any pending invoke at end of method
         flush_pending()

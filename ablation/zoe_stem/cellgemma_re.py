@@ -216,6 +216,7 @@ _SYMBOL_TO_PRIMITIVE: Tuple[Tuple[Tuple[str, ...], str, float], ...] = (
     (("pickle", "marshal", "unserialize", "readobject", "yaml_load"), "DESERIALIZE_UNTRUSTED", 0.86),
     (("memset", "bzero"), "LIBC_MEMSET_ZERO", 0.72),
     (("strlen",), "LIBC_STRLEN", 0.70),
+    (("__stack_chk_fail", "__stack_chk_guard", "__security_check_cookie"), "STACK_CANARY_INIT", 0.80),
     (("pthread_mutex", "spin_lock", "mutex_lock"), "MUTEX_LOCK_UNLOCK", 0.54),
     (ENTERPRISE_TRACE_SYMBOLS, "LOG_PRINT_INFO", 0.68),
 )

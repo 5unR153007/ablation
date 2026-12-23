@@ -115,6 +115,7 @@ class DEXDecompiler:
         self._disasm = DEXDisasm(dex)
         self._lifter = DEXLifter(dex, self._disasm)
         self._instruction_cache: Dict[int, Tuple[int, int, int, List[DEXInstruction]]] = {}
+        self._method_ref_cache: Dict[int, str] = {}
         self._parse_classes()
 
     @classmethod
@@ -195,13 +196,19 @@ class DEXDecompiler:
                 yield method
 
     def method_ref(self, method_idx: int) -> str:
+        cached = self._method_ref_cache.get(method_idx)
+        if cached is not None:
+            return cached
         if method_idx in self.methods:
-            return self.methods[method_idx].descriptor
-        if not 0 <= method_idx < len(self.dex._method_ids):
-            return f"method@{method_idx}"
-        class_idx, proto_idx, name_idx = self.dex._method_ids[method_idx]
-        params, returns = _proto_str(self.dex, proto_idx)
-        return f"{self.dex.type_name(class_idx)}->{self.dex.string_at(name_idx)}({params}){returns}"
+            result = self.methods[method_idx].descriptor
+        elif not 0 <= method_idx < len(self.dex._method_ids):
+            result = f"method@{method_idx}"
+        else:
+            class_idx, proto_idx, name_idx = self.dex._method_ids[method_idx]
+            params, returns = _proto_str(self.dex, proto_idx)
+            result = f"{self.dex.type_name(class_idx)}->{self.dex.string_at(name_idx)}({params}){returns}"
+        self._method_ref_cache[method_idx] = result
+        return result
 
     def instructions(self, method: DEXMethod | int) -> Tuple[int, int, int, List[DEXInstruction]]:
         method_idx = method if isinstance(method, int) else method.method_idx

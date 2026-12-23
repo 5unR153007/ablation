@@ -57,6 +57,7 @@ class AndroidPackage:
         self._zf: Optional[zipfile.ZipFile] = None
         self._apk_names: List[str] = []
         self._manifest: Dict = {}
+        self._is_dex_jar: bool = False
 
     @classmethod
     def from_path(cls, path: str | Path, max_apk_bytes: int = 256 * 1024 * 1024) -> "AndroidPackage":
@@ -71,6 +72,11 @@ class AndroidPackage:
                 if package_path.stat().st_size > max_apk_bytes:
                     raise ValueError(f"APK exceeds the {max_apk_bytes}-byte limit")
                 inst._apk_names = [package_path.name]
+            elif any(n.startswith("classes") and n.endswith(".dex") for n in names):
+                if package_path.stat().st_size > max_apk_bytes:
+                    raise ValueError(f"DEX JAR exceeds the {max_apk_bytes}-byte limit")
+                inst._apk_names = [package_path.name]
+                inst._is_dex_jar = True
             else:
                 inst._apk_names = sorted(name for name in names if name.endswith(".apk"))
                 if not inst._apk_names:
@@ -142,14 +148,17 @@ class AndroidPackage:
                 sha256=hashlib.sha256(raw).hexdigest(),
             )
             try:
-                manifest = apk.parse_manifest()
-                record.package = manifest.package
-                record.version_name = manifest.version_name
-                record.version_code = manifest.version_code
-                record.min_sdk = manifest.min_sdk
-                record.target_sdk = manifest.target_sdk
-                record.permissions = list(manifest.permissions)
-                record.network_security_config = manifest.network_security_config
+                if "AndroidManifest.xml" in apk.namelist():
+                    manifest = apk.parse_manifest()
+                    record.package = manifest.package
+                    record.version_name = manifest.version_name
+                    record.version_code = manifest.version_code
+                    record.min_sdk = manifest.min_sdk
+                    record.target_sdk = manifest.target_sdk
+                    record.permissions = list(manifest.permissions)
+                    record.network_security_config = manifest.network_security_config
+                else:
+                    record.package = Path(apk._path.name).stem
                 record.dex_files = [
                     name for name in apk.namelist()
                     if name.startswith("classes") and name.endswith(".dex")
@@ -180,9 +189,10 @@ class AndroidPackage:
                 apk.close()
 
     def to_dict(self) -> dict:
+        fmt = "jar" if self._is_dex_jar else ("xapk" if self.is_xapk else "apk")
         return {
             "path": str(self.path),
-            "format": "xapk" if self.is_xapk else "apk",
+            "format": fmt,
             "xapk_manifest": self.xapk_manifest,
             "apks": [record.to_dict() for record in self.inventory()],
         }
