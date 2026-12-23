@@ -2,9 +2,7 @@
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
 
-# ABL∀TION
-
-**An AI-assisted reverse engineering (AIARE) framework for compiled software and firmware across 39+ processor architectures, with built-in AI confidence checking from Zoe.**
+Ablation is an AI-assisted reverse engineering (AIARE) framework
 
 [Quickstart](#quickstart) · [Downloads (`v3.12.0`)](https://github.com/Nicholas-Michael-Kloster/ablation/releases) · [Zoe + ABL∀TION](#zoe-operational-metacognition-in-ablation) · [Capabilities](#capabilities) · [Zoe Repository](https://github.com/Nicholas-Michael-Kloster/Zoe) · [Website](https://www.nuclide-research.com/ablation)
 
